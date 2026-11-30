@@ -663,7 +663,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: ${{ steps.msrv.outputs.version }}
-      - run: cargo check --locked --all-features
+      # Named explicitly: rust-toolchain.toml would otherwise select the
+      # repository's pinned toolchain.
+      - env:
+          MSRV: ${{ steps.msrv.outputs.version }}
+        run: cargo "+$MSRV" check --locked --all-features
 
   package:
     name: package

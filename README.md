@@ -14,7 +14,7 @@ and can use several threads.
 sevenz-turbo = "0.31"
 ```
 
-It needs Rust 1.97.1 or newer. The default build needs a C compiler, for
+It needs Rust 1.95 or newer. The default build needs a C compiler, for
 AWS-LC; see [Features](#features) for a pure-Rust build or one without LGPL
 code.
 

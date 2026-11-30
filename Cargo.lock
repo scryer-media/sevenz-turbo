@@ -248,9 +248,9 @@ dependencies = [
 
 [[package]]
 name = "bzip2-turbo"
-version = "0.2.1"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ed830082c672beeca7b4d081c50c2381d3a0aea3be179451fa39cda45840718"
+checksum = "89c597068d0026578bb8aced3c2eb44beb7134c772daa2ba189382cb026e3224"
 dependencies = [
  "crc-turbo",
 ]
@@ -1356,9 +1356,9 @@ checksum = "5e2a88783b84d2d67ef2791778a9e76bfb68b8017aaf6c9d7d5f2626a478b16c"
 
 [[package]]
 name = "lzma-turbo"
-version = "0.12.1"
+version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1ef81665372dceeff7cf5bd7ceb56d28b48661b544ac78a70edb46ba7e5c361"
+checksum = "df4d47b3d2de246d8a1dc5ec9dd76a6218b396f44919c3dcb148743f403efe3e"
 dependencies = [
  "aws-lc-rs",
  "crc-turbo",
@@ -1569,9 +1569,9 @@ checksum = "cd4acc8d264ea385db64ccfdcdfd5909ee9eda0975666723d59f3bfec80b3611"
 
 [[package]]
 name = "ppmd-turbo"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "87b394d314ab49627003873ff55e00b05f0667a738ddfa176f59717994553937"
+checksum = "c867fd7c0cc3266ba567952a9e8d02d21229f197e2ca105cfcb14ce2386e99e7"
 
 [[package]]
 name = "proc-macro2"
@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "sevenz-turbo"
-version = "0.31.0"
+version = "0.31.1"
 dependencies = [
  "aes",
  "aws-lc-rs",
