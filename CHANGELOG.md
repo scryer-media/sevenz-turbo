@@ -495,6 +495,13 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.1
+
+- The minimum supported Rust version is 1.95, down from 1.97.1. The
+  repository's own toolchain pin stays at 1.97.1.
+- Raise the dependency floors to the releases that declare the lower Rust
+  version: `lzma-turbo` 0.12.2, `ppmd-turbo` 0.2.3 and `bzip2-turbo` 0.2.2.
+
 ## 0.31.0
 
 ### Added
