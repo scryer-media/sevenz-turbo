@@ -1780,6 +1780,7 @@ impl Archive {
         let mut files: Vec<ArchiveEntry> = vec![Default::default(); num_files];
 
         let mut is_empty_stream: Option<BitSet> = None;
+        let mut empty_stream_count = None;
         let mut is_empty_file: Option<BitSet> = None;
         let mut is_anti: Option<BitSet> = None;
         loop {
@@ -1791,26 +1792,19 @@ impl Archive {
             match prop_type {
                 K_EMPTY_STREAM => {
                     is_empty_stream = Some(read_bits(header, num_files)?);
+                    empty_stream_count = None;
                 }
-                K_EMPTY_FILE => {
-                    let n = if let Some(s) = &is_empty_stream {
-                        s.len()
+                K_EMPTY_FILE | K_ANTI => {
+                    let streams = is_empty_stream.as_ref().ok_or_else(|| {
+                        Error::corrupted("Header format error: empty-stream flags must precede empty-file or anti flags")
+                    })?;
+                    let count = *empty_stream_count.get_or_insert_with(|| streams.len());
+                    let flags = Some(read_bits(header, count)?);
+                    if prop_type == K_EMPTY_FILE {
+                        is_empty_file = flags;
                     } else {
-                        return Err(Error::corrupted(
-                            "Header format error: kEmptyStream must appear before kEmptyFile",
-                        ));
-                    };
-                    is_empty_file = Some(read_bits(header, n)?);
-                }
-                K_ANTI => {
-                    let n = if let Some(s) = is_empty_stream.as_ref() {
-                        s.len()
-                    } else {
-                        return Err(Error::corrupted(
-                            "Header format error: kEmptyStream must appear before kEmptyFile",
-                        ));
-                    };
-                    is_anti = Some(read_bits(header, n)?);
+                        is_anti = flags;
+                    }
                 }
                 K_NAME => {
                     let external = header.read_u8()?;
@@ -8116,6 +8110,61 @@ mod silent_hardening_tests {
             format!("{result:?}")
         };
         (run(false), run(true))
+    }
+
+    #[test]
+    fn recovers_streamless_directory_names_from_a_header_larger_than_512_bytes() {
+        // A plain FilesInfo header can start more than 512 bytes before EOF.
+        let names: Vec<_> = ('a'..='i').map(|c| c.to_string().repeat(40)).collect();
+        let mut header = vec![
+            K_HEADER,
+            K_FILES_INFO,
+            9,
+            K_EMPTY_STREAM,
+            2,
+            0xff,
+            0x80,
+            K_NAME,
+        ];
+        let mut property = vec![0]; // Inline UTF-16LE names.
+        for name in &names {
+            for unit in name.encode_utf16().chain([0]) {
+                property.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        crate::writer::write_u64(&mut header, property.len() as u64).unwrap();
+        header.extend(property);
+        header.extend([K_END, K_END]);
+        assert!(header.len() > 512);
+
+        let mut bytes = SEVEN_Z_SIGNATURE.to_vec();
+        bytes.extend([0, 4]);
+        bytes.resize(32, 0); // A writer stopped before filling in its start header.
+        bytes.extend_from_slice(&header);
+        let open = |limit| {
+            Archive::read_with_limits(
+                &mut Cursor::new(&bytes),
+                &Password::empty(),
+                &ArchiveLimits {
+                    max_end_header_bytes: limit,
+                    ..ArchiveLimits::default()
+                },
+            )
+        };
+        let size = header.len() as u64;
+        let archive = open(size).unwrap();
+        assert!(archive.files.iter().all(ArchiveEntry::is_directory));
+        assert!(
+            archive
+                .files
+                .iter()
+                .map(ArchiveEntry::name)
+                .eq(names.iter().map(String::as_str))
+        );
+        assert!(matches!(
+            open(size - 1),
+            Err(Error::EndHeaderTooLarge { .. })
+        ));
     }
 
     #[test]

@@ -495,6 +495,17 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.2
+
+- On Unix, filesystem compression stores regular-file modes, and extraction
+  restores their permission bits subject to the process umask.
+  [sevenz-rust2#165](https://github.com/hasenbanck/sevenz-rust2/pull/165)
+  and [sevenz-rust2#161](https://github.com/hasenbanck/sevenz-rust2/pull/161).
+- Reuse the empty-stream count when parsing empty-file and anti-item flags.
+  Recovery tests also cover streamless end headers larger than 512 bytes
+  and the caller's end-header size limit.
+  [sevenz-rust2#167](https://github.com/hasenbanck/sevenz-rust2/pull/167).
+
 ## 0.31.1
 
 - The minimum supported Rust version is 1.95, down from 1.97.1. The
