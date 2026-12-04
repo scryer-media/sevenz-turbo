@@ -401,12 +401,17 @@ pub(crate) fn create_extract_entry(
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
-    let file = root
-        .open_with(
-            relative,
-            cap_std::fs::OpenOptions::new().write(true).create_new(true),
-        )?
-        .into_std();
+    let mut options = cap_std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if let Some(mode) = entry.unix_mode()
+        && mode & 0o170000 == 0o100000
+    {
+        use cap_std::fs::OpenOptionsExt;
+        // Creation applies the caller's umask. Only regular permission bits are restored.
+        options.mode(mode & 0o777);
+    }
+    let file = root.open_with(relative, &options)?.into_std();
     Ok(Some(file))
 }
 

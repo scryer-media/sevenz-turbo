@@ -209,6 +209,18 @@ impl ArchiveEntry {
         // folder's size, to size the dictionary.
         if meta.is_file() {
             entry.size = meta.len();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let mode = meta.mode();
+                const ARCHIVE: u32 = 0x20;
+                const READ_ONLY: u32 = 0x01;
+                entry.windows_attributes = (mode << 16) | UNIX_EXTENSION | ARCHIVE;
+                if mode & 0o222 == 0 {
+                    entry.windows_attributes |= READ_ONLY;
+                }
+                entry.has_windows_attributes = true;
+            }
         }
         if let Ok(modified) = meta.modified()
             && let Ok(date) = NtTime::try_from(modified)

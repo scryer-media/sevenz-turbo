@@ -13,6 +13,42 @@ use sevenz_turbo::*;
 #[cfg(all(feature = "compress", feature = "util"))]
 use tempfile::*;
 
+#[cfg(all(
+    unix,
+    feature = "compress",
+    feature = "util",
+    not(target_arch = "wasm32")
+))]
+#[test]
+fn regular_file_unix_permissions_round_trip() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let root = tempdir().unwrap();
+    let input = root.path().join("program");
+    std::fs::write(&input, b"mode fixture").unwrap();
+    std::fs::set_permissions(&input, std::fs::Permissions::from_mode(0o751)).unwrap();
+    let path = root.path().join("mode.7z");
+    compress_to_path(&input, &path).unwrap();
+    let reader = ArchiveReader::new(File::open(&path).unwrap(), Password::empty()).unwrap();
+    assert_eq!(reader.archive().files[0].unix_mode(), Some(0o100751));
+
+    // Use the same process umask for the expected permissions.
+    let control = File::options()
+        .write(true)
+        .create_new(true)
+        .mode(0o751)
+        .open(root.path().join("control"))
+        .unwrap();
+    let expected = control.metadata().unwrap().permissions().mode();
+    let dest = root.path().join("out");
+    decompress_file(&path, &dest).unwrap();
+    let extracted = dest.join("program");
+    assert_eq!(
+        std::fs::metadata(&extracted).unwrap().permissions().mode(),
+        expected
+    );
+    assert_eq!(std::fs::read(extracted).unwrap(), b"mode fixture");
+}
+
 #[cfg(all(feature = "compress", feature = "util"))]
 #[test]
 fn compress_empty_file() {
