@@ -54,10 +54,9 @@ fn compressed_header_with_a_wrong_crc_in_the_sub_streams_info_is_rejected() {
     flip_bit_in_next_header(&mut bytes, next_header.end - 6);
     let error = Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty())
         .expect_err("a header whose stored CRC is wrong must not be accepted");
-    let text = format!("{error:?}");
     assert!(
-        text.contains("ChecksumVerificationFailed"),
-        "expected a checksum error, got {text}"
+        format!("{error:?}").contains("ChecksumVerificationFailed"),
+        "the header is refused for its checksum"
     );
 }
 
@@ -105,9 +104,8 @@ fn encoded_header_holds_its_crc_in_the_block() {
     flip_bit_in_next_header(&mut bytes, next_header.end - 6);
     let error = Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty())
         .expect_err("a header whose block CRC is wrong must not be accepted");
-    let text = format!("{error:?}");
     assert!(
-        text.contains("ChecksumVerificationFailed"),
-        "expected a checksum error, got {text}"
+        format!("{error:?}").contains("ChecksumVerificationFailed"),
+        "the header is refused for its checksum"
     );
 }
