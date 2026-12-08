@@ -329,16 +329,16 @@ impl BlockInfo {
         {
             return None;
         }
-        let sizes = self.sizes.to_vec();
-        let (sub_sizes, sub_crcs) = if self.sub_stream_sizes().is_empty() {
-            (vec![*sizes.last()?], vec![self.crc])
-        } else {
+        // One sub-stream is written without its size, which is the block's.
+        let sub_streams = (self.num_sub_unpack_streams() != 1
+            || !self.sub_stream_sizes().is_empty())
+        .then(|| {
             (
                 self.sub_stream_sizes().to_vec(),
                 self.sub_stream_crcs().to_vec(),
             )
-        };
-        Some((&self.methods, sizes, self.crc, sub_sizes, sub_crcs))
+        });
+        Some((&self.methods, self.sizes.to_vec(), self.crc, sub_streams))
     }
 
     pub(crate) fn set_bcj2(&mut self, sizes: Option<Bcj2SideSizes>) {
@@ -494,7 +494,7 @@ impl HeaderMethod {
 
 /// What [`BlockInfo::record_parts`] returns: serialized coders, unpack sizes,
 /// CRC, sub-stream sizes and sub-stream CRCs.
-pub(crate) type RecordParts<'a> = (&'a [u8], Vec<u64>, u32, Vec<u64>, Vec<u32>);
+pub(crate) type RecordParts<'a> = (&'a [u8], Vec<u64>, u32, Option<(Vec<u64>, Vec<u32>)>);
 
 /// The coders of a folder coded with `methods`, as the header records them:
 /// what [`UnpackInfo::add`] writes for that folder.

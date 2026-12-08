@@ -66,6 +66,8 @@ pub struct BlockRecord {
     sub_stream_crcs: Vec<u32>,
     /// Which coder is AES, found once by [`parse_coders`].
     aes_coder: Option<usize>,
+    /// The coder whose output no pair binds: its unpack size is the block's.
+    out_coder: usize,
 }
 
 impl BlockRecord {
@@ -75,9 +77,10 @@ impl BlockRecord {
     ///
     /// `invalid_argument` if `coders` is not one linear chain of simple
     /// coders (one input and one output each, so one pack stream) with as
-    /// many coders as `unpack_sizes` has entries, if there is no sub-stream,
-    /// if the sub-stream sizes and CRCs differ in number, or if the sub-stream
-    /// sizes do not add up to the block's unpacked size (the last unpack size).
+    /// many coders as `unpack_sizes` has entries, if the sub-stream sizes and
+    /// CRCs differ in number, or if the sub-stream sizes do not add up to the
+    /// block's unpacked size: the unpack size of the coder whose output no
+    /// bind pair names. A block with no sub-stream unpacks to nothing.
     pub fn new(
         coders: Vec<u8>,
         unpack_sizes: Vec<u64>,
@@ -87,21 +90,41 @@ impl BlockRecord {
         sub_stream_sizes: Vec<u64>,
         sub_stream_crcs: Vec<u32>,
     ) -> Result<Self> {
+        Self::from_parts(
+            coders,
+            unpack_sizes,
+            crc,
+            packed_len,
+            packed_crc,
+            Some((sub_stream_sizes, sub_stream_crcs)),
+        )
+    }
+
+    /// [`Self::new`], or with no `sub_streams` a block that is one
+    /// sub-stream: its size the block's unpacked size, its CRC the block's.
+    pub(crate) fn from_parts(
+        coders: Vec<u8>,
+        unpack_sizes: Vec<u64>,
+        crc: u32,
+        packed_len: u64,
+        packed_crc: u32,
+        sub_streams: Option<(Vec<u64>, Vec<u32>)>,
+    ) -> Result<Self> {
         let invalid = |what: &str| Error::invalid_argument(format!("BlockRecord: {what}"));
-        let (count, aes_coder) = parse_coders(&coders)
+        let (count, aes_coder, out_coder) = parse_coders(&coders)
             .ok_or_else(|| invalid("the coders are not one chain of single-stream coders"))?;
         if count != unpack_sizes.len() {
             return Err(invalid("one unpack size is needed per coder"));
         }
-        if sub_stream_sizes.is_empty() || sub_stream_sizes.len() != sub_stream_crcs.len() {
-            return Err(invalid(
-                "a block has at least one sub-stream, each with a size and a CRC",
-            ));
+        let (sub_stream_sizes, sub_stream_crcs) =
+            sub_streams.unwrap_or_else(|| (vec![unpack_sizes[out_coder]], vec![crc]));
+        if sub_stream_sizes.len() != sub_stream_crcs.len() {
+            return Err(invalid("each sub-stream has a size and a CRC"));
         }
         let total = sub_stream_sizes
             .iter()
             .try_fold(0u64, |sum, &size| sum.checked_add(size));
-        if total != unpack_sizes.last().copied() {
+        if total != Some(unpack_sizes[out_coder]) {
             return Err(invalid(
                 "the sub-stream sizes do not add up to the unpacked size",
             ));
@@ -115,6 +138,7 @@ impl BlockRecord {
             sub_stream_sizes,
             sub_stream_crcs,
             aes_coder,
+            out_coder,
         })
     }
 
@@ -123,14 +147,14 @@ impl BlockRecord {
         &self.coders
     }
 
-    /// Each coder's unpacked size, in coder order; the last is the block's.
+    /// Each coder's unpacked size, in coder order.
     pub fn unpack_sizes(&self) -> &[u64] {
         &self.unpack_sizes
     }
 
     /// The block's unpacked size: what its entries hold together.
     pub fn unpack_size(&self) -> u64 {
-        self.unpack_sizes.last().copied().unwrap_or(0)
+        self.unpack_sizes[self.out_coder]
     }
 
     /// The CRC-32 of the block's unpacked bytes.
@@ -167,11 +191,12 @@ impl BlockRecord {
     }
 }
 
-/// How many coders a folder's coder list holds, and which of them is AES;
+/// How many coders a folder's coder list holds, which of them is AES, and
+/// which one's output is the folder's own;
 /// `None` unless it is exactly one chain of simple coders with nothing after
 /// its bind pairs, the folder shape that has one pack stream and one unpack
 /// size per coder.
-fn parse_coders(mut bytes: &[u8]) -> Option<(usize, Option<usize>)> {
+fn parse_coders(mut bytes: &[u8]) -> Option<(usize, Option<usize>, usize)> {
     // More coders than this is no folder this crate writes.
     const MAX_CODERS: u64 = 64;
     let count = read_number(&mut bytes)?;
@@ -222,11 +247,12 @@ fn parse_coders(mut bytes: &[u8]) -> Option<(usize, Option<usize>)> {
     // One coder's output is left unbound: the folder's own. Walking from it
     // through each coder's feed must visit every coder once, or the pairs
     // hold a cycle or leave coders apart.
-    let mut at = (0..count).find(|&coder| !output_bound[coder])?;
+    let out_coder = (0..count).find(|&coder| !output_bound[coder])?;
+    let mut at = out_coder;
     for _ in 1..count {
         at = feeds[at]?;
     }
-    feeds[at].is_none().then_some((count, aes))
+    feeds[at].is_none().then_some((count, aes, out_coder))
 }
 
 /// Reads one 7z variable-length number.
@@ -379,8 +405,8 @@ mod tests {
             bytes.extend(pairs);
             bytes
         };
-        // 0 reads 1, 1 reads 2: one chain.
-        assert_eq!(parse_coders(&coders([0, 1, 1, 2])), Some((3, None)));
+        // 0 reads 1, 1 reads 2: one chain, and coder 0's output is the folder's.
+        assert_eq!(parse_coders(&coders([0, 1, 1, 2])), Some((3, None, 0)));
         // The same pair twice.
         assert_eq!(parse_coders(&coders([1, 0, 1, 0])), None);
         // One output feeding two inputs.
@@ -389,6 +415,17 @@ mod tests {
         assert_eq!(parse_coders(&coders([0, 1, 1, 0])), None);
         // A coder reading itself.
         assert_eq!(parse_coders(&coders([0, 0, 1, 2])), None);
+    }
+
+    #[test]
+    fn the_unpacked_size_is_the_unbound_coders() {
+        // Two COPY coders, coder 0 reading coder 1: coder 0's output is the
+        // block's, though it is not last in coder order.
+        let coders = vec![2, 1, 0, 1, 0, 0, 1];
+        let record =
+            BlockRecord::new(coders.clone(), vec![100, 14], 1, 14, 2, vec![100], vec![1]).unwrap();
+        assert_eq!(record.unpack_size(), 100);
+        assert!(BlockRecord::new(coders, vec![100, 14], 1, 14, 2, vec![14], vec![1]).is_err());
     }
 
     #[test]
@@ -409,7 +446,7 @@ mod tests {
         let copy = vec![EncoderConfiguration::new(EncoderMethod::COPY)];
         assert_eq!(
             parse_coders(&unpack_info::folder_descriptor(&copy)),
-            Some((1, None))
+            Some((1, None, 0))
         );
         #[cfg(feature = "aes256")]
         {
@@ -420,7 +457,7 @@ mod tests {
             ];
             assert_eq!(
                 parse_coders(&unpack_info::folder_descriptor(&chain)),
-                Some((2, Some(0)))
+                Some((2, Some(0), 1))
             );
         }
         // Truncated, trailing bytes, a multi-stream coder, no coders.
@@ -441,6 +478,8 @@ mod tests {
         assert!(record(vec![10], vec![4, 6], vec![1, 2]).is_ok());
         assert!(record(vec![10, 10], vec![10], vec![1]).is_err());
         assert!(record(vec![10], vec![], vec![]).is_err());
+        // No sub-stream: a block that unpacks to nothing.
+        assert!(record(vec![0], vec![], vec![]).is_ok());
         assert!(record(vec![10], vec![10], vec![1, 2]).is_err());
         assert!(record(vec![10], vec![4, 5], vec![1, 2]).is_err());
         assert!(record(vec![u64::MAX], vec![u64::MAX, 1], vec![1, 2]).is_err());

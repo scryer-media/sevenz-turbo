@@ -647,20 +647,18 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         }
         let mut blocks = Vec::with_capacity(self.unpack_info.blocks.len());
         for (index, block) in self.unpack_info.blocks.iter().enumerate() {
-            let (coders, sizes, crc, sub_sizes, sub_crcs) =
-                block.record_parts().ok_or_else(|| {
-                    Error::unsupported(
-                        "checkpoint: a block with more than one pack stream cannot be saved",
-                    )
-                })?;
-            blocks.push(BlockRecord::new(
+            let (coders, sizes, crc, sub_streams) = block.record_parts().ok_or_else(|| {
+                Error::unsupported(
+                    "checkpoint: a block with more than one pack stream cannot be saved",
+                )
+            })?;
+            blocks.push(BlockRecord::from_parts(
                 coders.to_vec(),
                 sizes,
                 crc,
                 self.pack_info.sizes[index],
                 self.pack_info.crcs[index],
-                sub_sizes,
-                sub_crcs,
+                sub_streams,
             )?);
         }
         Ok(WriterCheckpoint {

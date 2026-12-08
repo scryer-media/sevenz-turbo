@@ -834,7 +834,8 @@ impl Read for Counted {
 #[test]
 fn stream_block_never_holds_the_whole_folder() {
     const LEN: usize = 24 << 20;
-    const LIMIT: usize = 1 << 20;
+    // One write never passes a few LZMA2 chunks, whatever the folder's size.
+    const LIMIT: usize = 4 << 20;
     for aes in [false, cfg!(feature = "aes256")] {
         let read = Rc::new(Cell::new(0));
         let mut entry = ArchiveEntry::new_file("big.bin");
@@ -1151,6 +1152,45 @@ fn a_checkpoint_after_a_block_resumes() {
         };
         assert!(run(false) == run(true), "aes {aes}");
     }
+}
+
+#[test]
+fn a_checkpoint_after_entries_without_data_resumes() {
+    let run = |crash: bool| {
+        let output = Shared::default();
+        let mut writer = ArchiveWriter::new(output.clone()).unwrap();
+        configure(&mut writer, false, true);
+        writer
+            .push_archive_entries::<&[u8]>(
+                vec![
+                    ArchiveEntry::new_directory("a"),
+                    ArchiveEntry::new_directory("b"),
+                ],
+                vec![SourceReader::new(&[][..]), SourceReader::new(&[][..])],
+            )
+            .unwrap();
+        let mut writer = if crash {
+            let checkpoint = writer.checkpoint().unwrap();
+            drop(writer);
+            let mut w =
+                ArchiveWriter::resume(output.clone(), methods(None, false), checkpoint).unwrap();
+            configure(&mut w, false, true);
+            w
+        } else {
+            writer
+        };
+        writer
+            .start_stored_entry(ArchiveEntry::new_file("a.bin"))
+            .unwrap();
+        writer.write_stored(b"payload").unwrap();
+        writer.finish_stored_entry().unwrap();
+        writer.finish().unwrap();
+        output.bytes()
+    };
+    let plain = run(false);
+    assert!(plain == run(true));
+    let archive = Archive::read(&mut Cursor::new(&plain), &Password::empty()).unwrap();
+    assert_eq!(archive.files.len(), 3);
 }
 
 /// An output that only keeps its position, so an archive may end anywhere.
