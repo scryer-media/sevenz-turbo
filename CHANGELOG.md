@@ -503,6 +503,28 @@ arm, and this crate can add a variant without a breaking release.
   archive byte for byte. A folder's IV comes from the position of its first
   entry, so the threaded and serial non-solid routes write one archive. A
   seed is for one archive only. Without a seed IVs are drawn as before.
+- `ArchiveWriter::set_store_header` writes the end header stored, or, with
+  header encryption, encrypted by AES alone. The pack streams' checksums are
+  left out, so the header's length does not depend on what the files hold.
+- `stream_block` codes a block into the caller's writer as it goes, with
+  memory that does not grow with the block, and returns a `StreamedBlock`: a
+  `BlockRecord` of sizes and checksums, and the entries.
+  `ArchiveWriter::push_streamed_block` records a block whose bytes are already
+  in the output. `BlockIv` and `prepare_block_with_iv` derive a block's AES IV
+  from the seed and the position of its first entry, as the writer does;
+  `stream_block` takes one too. BCJ2 is not supported there.
+- Stored entries can be written a piece at a time: `start_stored_entry`,
+  `write_stored` and `finish_stored_entry`, with `stored_progress` after each
+  write giving the bytes written, their CRC-32, the pack stream's CRC-32 and
+  the last cipher block.
+- `ArchiveWriter::predict_size` gives the archive's exact length, and its end
+  header's, before any data is written, from a list of `PlannedEntry`; it
+  needs the stored header. `stored_packed_len` gives what one stored entry
+  takes.
+- `ArchiveWriter::checkpoint` and `ArchiveWriter::resume` save a writer as a
+  `WriterCheckpoint` and rebuild it on the half-written output, including part
+  way through a stored entry, so that it finishes the same archive byte for
+  byte. The header settings are not saved: set them again after `resume`.
 
 ## 0.31.2
 

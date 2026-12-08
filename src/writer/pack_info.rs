@@ -5,6 +5,10 @@ pub(crate) struct PackInfo {
     pub(crate) crcs: Vec<u32>,
     pub(crate) sizes: Vec<u64>,
     pub(crate) pos: u64,
+    /// Leave the pack streams' checksums out, as 7-Zip does, so that the
+    /// record's length depends on the sizes alone: see
+    /// [`ArchiveWriter::set_store_header`](super::ArchiveWriter::set_store_header).
+    pub(crate) omit_digests: bool,
 }
 
 impl PackInfo {
@@ -15,6 +19,10 @@ impl PackInfo {
         header.write_u8(K_SIZE)?;
         for size in &self.sizes {
             write_u64(header, *size)?;
+        }
+        if self.omit_digests {
+            header.write_u8(K_END)?;
+            return Ok(());
         }
         header.write_u8(K_CRC)?;
         let all_crc_defined = self.crcs.iter().all(|f| *f != 0);
