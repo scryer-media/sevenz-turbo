@@ -495,6 +495,15 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.3
+
+- `ArchiveWriter::set_aes_iv_seed` derives every AES IV the writer uses, for
+  each folder and for the encrypted header, from a 32-byte seed instead of
+  drawing it, so the same seed, salt, password and inputs write the same
+  archive byte for byte. A folder's IV comes from the position of its first
+  entry, so the threaded and serial non-solid routes write one archive. A
+  seed is for one archive only. Without a seed IVs are drawn as before.
+
 ## 0.31.2
 
 - On Unix, filesystem compression stores regular-file modes, and extraction

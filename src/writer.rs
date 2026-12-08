@@ -1,5 +1,7 @@
 mod counting_writer;
 mod input_buffer;
+#[cfg(all(test, feature = "aes256"))]
+mod iv_seed_tests;
 #[cfg(all(feature = "util", not(target_arch = "wasm32")))]
 mod lazy_file_reader;
 mod pack_info;
@@ -106,6 +108,9 @@ pub struct ArchiveWriter<W: Write> {
     pack_info: PackInfo,
     unpack_info: UnpackInfo,
     encrypt_header: bool,
+    /// What every AES IV is derived from instead of drawn; see
+    /// [`ArchiveWriter::set_aes_iv_seed`].
+    iv_seed: Option<[u8; 32]>,
     /// The failure that left bytes in `output` the header cannot describe;
     /// see the type's documentation.
     poisoned: Option<String>,
@@ -144,8 +149,64 @@ fn sized_methods(
     )
 }
 
+/// Where the AES IV of one folder, or of the encrypted header, comes from.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "aes256"), allow(dead_code))]
+enum FolderIv {
+    /// Drawn from the OS random source.
+    Random,
+    /// Derived from the writer's IV seed: see [`ArchiveWriter::set_aes_iv_seed`].
+    Seeded {
+        seed: [u8; 32],
+        domain: u8,
+        index: u64,
+    },
+}
+
+/// The domain byte of a folder's seeded IV.
+const IV_DOMAIN_FOLDER: u8 = 0;
+/// The domain byte of the encrypted header's seeded IV.
+const IV_DOMAIN_HEADER: u8 = 1;
+
+impl FolderIv {
+    /// The IV for `domain` and `index` under `seed`, or a random one without a seed.
+    fn of(seed: Option<[u8; 32]>, domain: u8, index: u64) -> Self {
+        match seed {
+            Some(seed) => Self::Seeded {
+                seed,
+                domain,
+                index,
+            },
+            None => Self::Random,
+        }
+    }
+
+    /// Fills `iv`: the first 16 bytes of SHA-256(seed ‖ domain ‖ index as a
+    /// little-endian u64) when seeded, OS randomness otherwise.
+    #[cfg(feature = "aes256")]
+    fn fill(self, iv: &mut [u8; 16]) -> Result<()> {
+        match self {
+            Self::Random => {
+                getrandom::fill(iv).map_err(|e| Error::io_msg(std::io::Error::other(e), "AES IV"))
+            }
+            Self::Seeded {
+                seed,
+                domain,
+                index,
+            } => {
+                let mut input = [0u8; 32 + 1 + 8];
+                input[..32].copy_from_slice(&seed);
+                input[32] = domain;
+                input[33..].copy_from_slice(&index.to_le_bytes());
+                iv.copy_from_slice(&crate::sha256(&input)[..16]);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The methods one new folder (or the encrypted header) is coded with: sized
-/// for it by [`sized_methods`], and with a fresh random AES IV.
+/// for it by [`sized_methods`], and with a fresh AES IV from `iv`.
 ///
 /// Every folder, and the header, draws its own IV, as 7-Zip does. The salt and
 /// the cycle count stay those of the configured options, so the key is the
@@ -156,6 +217,7 @@ fn sized_methods(
 fn folder_methods(
     methods: &Arc<Vec<EncoderConfiguration>>,
     size: Option<u64>,
+    #[cfg_attr(not(feature = "aes256"), allow(unused_variables))] iv: FolderIv,
 ) -> Result<Arc<Vec<EncoderConfiguration>>> {
     let sized = sized_methods(methods, size);
     #[cfg(feature = "aes256")]
@@ -169,8 +231,7 @@ fn folder_methods(
             let mut fresh = sized;
             for mc in Arc::make_mut(&mut fresh) {
                 if let Some(EncoderOptions::Aes(options)) = &mut mc.options {
-                    getrandom::fill(&mut options.iv)
-                        .map_err(|e| Error::io_msg(std::io::Error::other(e), "AES IV"))?;
+                    iv.fill(&mut options.iv)?;
                 }
             }
             return Ok(fresh);
@@ -319,6 +380,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             pack_info: Default::default(),
             unpack_info: Default::default(),
             encrypt_header: true,
+            iv_seed: None,
             poisoned: None,
         })
     }
@@ -379,6 +441,46 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     /// Whether to enable the encryption of the -header. Default is `true`.
     pub fn set_encrypt_header(&mut self, enabled: bool) {
         self.encrypt_header = enabled;
+    }
+
+    /// Derives the AES IV of every folder this writer codes, and of the
+    /// encrypted header, from `seed` instead of drawing it from the OS random
+    /// source. `None`, the default, draws them.
+    ///
+    /// The IV is the first 16 bytes of SHA-256 over the seed, a domain byte
+    /// and an index as a little-endian `u64`: domain 0 for a folder, whose
+    /// index is the position in the archive of the folder's first entry
+    /// (counting every entry, with or without data), and domain 1 with index
+    /// 0 for the header. The index is the entry's position, not the folder's
+    /// ordinal, because the threaded route of
+    /// [`Self::push_archive_entries_non_solid`] codes a folder before it knows
+    /// how many folders came before it; the position is known, and is the
+    /// same on every route, so a seeded archive is the same bytes whichever
+    /// route wrote it. Blocks from [`prepare_block`], which codes without a
+    /// writer, still draw their IVs.
+    ///
+    /// With the same seed, salt, password, methods and inputs, two writes are
+    /// byte for byte the same archive: that is what this is for, to write an
+    /// archive again after a restart and get the bytes already published.
+    /// The salt stays the caller's, in the [`AesEncoderOptions`].
+    ///
+    /// **The caller's duty:** a seed is used for one archive only. Two
+    /// archives written under one seed, salt and password encrypt their
+    /// folders under the same IVs, so folders that begin alike would show
+    /// it. Draw the seed from a cryptographic random source, and keep it with
+    /// the archive it belongs to.
+    ///
+    /// Without the `aes256` feature there is no IV and this does nothing.
+    ///
+    /// [`AesEncoderOptions`]: crate::encoder_options::AesEncoderOptions
+    pub fn set_aes_iv_seed(&mut self, seed: Option<[u8; 32]>) -> &mut Self {
+        self.iv_seed = seed;
+        self
+    }
+
+    /// The IV source of a folder whose first entry is at `index`.
+    fn folder_iv(&self, index: usize) -> FolderIv {
+        FolderIv::of(self.iv_seed, IV_DOMAIN_FOLDER, index as u64)
     }
 
     /// Non-solid compression - Adds an archive `entry` with data from `reader`.
@@ -481,8 +583,10 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         if !entry.is_directory
             && let Some(r) = reader
         {
+            let iv = self.folder_iv(self.files.len());
             let folder = encode_entry_input(
                 &self.content_methods,
+                iv,
                 entry,
                 r,
                 &mut self.output,
@@ -745,6 +849,10 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         // Keep a coder on its worker between folders, without exchanging it
         // through a shared pool for every file. There is at most one per worker.
         let first = run.start;
+        // Every entry before the run is in `files` now, and each entry of the
+        // run adds one: entry `first + job` lands at `base + job`.
+        let base = self.files.len();
+        let seed = self.iv_seed;
         let outcome = crate::ordered::run_with_state(
             run.len(),
             workers,
@@ -769,6 +877,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                             // call and jump coders run on it, not beside it.
                             let encoded = encode_entry(
                                 &methods,
+                                FolderIv::of(seed, IV_DOMAIN_FOLDER, (base + job) as u64),
                                 entry,
                                 &mut reader,
                                 &mut sink,
@@ -1152,12 +1261,13 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut entries = entries;
         let mut r = SeqReader::new(reader);
         assert_eq!(r.reader_len(), entries.len());
+        let iv = self.folder_iv(self.files.len());
         let mut compressed_len = 0;
         let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
         let (head, folder) = folder_size(&entries, &mut r)
             .map_err(|e| Error::io_msg(e, format!("Encode entries:{}", entries_names(&entries))))?;
         let mut out = std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
-        let content_methods = &folder_methods(&self.content_methods, folder)?;
+        let content_methods = &folder_methods(&self.content_methods, folder, iv)?;
         let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(content_methods.len() - 1);
         let mut bcj2 = None;
         let mut input = wrap(&mut r);
@@ -1410,6 +1520,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut methods = vec![];
 
         let mut must_encrypt_header = false;
+        let header_iv = FolderIv::of(self.iv_seed, IV_DOMAIN_HEADER, 0);
 
         if self.encrypt_header {
             for conf in self.content_methods.iter() {
@@ -1425,8 +1536,8 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         methods.push(header_method);
 
         // The header's length is known: a dictionary larger than it is never used.
-        let methods =
-            folder_methods(&Arc::new(methods), Some(size)).map_err(std::io::Error::other)?;
+        let methods = folder_methods(&Arc::new(methods), Some(size), header_iv)
+            .map_err(std::io::Error::other)?;
 
         let mut encoded_data = Vec::with_capacity(size as usize / 2);
 
@@ -1830,6 +1941,7 @@ fn encode_pulled<const CHECKSUM: bool, W: Write>(
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_entry<R: Read, O: Write>(
     content_methods: &Arc<Vec<EncoderConfiguration>>,
+    iv: FolderIv,
     entry: ArchiveEntry,
     r: &mut R,
     output: O,
@@ -1838,6 +1950,7 @@ fn encode_entry<R: Read, O: Write>(
 ) -> Result<EncodedFolder> {
     encode_entry_input(
         content_methods,
+        iv,
         entry,
         FolderInput::Local(r),
         output,
@@ -1848,6 +1961,7 @@ fn encode_entry<R: Read, O: Write>(
 
 fn encode_entry_input<O: Write>(
     content_methods: &Arc<Vec<EncoderConfiguration>>,
+    iv: FolderIv,
     entry: ArchiveEntry,
     mut r: FolderInput<'_>,
     output: O,
@@ -1867,6 +1981,7 @@ fn encode_entry_input<O: Write>(
         head,
         folder: declared_size([&entry]).or(folder),
         limit: folder.filter(|_| exact),
+        iv,
     };
     // An exact size is the head, all of it: the source is not read again.
     let mut ended = std::io::empty();
@@ -1890,6 +2005,8 @@ struct SizedFolder {
     head: Vec<u8>,
     folder: Option<u64>,
     limit: Option<u64>,
+    /// Where the folder's AES IV comes from.
+    iv: FolderIv,
 }
 
 fn encode_sized_entry<O: Write>(
@@ -1905,12 +2022,13 @@ fn encode_sized_entry<O: Write>(
         head,
         folder,
         limit,
+        iv,
     } = sized;
     let mut compressed_len = 0;
     let mut compressed = CompressWrapWriter::new(output, &mut compressed_len);
     let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(content_methods.len() - 1);
     let mut out = std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
-    let methods = folder_methods(content_methods, folder)?;
+    let methods = folder_methods(content_methods, folder, iv)?;
     let mut bcj2 = None;
     let pulled = match methods.split_last() {
         Some((first, _)) => r.plan(first)?,
@@ -2269,7 +2387,8 @@ pub fn prepare_block<R: Read>(
             format!("prepare_block: read source:{}", entries_names(&entries)),
         )
     })?;
-    let methods = folder_methods(&methods, folder)?;
+    // No writer, so no IV seed: a prepared block draws its IVs.
+    let methods = folder_methods(&methods, folder, FolderIv::Random)?;
     let mut out: Vec<u8> = Vec::new();
     let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(methods.len() - 1);
     let mut bcj2 = None;
