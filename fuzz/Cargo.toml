@@ -43,3 +43,10 @@ path = "fuzz_targets/unordered.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "writer_state"
+path = "fuzz_targets/writer_state.rs"
+test = false
+doc = false
+bench = false

@@ -1,10 +1,16 @@
+mod block_record;
 mod counting_writer;
 mod input_buffer;
+#[cfg(all(test, feature = "aes256"))]
+mod iv_seed_tests;
 #[cfg(all(feature = "util", not(target_arch = "wasm32")))]
 mod lazy_file_reader;
 mod pack_info;
 mod seq_reader;
 mod source_reader;
+mod stored_entry;
+#[cfg(test)]
+mod stored_header_tests;
 mod unpack_info;
 
 use std::{
@@ -19,10 +25,12 @@ use std::{fs::File, path::Path};
 pub(crate) use counting_writer::CountingWriter;
 use lzma_turbo::crc::{Crc32, crc32 as crc32_of, crc32_combine};
 
+pub use self::block_record::{BlockIv, BlockRecord, StreamedBlock};
 #[cfg(all(feature = "util", not(target_arch = "wasm32")))]
 pub(crate) use self::lazy_file_reader::LazyFileReader;
 pub(crate) use self::seq_reader::SeqReader;
 pub use self::source_reader::SourceReader;
+pub use self::stored_entry::{PlannedEntry, PredictedSize, StoredProgress, WriterCheckpoint};
 use self::{
     pack_info::PackInfo,
     unpack_info::{Bcj2SideSizes, UnpackInfo},
@@ -106,6 +114,14 @@ pub struct ArchiveWriter<W: Write> {
     pack_info: PackInfo,
     unpack_info: UnpackInfo,
     encrypt_header: bool,
+    /// What every AES IV is derived from instead of drawn; see
+    /// [`ArchiveWriter::set_aes_iv_seed`].
+    iv_seed: Option<[u8; 32]>,
+    /// Write the end header stored; see [`ArchiveWriter::set_store_header`].
+    store_header: bool,
+    /// The entry [`ArchiveWriter::start_stored_entry`] opened, until
+    /// [`ArchiveWriter::finish_stored_entry`] records it.
+    stored: Option<Box<stored_entry::OpenStored>>,
     /// The failure that left bytes in `output` the header cannot describe;
     /// see the type's documentation.
     poisoned: Option<String>,
@@ -144,8 +160,64 @@ fn sized_methods(
     )
 }
 
+/// Where the AES IV of one folder, or of the encrypted header, comes from.
+#[derive(Clone, Copy)]
+#[cfg_attr(not(feature = "aes256"), allow(dead_code))]
+enum FolderIv {
+    /// Drawn from the OS random source.
+    Random,
+    /// Derived from the writer's IV seed: see [`ArchiveWriter::set_aes_iv_seed`].
+    Seeded {
+        seed: [u8; 32],
+        domain: u8,
+        index: u64,
+    },
+}
+
+/// The domain byte of a folder's seeded IV.
+const IV_DOMAIN_FOLDER: u8 = 0;
+/// The domain byte of the encrypted header's seeded IV.
+const IV_DOMAIN_HEADER: u8 = 1;
+
+impl FolderIv {
+    /// The IV for `domain` and `index` under `seed`, or a random one without a seed.
+    fn of(seed: Option<[u8; 32]>, domain: u8, index: u64) -> Self {
+        match seed {
+            Some(seed) => Self::Seeded {
+                seed,
+                domain,
+                index,
+            },
+            None => Self::Random,
+        }
+    }
+
+    /// Fills `iv`: the first 16 bytes of SHA-256(seed ‖ domain ‖ index as a
+    /// little-endian u64) when seeded, OS randomness otherwise.
+    #[cfg(feature = "aes256")]
+    fn fill(self, iv: &mut [u8; 16]) -> Result<()> {
+        match self {
+            Self::Random => {
+                getrandom::fill(iv).map_err(|e| Error::io_msg(std::io::Error::other(e), "AES IV"))
+            }
+            Self::Seeded {
+                seed,
+                domain,
+                index,
+            } => {
+                let mut input = [0u8; 32 + 1 + 8];
+                input[..32].copy_from_slice(&seed);
+                input[32] = domain;
+                input[33..].copy_from_slice(&index.to_le_bytes());
+                iv.copy_from_slice(&crate::sha256(&input)[..16]);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// The methods one new folder (or the encrypted header) is coded with: sized
-/// for it by [`sized_methods`], and with a fresh random AES IV.
+/// for it by [`sized_methods`], and with a fresh AES IV from `iv`.
 ///
 /// Every folder, and the header, draws its own IV, as 7-Zip does. The salt and
 /// the cycle count stay those of the configured options, so the key is the
@@ -156,6 +228,7 @@ fn sized_methods(
 fn folder_methods(
     methods: &Arc<Vec<EncoderConfiguration>>,
     size: Option<u64>,
+    #[cfg_attr(not(feature = "aes256"), allow(unused_variables))] iv: FolderIv,
 ) -> Result<Arc<Vec<EncoderConfiguration>>> {
     let sized = sized_methods(methods, size);
     #[cfg(feature = "aes256")]
@@ -169,8 +242,7 @@ fn folder_methods(
             let mut fresh = sized;
             for mc in Arc::make_mut(&mut fresh) {
                 if let Some(EncoderOptions::Aes(options)) = &mut mc.options {
-                    getrandom::fill(&mut options.iv)
-                        .map_err(|e| Error::io_msg(std::io::Error::other(e), "AES IV"))?;
+                    iv.fill(&mut options.iv)?;
                 }
             }
             return Ok(fresh);
@@ -293,6 +365,16 @@ fn sizes_exactly(
     Ok(input.plan(sized.last().expect("same length"))?.is_some())
 }
 
+/// `entry` as the archive records an entry pushed with no data: a directory,
+/// an empty file or an anti-item.
+fn unstreamed(mut entry: ArchiveEntry) -> ArchiveEntry {
+    entry.has_stream = false;
+    entry.size = 0;
+    entry.compressed_size = 0;
+    entry.has_crc = false;
+    entry
+}
+
 /// Names of the entries in a block, for an error message. Truncated at ~512 bytes, since a solid
 /// block can hold many thousands.
 fn entries_names(entries: &[ArchiveEntry]) -> String {
@@ -319,6 +401,9 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             pack_info: Default::default(),
             unpack_info: Default::default(),
             encrypt_header: true,
+            iv_seed: None,
+            store_header: false,
+            stored: None,
             poisoned: None,
         })
     }
@@ -329,6 +414,20 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             Some(cause) => Err(Error::WriterPoisoned(cause.clone())),
             None => Ok(()),
         }
+    }
+
+    /// [`Self::check_poisoned`], and an error while a stored entry is open:
+    /// its bytes are in the output but not yet in the records, so nothing
+    /// else may be pushed, and the header not written, until
+    /// [`Self::finish_stored_entry`] records it.
+    fn check_ready(&self) -> Result<()> {
+        self.check_poisoned()?;
+        if self.stored.is_some() {
+            return Err(Error::invalid_argument(
+                "a stored entry is open: finish it with finish_stored_entry first",
+            ));
+        }
+        Ok(())
     }
 
     /// Takes the error a push failed with, poisons the writer unless the
@@ -381,6 +480,64 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         self.encrypt_header = enabled;
     }
 
+    /// Derives the AES IV of every folder this writer codes, and of the
+    /// encrypted header, from `seed` instead of drawing it from the OS random
+    /// source. `None`, the default, draws them.
+    ///
+    /// The IV is the first 16 bytes of SHA-256 over the seed, a domain byte
+    /// and an index as a little-endian `u64`: domain 0 for a folder, whose
+    /// index is the position in the archive of the folder's first entry
+    /// (counting every entry, with or without data), and domain 1 with index
+    /// 0 for the header. The index is the entry's position, not the folder's
+    /// ordinal, because the threaded route of
+    /// [`Self::push_archive_entries_non_solid`] codes a folder before it knows
+    /// how many folders came before it; the position is known, and is the
+    /// same on every route, so a seeded archive is the same bytes whichever
+    /// route wrote it. Blocks from [`prepare_block`], which codes without a
+    /// writer, still draw their IVs; [`prepare_block_with_iv`] and
+    /// [`stream_block`] take a [`BlockIv`] that derives them the same way,
+    /// from a seed and the position the block's first entry will have.
+    ///
+    /// With the same seed, salt, password, methods and inputs, two writes are
+    /// byte for byte the same archive: that is what this is for, to write an
+    /// archive again after a restart and get the bytes already published.
+    /// The salt stays the caller's, in the [`AesEncoderOptions`].
+    ///
+    /// **The caller's duty:** a seed is used for one archive only. Two
+    /// archives written under one seed, salt and password encrypt their
+    /// folders under the same IVs, so folders that begin alike would show
+    /// it. Draw the seed from a cryptographic random source, and keep it with
+    /// the archive it belongs to.
+    ///
+    /// Without the `aes256` feature there is no IV and this does nothing.
+    ///
+    /// [`AesEncoderOptions`]: crate::encoder_options::AesEncoderOptions
+    pub fn set_aes_iv_seed(&mut self, seed: Option<[u8; 32]>) -> &mut Self {
+        self.iv_seed = seed;
+        self
+    }
+
+    /// Writes the end header stored, never LZMA-compressed. Default `false`:
+    /// the header is compressed when that makes it smaller, or always when
+    /// it is encrypted.
+    ///
+    /// With header encryption on (see [`Self::set_encrypt_header`]) the
+    /// header is still encrypted, by the AES coder alone: it is written as
+    /// an encoded header whose folder has that one coder. The pack streams'
+    /// checksums are left out of the header, as 7-Zip leaves them out; each
+    /// file's checksum stays. So the header's length depends on the entries'
+    /// names, sizes, times and attributes and on the methods, never on what
+    /// the files hold, and can be known before any data is read.
+    pub fn set_store_header(&mut self, enabled: bool) -> &mut Self {
+        self.store_header = enabled;
+        self
+    }
+
+    /// The IV source of a folder whose first entry is at `index`.
+    fn folder_iv(&self, index: usize) -> FolderIv {
+        FolderIv::of(self.iv_seed, IV_DOMAIN_FOLDER, index as u64)
+    }
+
     /// Non-solid compression - Adds an archive `entry` with data from `reader`.
     ///
     /// # Example
@@ -405,7 +562,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         entry: ArchiveEntry,
         reader: Option<R>,
     ) -> Result<&ArchiveEntry> {
-        self.check_poisoned()?;
+        self.check_ready()?;
         let pushed = self
             .push_entry(entry, reader, &mut encoder::FolderCoder::default())
             .map(|_| ());
@@ -450,7 +607,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         entry: ArchiveEntry,
         mut reader: Option<R>,
     ) -> Result<&ArchiveEntry> {
-        self.check_poisoned()?;
+        self.check_ready()?;
         let pushed = self
             .push_entry_input(
                 entry,
@@ -474,15 +631,17 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 
     fn push_entry_input(
         &mut self,
-        mut entry: ArchiveEntry,
+        entry: ArchiveEntry,
         reader: Option<FolderInput<'_>>,
         coder: &mut encoder::FolderCoder,
     ) -> Result<&ArchiveEntry> {
         if !entry.is_directory
             && let Some(r) = reader
         {
+            let iv = self.folder_iv(self.files.len());
             let folder = encode_entry_input(
                 &self.content_methods,
+                iv,
                 entry,
                 r,
                 &mut self.output,
@@ -491,11 +650,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             )?;
             return self.record_folder(folder);
         }
-        entry.has_stream = false;
-        entry.size = 0;
-        entry.compressed_size = 0;
-        entry.has_crc = false;
-        self.files.push(entry);
+        self.files.push(unstreamed(entry));
         Ok(self.files.last().unwrap())
     }
 
@@ -626,7 +781,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         R: Read,
         F: Fn(usize, &ArchiveEntry) -> std::io::Result<Option<R>> + Sync,
     {
-        self.check_poisoned()?;
+        self.check_ready()?;
         let pushed = self.push_non_solid(entries, open, threads);
         self.pushed_self(pushed)
     }
@@ -745,6 +900,10 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         // Keep a coder on its worker between folders, without exchanging it
         // through a shared pool for every file. There is at most one per worker.
         let first = run.start;
+        // Every entry before the run is in `files` now, and each entry of the
+        // run adds one: entry `first + job` lands at `base + job`.
+        let base = self.files.len();
+        let seed = self.iv_seed;
         let outcome = crate::ordered::run_with_state(
             run.len(),
             workers,
@@ -769,6 +928,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                             // call and jump coders run on it, not beside it.
                             let encoded = encode_entry(
                                 &methods,
+                                FolderIv::of(seed, IV_DOMAIN_FOLDER, (base + job) as u64),
                                 entry,
                                 &mut reader,
                                 &mut sink,
@@ -895,7 +1055,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     /// A failed write to the output. If it left part of the block in the
     /// output, the writer is poisoned: see [`ArchiveWriter`].
     pub fn push_prepared_block(&mut self, block: PreparedBlock) -> Result<&mut Self> {
-        self.check_poisoned()?;
+        self.check_ready()?;
         let pushed = self.push_prepared(block);
         self.pushed_self(pushed)
     }
@@ -976,7 +1136,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         source: &mut R,
         rename: impl FnMut(&ArchiveEntry) -> String,
     ) -> Result<&mut Self> {
-        self.check_poisoned()?;
+        self.check_ready()?;
         let pushed = self.push_raw(archive, block_index, source, rename);
         self.pushed_self(pushed)
     }
@@ -1114,7 +1274,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         entries: Vec<ArchiveEntry>,
         reader: Vec<SourceReader<R>>,
     ) -> Result<&mut Self> {
-        self.check_poisoned()?;
+        self.check_ready()?;
         let pushed = self.push_entries_input(entries, reader, |r| FolderInput::Local(r));
         self.pushed_self(pushed)
     }
@@ -1138,7 +1298,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         entries: Vec<ArchiveEntry>,
         reader: Vec<SourceReader<R>>,
     ) -> Result<&mut Self> {
-        self.check_poisoned()?;
+        self.check_ready()?;
         let pushed = self.push_entries_input(entries, reader, |r| FolderInput::Send(r));
         self.pushed_self(pushed)
     }
@@ -1152,12 +1312,13 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut entries = entries;
         let mut r = SeqReader::new(reader);
         assert_eq!(r.reader_len(), entries.len());
+        let iv = self.folder_iv(self.files.len());
         let mut compressed_len = 0;
         let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
         let (head, folder) = folder_size(&entries, &mut r)
             .map_err(|e| Error::io_msg(e, format!("Encode entries:{}", entries_names(&entries))))?;
         let mut out = std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
-        let content_methods = &folder_methods(&self.content_methods, folder)?;
+        let content_methods = &folder_methods(&self.content_methods, folder, iv)?;
         let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(content_methods.len() - 1);
         let mut bcj2 = None;
         let mut input = wrap(&mut r);
@@ -1344,7 +1505,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     /// [`Error::WriterPoisoned`]; nothing is written then. See
     /// [`ArchiveWriter`].
     pub fn finish(mut self) -> std::io::Result<W> {
-        if let Err(poisoned) = self.check_poisoned() {
+        if let Err(poisoned) = self.check_ready() {
             return Err(std::io::Error::other(poisoned));
         }
         let mut header: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -1407,50 +1568,66 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut more_sizes = vec![];
         let size = raw_header.len() as u64;
         let crc32 = crc32_of(&raw_header);
-        let mut methods = vec![];
+        let mut methods: Vec<EncoderConfiguration> = self.header_aes_method().into_iter().collect();
+        let must_encrypt_header = !methods.is_empty();
+        let header_iv = FolderIv::of(self.iv_seed, IV_DOMAIN_HEADER, 0);
 
-        let mut must_encrypt_header = false;
-
-        if self.encrypt_header {
-            for conf in self.content_methods.iter() {
-                if conf.method.id() == EncoderMethod::AES256_SHA256.id() {
-                    methods.push(conf.clone());
-                    must_encrypt_header = true;
-                    break;
-                }
-            }
+        if self.store_header && !must_encrypt_header {
+            header.write_all(&raw_header)?;
+            return Ok(());
         }
 
-        let (header_method, pulled) = encoder::header_coder(size);
-        methods.push(header_method);
-
-        // The header's length is known: a dictionary larger than it is never used.
-        let methods =
-            folder_methods(&Arc::new(methods), Some(size)).map_err(std::io::Error::other)?;
-
         let mut encoded_data = Vec::with_capacity(size as usize / 2);
-
         let mut compress_size = 0;
         let mut compressed = CompressWrapWriter::new(&mut encoded_data, &mut compress_size);
-        // The header's first coder is always single-threaded LZMA. Pull it
-        // here, as for a single-threaded data folder, keeping the optional
-        // AES coder and its size counter after it in the same order.
-        encode_pulled::<false, _>(
-            &methods,
-            &pulled,
-            &mut encoder::FolderCoder::default(),
-            &mut FolderInput::Local(&mut raw_header.as_slice()),
-            &[],
-            &mut compressed,
-            &mut more_sizes,
-            &mut None,
-            encoder::Bcj2Sides::Threads,
-            Error::from,
-        )
-        .map_err(std::io::Error::other)?;
+        let methods = if self.store_header {
+            // Stored: the AES coder alone, over the raw header.
+            let methods = folder_methods(&Arc::new(methods), Some(size), header_iv)
+                .map_err(std::io::Error::other)?;
+            let mut w = Self::create_writer(
+                &methods,
+                &mut compressed,
+                &mut more_sizes,
+                &mut None,
+                encoder::Bcj2Sides::Threads,
+            )
+            .map_err(std::io::Error::other)?;
+            w.write_all(&raw_header)?;
+            w.flush()?;
+            // The empty write ends the coder, which pads the last block.
+            let _ended: usize = w.write(&[])?;
+            drop(w);
+            methods
+        } else {
+            let (header_method, pulled) = encoder::header_coder(size);
+            methods.push(header_method);
+
+            // The header's length is known: a dictionary larger than it is never used.
+            let methods = folder_methods(&Arc::new(methods), Some(size), header_iv)
+                .map_err(std::io::Error::other)?;
+
+            // The header's first coder is always single-threaded LZMA. Pull it
+            // here, as for a single-threaded data folder, keeping the optional
+            // AES coder and its size counter after it in the same order.
+            encode_pulled::<false, _>(
+                &methods,
+                &pulled,
+                &mut encoder::FolderCoder::default(),
+                &mut FolderInput::Local(&mut raw_header.as_slice()),
+                &[],
+                &mut compressed,
+                &mut more_sizes,
+                &mut None,
+                encoder::Bcj2Sides::Threads,
+                Error::from,
+            )
+            .map_err(std::io::Error::other)?;
+            methods
+        };
 
         let compress_crc = compressed.crc_value();
         let compress_size = *compressed.bytes_written;
+        pack_info.omit_digests = self.store_header;
 
         if !must_encrypt_header && compress_size + 20 >= size {
             // We have an unencrypted header and the compression made increased the data size,
@@ -1462,25 +1639,27 @@ impl<W: Write + Seek> ArchiveWriter<W> {
 
         pack_info.add_stream(compress_size, compress_crc);
 
-        let mut unpack_info = UnpackInfo::default();
         let mut sizes = Vec::with_capacity(1 + more_sizes.len());
         sizes.extend(more_sizes.iter().map(|s| s.get()));
         sizes.push(size);
-        unpack_info.add(methods, sizes, crc32);
+        write_encoded_header_record(header, pack_info, methods, sizes, crc32)
+    }
 
-        header.write_u8(K_ENCODED_HEADER)?;
-
-        pack_info.write_to(header)?;
-        unpack_info.write_to(header)?;
-        unpack_info.write_substreams(header)?;
-
-        header.write_u8(K_END)?;
-
-        Ok(())
+    /// The AES coder the end header is encrypted with: the first in the
+    /// content methods, when header encryption is on.
+    fn header_aes_method(&self) -> Option<EncoderConfiguration> {
+        if !self.encrypt_header {
+            return None;
+        }
+        self.content_methods
+            .iter()
+            .find(|conf| conf.method.id() == EncoderMethod::AES256_SHA256.id())
+            .cloned()
     }
 
     fn write_streams_info<H: Write>(&mut self, header: &mut H) -> std::io::Result<()> {
         if self.pack_info.len() > 0 {
+            self.pack_info.omit_digests = self.store_header;
             self.pack_info.write_to(header)?;
             self.unpack_info.write_to(header)?;
         }
@@ -1629,6 +1808,25 @@ impl<W: Write + Seek> AutoFinish for ArchiveWriter<W> {
     fn finish_ignore_error(self) {
         let _ = self.finish();
     }
+}
+
+/// The record that points a reader at an encoded end header: `pack_info`
+/// locates its one pack stream, and its folder is `methods` with unpack
+/// `sizes`, over a raw header whose checksum is `crc`.
+fn write_encoded_header_record<H: Write>(
+    header: &mut H,
+    mut pack_info: PackInfo,
+    methods: Arc<Vec<EncoderConfiguration>>,
+    sizes: Vec<u64>,
+    crc: u32,
+) -> std::io::Result<()> {
+    let mut unpack_info = UnpackInfo::default();
+    unpack_info.add(methods, sizes, crc);
+    header.write_u8(K_ENCODED_HEADER)?;
+    pack_info.write_to(header)?;
+    unpack_info.write_to_with_block_crcs(header)?;
+    header.write_u8(K_END)?;
+    Ok(())
 }
 
 pub(crate) fn write_u64<W: Write>(header: &mut W, mut value: u64) -> std::io::Result<()> {
@@ -1830,6 +2028,7 @@ fn encode_pulled<const CHECKSUM: bool, W: Write>(
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_entry<R: Read, O: Write>(
     content_methods: &Arc<Vec<EncoderConfiguration>>,
+    iv: FolderIv,
     entry: ArchiveEntry,
     r: &mut R,
     output: O,
@@ -1838,6 +2037,7 @@ fn encode_entry<R: Read, O: Write>(
 ) -> Result<EncodedFolder> {
     encode_entry_input(
         content_methods,
+        iv,
         entry,
         FolderInput::Local(r),
         output,
@@ -1848,6 +2048,7 @@ fn encode_entry<R: Read, O: Write>(
 
 fn encode_entry_input<O: Write>(
     content_methods: &Arc<Vec<EncoderConfiguration>>,
+    iv: FolderIv,
     entry: ArchiveEntry,
     mut r: FolderInput<'_>,
     output: O,
@@ -1867,6 +2068,7 @@ fn encode_entry_input<O: Write>(
         head,
         folder: declared_size([&entry]).or(folder),
         limit: folder.filter(|_| exact),
+        iv,
     };
     // An exact size is the head, all of it: the source is not read again.
     let mut ended = std::io::empty();
@@ -1890,6 +2092,8 @@ struct SizedFolder {
     head: Vec<u8>,
     folder: Option<u64>,
     limit: Option<u64>,
+    /// Where the folder's AES IV comes from.
+    iv: FolderIv,
 }
 
 fn encode_sized_entry<O: Write>(
@@ -1905,12 +2109,13 @@ fn encode_sized_entry<O: Write>(
         head,
         folder,
         limit,
+        iv,
     } = sized;
     let mut compressed_len = 0;
     let mut compressed = CompressWrapWriter::new(output, &mut compressed_len);
     let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(content_methods.len() - 1);
     let mut out = std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
-    let methods = folder_methods(content_methods, folder)?;
+    let methods = folder_methods(content_methods, folder, iv)?;
     let mut bcj2 = None;
     let pulled = match methods.split_last() {
         Some((first, _)) => r.plan(first)?,
@@ -2154,7 +2359,9 @@ impl<W: Write> Write for CompressWrapWriter<'_, W> {
 /// **This holds the entire compressed block in memory** until it is pushed, where
 /// [`ArchiveWriter::push_archive_entries`] streams into the output as it encodes. That is inherent
 /// to preparing a block off-thread, and it is what a caller sizing its batches is signing up for:
-/// peak memory is roughly the compressed size of every block in flight at once.
+/// peak memory is roughly the compressed size of every block in flight at once. A caller that has
+/// somewhere to put the bytes already, such as the file the archive is being assembled in, codes
+/// the block there with [`stream_block`] instead.
 #[derive(Debug)]
 pub struct PreparedBlock {
     compressed: Vec<u8>,
@@ -2239,7 +2446,8 @@ impl PreparedBlock {
 ///
 /// Mirrors the encoding half of [`ArchiveWriter::push_archive_entries`], writing into memory instead
 /// of the archive. Safe to call on a worker thread; the result is appended later with
-/// [`ArchiveWriter::push_prepared_block`], which is what fixes the order.
+/// [`ArchiveWriter::push_prepared_block`], which is what fixes the order. An encrypted block draws
+/// its AES IV from the OS random source; [`prepare_block_with_iv`] derives it from a seed instead.
 ///
 /// Returns an error if `methods` is empty, or if `entries` and `reader` differ in length.
 pub fn prepare_block<R: Read>(
@@ -2247,17 +2455,142 @@ pub fn prepare_block<R: Read>(
     entries: Vec<ArchiveEntry>,
     reader: Vec<SourceReader<R>>,
 ) -> Result<PreparedBlock> {
-    if methods.is_empty() {
-        return Err(Error::invalid_argument(
-            "prepare_block: `methods` must not be empty",
+    prepare_block_with_iv(methods, entries, reader, BlockIv::Random)
+}
+
+/// [`prepare_block`], with the block's AES IV taken from `iv`: with
+/// [`BlockIv::Seeded`] the block is the same bytes on every run, and the same
+/// bytes the writer codes for that folder under that seed. Without AES in
+/// `methods`, `iv` is not used.
+///
+/// # Errors
+///
+/// As [`prepare_block`].
+pub fn prepare_block_with_iv<R: Read>(
+    methods: Arc<Vec<EncoderConfiguration>>,
+    entries: Vec<ArchiveEntry>,
+    reader: Vec<SourceReader<R>>,
+    iv: BlockIv,
+) -> Result<PreparedBlock> {
+    let mut out: Vec<u8> = Vec::new();
+    // The bytes go straight into memory: no buffer in front of the `Vec`.
+    let block = encode_block(
+        "prepare_block",
+        methods,
+        entries,
+        reader,
+        iv,
+        &mut out,
+        false,
+    )?;
+    Ok(PreparedBlock {
+        compressed: out,
+        compressed_crc: block.compressed_crc,
+        entries: block.entries,
+        methods: block.methods,
+        sizes: block.sizes,
+        crc: block.crc,
+        sub_stream_sizes: block.sub_stream_sizes,
+        sub_stream_crcs: block.sub_stream_crcs,
+        bcj2: block.bcj2,
+    })
+}
+
+/// Compress `entries` into one solid block using `methods`, writing the
+/// compressed bytes to `out` as they are produced.
+///
+/// This is [`prepare_block_with_iv`] with the caller's writer in place of
+/// memory: the same input, methods and `iv` give the same bytes. Nothing of
+/// the block is held whole, so memory does not grow with its size; the coders
+/// hold what their settings say (an LZMA2 dictionary, for one), and the bytes
+/// on their way to `out` pass through a buffer of at most 256 KiB, which is
+/// flushed before this returns. `out` is written from wherever it stands, and
+/// is never sought.
+///
+/// What comes back describes the block: its [`BlockRecord`] - packed length,
+/// unpack sizes, checksums and sub-streams - and its entries, sizes and CRCs
+/// filled in. [`ArchiveWriter::push_streamed_block`] records it in an archive
+/// whose output already holds these bytes, at the place in pack order where
+/// the block is pushed.
+///
+/// # Errors
+///
+/// As [`prepare_block`]; also `unsupported` for a BCJ2 chain, whose three
+/// side streams are held whole until the block ends, and `invalid_argument`
+/// when no entry has data, which leaves nothing to record. A failed write to
+/// `out` returns the error; what reached `out` by then is the caller's to
+/// discard.
+pub fn stream_block<R: Read, O: Write>(
+    methods: Arc<Vec<EncoderConfiguration>>,
+    entries: Vec<ArchiveEntry>,
+    reader: Vec<SourceReader<R>>,
+    iv: BlockIv,
+    out: O,
+) -> Result<StreamedBlock> {
+    if methods
+        .iter()
+        .any(|mc| mc.method.id() == EncoderMethod::ID_BCJ2)
+    {
+        return Err(Error::unsupported(
+            "stream_block: BCJ2 holds its side streams whole; use prepare_block",
         ));
+    }
+    if !entries.iter().any(|entry| entry.has_stream) {
+        return Err(Error::invalid_argument(
+            "stream_block: no entry has data, so there is no block to record",
+        ));
+    }
+    let block = encode_block("stream_block", methods, entries, reader, iv, out, true)?;
+    let record = BlockRecord::new(
+        unpack_info::folder_descriptor(&block.methods),
+        block.sizes,
+        block.crc,
+        block.compressed_len,
+        block.compressed_crc,
+        block.sub_stream_sizes,
+        block.sub_stream_crcs,
+    )?;
+    StreamedBlock::new(record, block.entries)
+}
+
+/// A solid block [`encode_block`] coded: everything but its main pack
+/// stream's bytes, which went to the output it was given.
+struct EncodedBlock {
+    compressed_len: u64,
+    compressed_crc: u32,
+    entries: Vec<ArchiveEntry>,
+    methods: Arc<Vec<EncoderConfiguration>>,
+    sizes: Vec<u64>,
+    crc: u32,
+    sub_stream_sizes: Vec<u64>,
+    sub_stream_crcs: Vec<u32>,
+    bcj2: Option<Bcj2Packed>,
+}
+
+/// Codes one solid block into `out`, for [`prepare_block_with_iv`] and
+/// [`stream_block`]; `caller` names it in error messages. With `buffered`, the
+/// coders' output is gathered into a bounded buffer before it reaches `out`,
+/// so a coder that writes a byte at a time does not cost a write call each.
+fn encode_block<R: Read, O: Write>(
+    caller: &'static str,
+    methods: Arc<Vec<EncoderConfiguration>>,
+    entries: Vec<ArchiveEntry>,
+    reader: Vec<SourceReader<R>>,
+    iv: BlockIv,
+    out: O,
+    buffered: bool,
+) -> Result<EncodedBlock> {
+    if methods.is_empty() {
+        return Err(Error::invalid_argument(format!(
+            "{caller}: `methods` must not be empty"
+        )));
     }
 
     let mut entries = entries;
     let mut r = SeqReader::new(reader);
     if r.reader_len() != entries.len() {
         return Err(Error::invalid_argument(format!(
-            "prepare_block: {} entries against {} readers",
+            "{caller}: {} entries against {} readers",
             entries.len(),
             r.reader_len()
         )));
@@ -2266,70 +2599,39 @@ pub fn prepare_block<R: Read>(
     let (head, folder) = folder_size(&entries, &mut r).map_err(|e| {
         Error::io_msg(
             e,
-            format!("prepare_block: read source:{}", entries_names(&entries)),
+            format!("{caller}: read source:{}", entries_names(&entries)),
         )
     })?;
-    let methods = folder_methods(&methods, folder)?;
-    let mut out: Vec<u8> = Vec::new();
+    let methods = folder_methods(&methods, folder, iv.folder_iv())?;
     let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(methods.len() - 1);
     let mut bcj2 = None;
 
-    let (size, compressed_crc) = {
-        // Outer wrapper: the CRC of the compressed bytes, computed as they are produced on this
-        // thread. `push_prepared_block` would otherwise have to make a second pass over the whole
-        // buffer on the serialized side, which is the work this function exists to move off it.
-        let mut compressed_len = 0;
-        let mut compressed = CompressWrapWriter::new(&mut out, &mut compressed_len);
-        let size = {
-            let mut w = ArchiveWriter::<std::io::Cursor<Vec<u8>>>::create_writer(
-                &methods,
-                &mut compressed,
-                &mut more_sizes,
-                &mut bcj2,
-                encoder::Bcj2Sides::Threads,
-            )?;
-            let mut w = CountingWriter::new(&mut w);
-            w.write_all(&head).map_err(|e| {
-                Error::io_msg(
-                    e,
-                    format!("prepare_block: encode:{}", entries_names(&entries)),
-                )
-            })?;
-            drop(head);
-            let mut buf = input_buffer::InputBuffer::new(folder, &methods);
-            loop {
-                let n = r.read(&mut buf).map_err(|e| {
-                    Error::io_msg(
-                        e,
-                        format!("prepare_block: read source:{}", entries_names(&entries)),
-                    )
-                })?;
-                if n == 0 {
-                    break;
-                }
-                w.write_all(&buf[..n]).map_err(|e| {
-                    Error::io_msg(
-                        e,
-                        format!("prepare_block: encode:{}", entries_names(&entries)),
-                    )
-                })?;
-            }
-            w.flush().map_err(|e| {
-                Error::io_msg(
-                    e,
-                    format!("prepare_block: flush:{}", entries_names(&entries)),
-                )
-            })?;
-            w.write(&[]).map_err(|e| {
-                Error::io_msg(
-                    e,
-                    format!("prepare_block: finish:{}", entries_names(&entries)),
-                )
-            })?;
-            w.counting().get()
-        };
-        (size, compressed.crc_value())
+    // Outer wrapper: the CRC of the compressed bytes, computed as they are produced on this
+    // thread. `push_prepared_block` would otherwise have to make a second pass over the whole
+    // buffer on the serialized side, which is the work this function exists to move off it.
+    let mut compressed_len = 0;
+    let mut compressed = CompressWrapWriter::new(out, &mut compressed_len);
+    let mut coded = BlockCoding {
+        caller,
+        methods: &methods,
+        entries: &entries,
+        folder,
+        more_sizes: &mut more_sizes,
+        bcj2: &mut bcj2,
     };
+    let size = if buffered {
+        let mut buffer =
+            std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
+        let size = coded.code(head, &mut r, &mut buffer)?;
+        buffer.flush().map_err(|e| {
+            Error::io_msg(e, format!("{caller}: flush:{}", entries_names(&entries)))
+        })?;
+        size
+    } else {
+        coded.code(head, &mut r, &mut compressed)?
+    };
+    let compressed_crc = compressed.crc_value();
+    drop(compressed);
 
     let crc = fold_source_crcs(&r);
     let (sub_stream_sizes, sub_stream_crcs) = sub_streams(&mut entries, &r)?;
@@ -2338,8 +2640,8 @@ pub fn prepare_block<R: Read>(
     sizes.extend(more_sizes.iter().map(|s| s.get()));
     sizes.push(size);
 
-    Ok(PreparedBlock {
-        compressed: out,
+    Ok(EncodedBlock {
+        compressed_len,
         compressed_crc,
         entries,
         methods,
@@ -2349,6 +2651,58 @@ pub fn prepare_block<R: Read>(
         sub_stream_crcs,
         bcj2: Bcj2Packed::take(bcj2),
     })
+}
+
+/// What [`encode_block`] codes a block with.
+struct BlockCoding<'a> {
+    caller: &'static str,
+    methods: &'a Arc<Vec<EncoderConfiguration>>,
+    entries: &'a [ArchiveEntry],
+    folder: Option<u64>,
+    more_sizes: &'a mut Vec<Rc<Cell<u64>>>,
+    bcj2: &'a mut Option<encoder::Bcj2Slot>,
+}
+
+impl BlockCoding<'_> {
+    /// Codes `head`, then the rest of `r`, through the chain into `out`, and
+    /// returns how many bytes went in.
+    fn code<R: Read, O: Write>(&mut self, head: Vec<u8>, r: &mut R, out: O) -> Result<u64> {
+        let caller = self.caller;
+        let entries = self.entries;
+        let mut w = ArchiveWriter::<std::io::Cursor<Vec<u8>>>::create_writer(
+            self.methods,
+            out,
+            self.more_sizes,
+            self.bcj2,
+            encoder::Bcj2Sides::Threads,
+        )?;
+        let mut w = CountingWriter::new(&mut w);
+        w.write_all(&head).map_err(|e| {
+            Error::io_msg(e, format!("{caller}: encode:{}", entries_names(entries)))
+        })?;
+        drop(head);
+        let mut buf = input_buffer::InputBuffer::new(self.folder, self.methods);
+        loop {
+            let n = r.read(&mut buf).map_err(|e| {
+                Error::io_msg(
+                    e,
+                    format!("{caller}: read source:{}", entries_names(entries)),
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            w.write_all(&buf[..n]).map_err(|e| {
+                Error::io_msg(e, format!("{caller}: encode:{}", entries_names(entries)))
+            })?;
+        }
+        w.flush()
+            .map_err(|e| Error::io_msg(e, format!("{caller}: flush:{}", entries_names(entries))))?;
+        w.write(&[]).map_err(|e| {
+            Error::io_msg(e, format!("{caller}: finish:{}", entries_names(entries)))
+        })?;
+        Ok(w.counting().get())
+    }
 }
 
 #[cfg(test)]

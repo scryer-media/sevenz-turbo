@@ -218,6 +218,7 @@ A consumer that writes files itself gets the same policy in queryable form:
   cargo +nightly fuzz run header -- -max_total_time=600
   cargo +nightly fuzz run folder_graph -- -max_total_time=600
   cargo +nightly fuzz run unordered -- -max_total_time=600
+  cargo +nightly fuzz run writer_state -- -max_total_time=600
   ```
 
 - **The differential matrix** (`tests/differential_7zz_tests.rs`) is what says

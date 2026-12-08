@@ -730,6 +730,11 @@ impl<W> Aes256Sha256Encoder<W> {
         })
     }
 
+    /// The writer the ciphertext goes to.
+    pub(crate) fn get_mut(&mut self) -> &mut W {
+        &mut self.output
+    }
+
     /// Encrypts and writes the whole blocks at the front of `buffer`, keeping
     /// the partial block after them for the next write.
     fn write_whole_blocks(&mut self) -> std::io::Result<()>

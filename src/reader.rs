@@ -1710,12 +1710,26 @@ impl Archive {
         // well would put a CRC-32 back on the consuming thread, which is the
         // one place the multi-threaded path must not spend time. See
         // `BlockDecoder::for_each_entries`.
-        if block.has_crc && opts.verify_checksums && !opts.folding_checksums() {
-            decoder = Box::new(Crc32VerifyingReader::new(
-                decoder,
-                unpack_size as u64,
-                block.crc,
-            ));
+        //
+        // An encoded header holds its CRC in its block or, from some writers,
+        // only in the SubStreamsInfo. Either is checked: it is what detects a
+        // damaged compressed header, and what tells a wrong password whose
+        // decrypted bytes happen to decode.
+        let header_crc = if block.has_crc {
+            Some(block.crc)
+        } else {
+            archive
+                .sub_streams_info
+                .as_ref()
+                .filter(|info| block.num_unpack_sub_streams == 1 && info.has_crc.contains(0))
+                .and_then(|info| info.crcs.first().copied())
+                .map(u64::from)
+        };
+        if let Some(crc) = header_crc
+            && opts.verify_checksums
+            && !opts.folding_checksums()
+        {
+            decoder = Box::new(Crc32VerifyingReader::new(decoder, unpack_size as u64, crc));
         }
 
         Ok((decoder, unpack_size))

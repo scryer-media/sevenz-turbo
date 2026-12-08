@@ -495,6 +495,45 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.3
+
+- `ArchiveWriter::set_aes_iv_seed` derives every AES IV the writer uses, for
+  each folder and for the encrypted header, from a 32-byte seed instead of
+  drawing it, so the same seed, salt, password and inputs write the same
+  archive byte for byte. A folder's IV comes from the position of its first
+  entry, so the threaded and serial non-solid routes write one archive. A
+  seed is for one archive only. Without a seed IVs are drawn as before.
+- `ArchiveWriter::set_store_header` writes the end header stored, or, with
+  header encryption, encrypted by AES alone. The pack streams' checksums are
+  left out, so the header's length does not depend on what the files hold.
+- `stream_block` codes a block into the caller's writer as it goes, with
+  memory that does not grow with the block, and returns a `StreamedBlock`: a
+  `BlockRecord` of sizes and checksums, and the entries.
+  `ArchiveWriter::push_streamed_block` records a block whose bytes are already
+  in the output. `BlockIv` and `prepare_block_with_iv` derive a block's AES IV
+  from the seed and the position of its first entry, as the writer does;
+  `stream_block` takes one too. BCJ2 is not supported there.
+- Stored entries can be written a piece at a time: `start_stored_entry`,
+  `write_stored` and `finish_stored_entry`, with `stored_progress` after each
+  write giving the bytes written, their CRC-32, the pack stream's CRC-32 and
+  the last cipher block.
+- `ArchiveWriter::predict_size` gives the archive's exact length, and its end
+  header's, before any data is written, from a list of `PlannedEntry`; it
+  needs the stored header. `stored_packed_len` gives what one stored entry
+  takes.
+- `ArchiveWriter::checkpoint` and `ArchiveWriter::resume` save a writer as a
+  `WriterCheckpoint` and rebuild it on the half-written output, including part
+  way through a stored entry, so that it finishes the same archive byte for
+  byte. The header settings are not saved: set them again after `resume`.
+- The reader checks the CRC of an encoded header when it is stored in the
+  SubStreamsInfo and not in the header's block. A compressed header whose
+  stored CRC does not match is refused with a checksum error; before, it was
+  read without that check. From sevenz-rust2 #172.
+- The writer stores the CRC of an encoded (compressed or encrypted) header in
+  the header's block, and no longer in a SubStreamsInfo. 7-Zip checks an
+  encoded header against the block's CRC only, so it now detects a damaged
+  header in an archive this crate wrote. From sevenz-rust2 #172.
+
 ## 0.31.2
 
 - On Unix, filesystem compression stores regular-file modes, and extraction

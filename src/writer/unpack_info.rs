@@ -84,6 +84,30 @@ impl UnpackInfo {
         self.blocks.last_mut().expect("just pushed")
     }
 
+    /// A block whose coders are already serialized, as `coders`: one
+    /// [`BlockRecord`](super::BlockRecord) describes.
+    pub(crate) fn add_described(
+        &mut self,
+        coders: Arc<[u8]>,
+        sizes: Vec<u64>,
+        crc: u32,
+        sub_stream_sizes: Vec<u64>,
+        sub_stream_crcs: Vec<u32>,
+    ) {
+        self.blocks.push(BlockInfo {
+            methods: coders,
+            sizes: sizes.into(),
+            crc,
+            extra: Some(Box::new(BlockExtra {
+                num_sub_unpack_streams: sub_stream_sizes.len() as u64,
+                sub_stream_sizes: sub_stream_sizes.into_boxed_slice(),
+                sub_stream_crcs: sub_stream_crcs.into_boxed_slice(),
+                bcj2: None,
+                raw_pack_streams: None,
+            })),
+        });
+    }
+
     /// A block copied from another archive by `ArchiveWriter::push_raw_block`,
     /// whose coders are written back as the reader parsed them.
     pub(crate) fn add_raw(
@@ -139,7 +163,27 @@ impl UnpackInfo {
             .sum()
     }
 
+    /// The UnpackInfo of the archive's data folders. Their CRCs go in the
+    /// SubStreamsInfo, as 7-Zip writes them.
     pub(crate) fn write_to<H: Write>(&mut self, header: &mut H) -> std::io::Result<()> {
+        self.write_folders(header, false)
+    }
+
+    /// The UnpackInfo of an encoded header, with the CRC of its block. 7-Zip
+    /// checks an encoded header against this CRC and no other, so the block
+    /// is where it goes, with no SubStreamsInfo after it.
+    pub(crate) fn write_to_with_block_crcs<H: Write>(
+        &mut self,
+        header: &mut H,
+    ) -> std::io::Result<()> {
+        self.write_folders(header, true)
+    }
+
+    fn write_folders<H: Write>(
+        &mut self,
+        header: &mut H,
+        with_block_crcs: bool,
+    ) -> std::io::Result<()> {
         header.write_u8(K_UNPACK_INFO)?;
         header.write_u8(K_FOLDER)?;
         write_u64(header, self.blocks.len() as u64)?;
@@ -159,8 +203,13 @@ impl UnpackInfo {
                 write_u64(header, size)?;
             }
         }
-        // 7zip doesn't write CRC values in the folder section of the unpack info. Instead,
-        // it writes it only in the substreams info (even for non-solid archives).
+        if with_block_crcs {
+            header.write_u8(K_CRC)?;
+            header.write_u8(1)?; // every CRC is defined
+            for block in self.blocks.iter() {
+                header.write_u32(block.crc)?;
+            }
+        }
         header.write_u8(K_END)?;
         Ok(())
     }
@@ -268,6 +317,28 @@ impl BlockInfo {
         self.extra
             .as_ref()
             .map_or(&[], |extra| &extra.sub_stream_crcs)
+    }
+
+    /// The block as a [`BlockRecord`](super::BlockRecord) states it, but for
+    /// its pack stream: serialized coders, unpack sizes, CRC, and the sizes
+    /// and CRCs of its sub-streams. `None` for a block with more than one
+    /// pack stream (BCJ2, or a copied block whose graph names several).
+    pub(crate) fn record_parts(&self) -> Option<RecordParts<'_>> {
+        if let Some(extra) = &self.extra
+            && (extra.bcj2.is_some() || extra.raw_pack_streams.is_some_and(|n| n != 1))
+        {
+            return None;
+        }
+        // One sub-stream is written without its size, which is the block's.
+        let sub_streams = (self.num_sub_unpack_streams() != 1
+            || !self.sub_stream_sizes().is_empty())
+        .then(|| {
+            (
+                self.sub_stream_sizes().to_vec(),
+                self.sub_stream_crcs().to_vec(),
+            )
+        });
+        Some((&self.methods, self.sizes.to_vec(), self.crc, sub_streams))
     }
 
     pub(crate) fn set_bcj2(&mut self, sizes: Option<Bcj2SideSizes>) {
@@ -419,6 +490,20 @@ impl HeaderMethod {
         }
         Ok(())
     }
+}
+
+/// What [`BlockInfo::record_parts`] returns: serialized coders, unpack sizes,
+/// CRC, sub-stream sizes and sub-stream CRCs.
+pub(crate) type RecordParts<'a> = (&'a [u8], Vec<u64>, u32, Option<(Vec<u64>, Vec<u32>)>);
+
+/// The coders of a folder coded with `methods`, as the header records them:
+/// what [`UnpackInfo::add`] writes for that folder.
+pub(crate) fn folder_descriptor(methods: &[EncoderConfiguration]) -> Vec<u8> {
+    let stored: Vec<HeaderMethod> = methods.iter().map(HeaderMethod::from).collect();
+    let mut header = Vec::new();
+    HeaderMethod::write_folder(&stored, &mut header)
+        .expect("writing a folder descriptor to Vec cannot fail");
+    header
 }
 
 /// Writes a block's coders back as the reader parsed them, the inverse of
