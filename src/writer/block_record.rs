@@ -9,6 +9,7 @@ use super::*;
 ///
 /// Without AES in the block's methods there is no IV and this is not used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum BlockIv {
     /// Drawn from the OS random source, as [`prepare_block`] draws it.
     Random,
@@ -197,15 +198,35 @@ fn parse_coders(mut bytes: &[u8]) -> Option<(usize, Option<usize>)> {
         }
     }
     // A chain of n single-stream coders binds n - 1 pairs and leaves one
-    // input for the pack stream, which is then implied.
+    // input for the pack stream, which is then implied. Each pair feeds one
+    // coder's input from another coder's output; `feeds[c]` is the coder
+    // whose output coder `c` reads.
+    let count = count as usize;
+    let mut feeds = [None::<usize>; MAX_CODERS as usize];
+    let mut output_bound = [false; MAX_CODERS as usize];
     for _ in 1..count {
-        let input = read_number(&mut bytes)?;
-        let output = read_number(&mut bytes)?;
-        if input >= count || output >= count {
+        let input = usize::try_from(read_number(&mut bytes)?).ok()?;
+        let output = usize::try_from(read_number(&mut bytes)?).ok()?;
+        if input >= count || output >= count || input == output {
             return None;
         }
+        // No input is fed twice and no output feeds two inputs.
+        if feeds[input].is_some() || std::mem::replace(&mut output_bound[output], true) {
+            return None;
+        }
+        feeds[input] = Some(output);
     }
-    bytes.is_empty().then_some((count as usize, aes))
+    if !bytes.is_empty() {
+        return None;
+    }
+    // One coder's output is left unbound: the folder's own. Walking from it
+    // through each coder's feed must visit every coder once, or the pairs
+    // hold a cycle or leave coders apart.
+    let mut at = (0..count).find(|&coder| !output_bound[coder])?;
+    for _ in 1..count {
+        at = feeds[at]?;
+    }
+    feeds[at].is_none().then_some((count, aes))
 }
 
 /// Reads one 7z variable-length number.
@@ -348,6 +369,26 @@ mod tests {
         let mut out = Vec::new();
         write_u64(&mut out, value).unwrap();
         out
+    }
+
+    #[test]
+    fn bind_pairs_must_form_one_chain() {
+        // Three COPY coders: count, then (flags, id) each, then two pairs.
+        let coders = |pairs: [u8; 4]| {
+            let mut bytes = vec![3, 1, 0, 1, 0, 1, 0];
+            bytes.extend(pairs);
+            bytes
+        };
+        // 0 reads 1, 1 reads 2: one chain.
+        assert_eq!(parse_coders(&coders([0, 1, 1, 2])), Some((3, None)));
+        // The same pair twice.
+        assert_eq!(parse_coders(&coders([1, 0, 1, 0])), None);
+        // One output feeding two inputs.
+        assert_eq!(parse_coders(&coders([0, 2, 1, 2])), None);
+        // A cycle of two, the third coder apart.
+        assert_eq!(parse_coders(&coders([0, 1, 1, 0])), None);
+        // A coder reading itself.
+        assert_eq!(parse_coders(&coders([0, 0, 1, 2])), None);
     }
 
     #[test]

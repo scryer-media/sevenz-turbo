@@ -362,6 +362,7 @@ impl WriterCheckpoint {
 
 /// One entry an archive will hold, for [`ArchiveWriter::predict_size`].
 #[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
 pub enum PlannedEntry<'a> {
     /// An entry stored in a folder of its own with the writer's content
     /// methods (`[COPY]` or `[AES-256, COPY]`), holding `size` bytes: one
@@ -613,9 +614,12 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                 padded + record.len() as u64
             }
         };
+        let total_len = packs
+            .checked_add(end_header_len)
+            .ok_or_else(|| Error::invalid_argument("the archive ends past any file"))?;
         Ok(PredictedSize {
             end_header_len,
-            total_len: packs + end_header_len,
+            total_len,
         })
     }
 

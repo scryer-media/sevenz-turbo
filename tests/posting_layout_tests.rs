@@ -7,7 +7,6 @@
 use std::{
     cell::{Cell, RefCell},
     io::{Cursor, Read, Seek, SeekFrom, Write},
-    path::Path,
     rc::Rc,
     sync::Arc,
 };
@@ -17,7 +16,6 @@ use sevenz_turbo::{encoder_options::Lzma2Options, *};
 const SEED: [u8; 32] = [42; 32];
 #[cfg(feature = "aes256")]
 const PASSWORD: &str = "posting-layout";
-const SEVEN_ZZ: &str = "/opt/homebrew/bin/7zz";
 
 // ---------------------------------------------------------------- content
 
@@ -562,16 +560,30 @@ fn assert_reads(bytes: &[u8], expected: &[(String, Vec<u8>)], aes: bool, label: 
     }
 }
 
-/// `7zz t` on the archive, when the oracle is installed. Never fetched.
+/// Is the `7zz` oracle available? With `SEVENZ_TURBO_7ZZ_REQUIRED` set, a
+/// missing one fails the test rather than skipping it.
+fn have_7zz() -> bool {
+    let found = std::process::Command::new("7zz")
+        .arg("i")
+        .output()
+        .is_ok_and(|o| o.status.success());
+    assert!(
+        found || std::env::var_os("SEVENZ_TURBO_7ZZ_REQUIRED").is_none(),
+        "SEVENZ_TURBO_7ZZ_REQUIRED is set but 7zz does not run"
+    );
+    found
+}
+
+/// `7zz t` on the archive, when the oracle is on `PATH`. Never fetched.
 fn seven_zz_tests(bytes: &[u8], aes: bool, label: &str) {
-    if !Path::new(SEVEN_ZZ).exists() {
-        eprintln!("skipping 7zz t for {label}: {SEVEN_ZZ} is not installed");
+    if !have_7zz() {
+        eprintln!("skipping 7zz t for {label}: 7zz is not on PATH");
         return;
     }
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(format!("{label}.7z"));
     std::fs::write(&path, bytes).unwrap();
-    let mut command = std::process::Command::new(SEVEN_ZZ);
+    let mut command = std::process::Command::new("7zz");
     command.arg("t");
     #[cfg(feature = "aes256")]
     command.arg(if aes {
@@ -1139,4 +1151,54 @@ fn a_checkpoint_after_a_block_resumes() {
         };
         assert!(run(false) == run(true), "aes {aes}");
     }
+}
+
+/// An output that only keeps its position, so an archive may end anywhere.
+#[derive(Default)]
+struct PositionOnly(u64);
+
+impl std::io::Write for PositionOnly {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl std::io::Seek for PositionOnly {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.0 = match to {
+            std::io::SeekFrom::Start(at) => at,
+            std::io::SeekFrom::Current(by) => self.0.saturating_add_signed(by),
+            std::io::SeekFrom::End(by) => 0u64.saturating_add_signed(by),
+        };
+        Ok(self.0)
+    }
+}
+
+#[test]
+fn a_predicted_length_past_any_file_is_refused() {
+    // One stored block that ends 32 bytes short of the largest offset: the
+    // packed data fits a u64, the end header after it does not.
+    let len = u64::MAX - 64;
+    let mut entry = ArchiveEntry::new_file("huge");
+    entry.size = len;
+    entry.has_stream = true;
+    let record = BlockRecord::new(vec![1, 1, 0], vec![len], 0, len, 0, vec![len], vec![0]).unwrap();
+    let checkpoint = WriterCheckpoint::new(vec![entry], vec![record], None, None);
+    let mut writer = ArchiveWriter::resume(
+        PositionOnly::default(),
+        vec![EncoderMethod::COPY.into()],
+        checkpoint,
+    )
+    .unwrap();
+    writer.set_store_header(true);
+    let error = writer.predict_size(&[]).unwrap_err();
+    assert!(
+        format!("{error:?}").contains("the archive ends past any file"),
+        "expected a refusal, got {error:?}"
+    );
 }
