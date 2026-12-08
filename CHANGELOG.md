@@ -525,6 +525,10 @@ arm, and this crate can add a variant without a breaking release.
   `WriterCheckpoint` and rebuild it on the half-written output, including part
   way through a stored entry, so that it finishes the same archive byte for
   byte. The header settings are not saved: set them again after `resume`.
+- The reader checks the CRC of an encoded header when it is stored in the
+  SubStreamsInfo and not in the header's block. A compressed header whose
+  stored CRC does not match is refused with a checksum error; before, it was
+  read without that check. From sevenz-rust2 #172.
 
 ## 0.31.2
 
