@@ -529,6 +529,10 @@ arm, and this crate can add a variant without a breaking release.
   SubStreamsInfo and not in the header's block. A compressed header whose
   stored CRC does not match is refused with a checksum error; before, it was
   read without that check. From sevenz-rust2 #172.
+- The writer stores the CRC of an encoded (compressed or encrypted) header in
+  the header's block, and no longer in a SubStreamsInfo. 7-Zip checks an
+  encoded header against the block's CRC only, so it now detects a damaged
+  header in an archive this crate wrote. From sevenz-rust2 #172.
 
 ## 0.31.2
 

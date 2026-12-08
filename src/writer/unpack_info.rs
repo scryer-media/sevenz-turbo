@@ -163,7 +163,27 @@ impl UnpackInfo {
             .sum()
     }
 
+    /// The UnpackInfo of the archive's data folders. Their CRCs go in the
+    /// SubStreamsInfo, as 7-Zip writes them.
     pub(crate) fn write_to<H: Write>(&mut self, header: &mut H) -> std::io::Result<()> {
+        self.write_folders(header, false)
+    }
+
+    /// The UnpackInfo of an encoded header, with the CRC of its block. 7-Zip
+    /// checks an encoded header against this CRC and no other, so the block
+    /// is where it goes, with no SubStreamsInfo after it.
+    pub(crate) fn write_to_with_block_crcs<H: Write>(
+        &mut self,
+        header: &mut H,
+    ) -> std::io::Result<()> {
+        self.write_folders(header, true)
+    }
+
+    fn write_folders<H: Write>(
+        &mut self,
+        header: &mut H,
+        with_block_crcs: bool,
+    ) -> std::io::Result<()> {
         header.write_u8(K_UNPACK_INFO)?;
         header.write_u8(K_FOLDER)?;
         write_u64(header, self.blocks.len() as u64)?;
@@ -183,8 +203,13 @@ impl UnpackInfo {
                 write_u64(header, size)?;
             }
         }
-        // 7zip doesn't write CRC values in the folder section of the unpack info. Instead,
-        // it writes it only in the substreams info (even for non-solid archives).
+        if with_block_crcs {
+            header.write_u8(K_CRC)?;
+            header.write_u8(1)?; // every CRC is defined
+            for block in self.blocks.iter() {
+                header.write_u32(block.crc)?;
+            }
+        }
         header.write_u8(K_END)?;
         Ok(())
     }

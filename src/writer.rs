@@ -1824,8 +1824,7 @@ fn write_encoded_header_record<H: Write>(
     unpack_info.add(methods, sizes, crc);
     header.write_u8(K_ENCODED_HEADER)?;
     pack_info.write_to(header)?;
-    unpack_info.write_to(header)?;
-    unpack_info.write_substreams(header)?;
+    unpack_info.write_to_with_block_crcs(header)?;
     header.write_u8(K_END)?;
     Ok(())
 }
