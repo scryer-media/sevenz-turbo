@@ -47,7 +47,8 @@ pub struct ArchiveLimits {
     /// and header parsing. Parsing counts buffered headers and their logical
     /// metadata tables, including the stream map and up to three UTF-8 bytes
     /// per UTF-16 unit. This is not a process memory limit. Allocator slack,
-    /// short-lived parser scratch and the optional lazy lookup index are extra.
+    /// short-lived parser scratch (with the scan of at most 1 MiB for a lost
+    /// end header) and the optional lazy lookup index are extra.
     ///
     /// Default: no limit. Bounds [`Archive::decoder_memory_estimate`], which
     /// is dominated by the dictionary a block declares, and, when a header or
