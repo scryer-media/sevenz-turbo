@@ -162,6 +162,38 @@ fn a_memory_limit_refuses_the_archive_before_decoding() {
 }
 
 #[test]
+fn header_memory_includes_the_entry_table_before_decode() {
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    writer.set_store_header(true);
+    for n in 0..32 {
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_directory(&format!("folder-{n}")),
+                None::<&[u8]>,
+            )
+            .unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    // The complete stored header fits. Building the table of entries in
+    // addition to that buffer needs a larger budget.
+    let small = ArchiveLimits::memory(bytes.len() as u64);
+    let error = Archive::read_with_limits(&mut Cursor::new(&bytes), &Password::empty(), &small)
+        .unwrap_err();
+    assert_eq!(error.limit_hit(), Some(sevenz_turbo::Limit::MemoryBytes));
+    let result = ArchiveReader::with_limits(Cursor::new(&bytes), Password::empty(), small);
+    assert!(
+        matches!(result, Err(error) if error.limit_hit() == Some(sevenz_turbo::Limit::MemoryBytes))
+    );
+    let archive = Archive::read_with_limits(
+        &mut Cursor::new(&bytes),
+        &Password::empty(),
+        &ArchiveLimits::memory(MIB),
+    )
+    .unwrap();
+    assert_eq!(archive.files.len(), 32);
+}
+
+#[test]
 fn an_end_header_limit_refuses_before_buffering_it() {
     let bytes = archive_bytes(vec![lzma2_config(1 << 20)], 3, false);
     let result = ArchiveReader::with_limits(

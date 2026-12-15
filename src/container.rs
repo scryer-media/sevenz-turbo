@@ -43,7 +43,12 @@ const MIB: u64 = 1024 * KIB;
     wasm_bindgen::prelude::wasm_bindgen
 )]
 pub struct ArchiveLimits {
-    /// Largest decoder footprint the caller will allow, in bytes.
+    /// Budget in bytes for each of two independent costs: decoder memory
+    /// and header parsing. Parsing counts buffered headers and their logical
+    /// metadata tables, including the stream map and up to three UTF-8 bytes
+    /// per UTF-16 unit. This is not a process memory limit. Allocator slack,
+    /// short-lived parser scratch (with the scan of at most 1 MiB for a lost
+    /// end header) and the optional lazy lookup index are extra.
     ///
     /// Default: no limit. Bounds [`Archive::decoder_memory_estimate`], which
     /// is dominated by the dictionary a block declares, and, when a header or
@@ -147,15 +152,14 @@ pub struct ArchiveLimits {
     /// during extraction. A fresh password or clone starts a fresh budget; a
     /// clone shares the keys already derived, so a hit on one costs it nothing.
     pub max_aes_kdf_rounds: u64,
-    /// Whether an entry whose stored name would escape the extraction
-    /// directory makes the archive unreadable.
+    /// Reject the entire archive at open if any stored name fails
+    /// [`ArchiveEntry::is_unsafe_path`]. Both slashes separate components.
+    /// All targets reject empty names, roots, parent components, drives and
+    /// NULs. Windows and wasm32 also reject device names such as `aux.txt`,
+    /// colons and components ending in a dot or space, except `.` itself.
     ///
-    /// Default: false — the names are reported as they are stored, and
-    /// [`ArchiveEntry::is_unsafe_path`] says which ones are dangerous, because
-    /// a reader is not always a writer and a consumer listing an archive
-    /// should see what it actually contains. A consumer that extracts to a
-    /// directory should set this, and then no entry it is handed can contain
-    /// `..`, a root, a drive letter, a NUL or a backslash.
+    /// Default: false. Listing can inspect the original names. Enable this
+    /// when extracting to a directory.
     ///
     /// [`ArchiveEntry::is_unsafe_path`]: crate::ArchiveEntry::is_unsafe_path
     pub reject_unsafe_paths: bool,

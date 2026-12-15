@@ -338,9 +338,8 @@ impl ArchiveEntry {
     /// Why this entry's stored name is not safe to join to an extraction
     /// directory, or `None` when it is.
     ///
-    /// The name in an archive is a string the archive chose, and joining it to
-    /// a directory is how an archive writes outside that directory. Everything
-    /// here is a way of doing that:
+    /// The check covers path traversal and platform-specific names that
+    /// can refer to a device, a stream or a different file:
     ///
     /// - an empty name, which resolves to the directory itself;
     /// - a `..` component, which walks out of it — including as a backslash
@@ -348,13 +347,14 @@ impl ArchiveEntry {
     ///   only splits on `/` sees one harmless name where Windows sees two;
     /// - a leading `/` or `\`, which ignores the directory entirely;
     /// - a drive letter or a UNC prefix, for the same reason;
+    /// - on Windows and wasm32, a device name, colon, trailing dot or trailing space;
     /// - a NUL, which truncates the path in any C API it reaches.
     #[must_use]
     pub fn unsafe_path_reason(&self) -> Option<&'static str> {
         unsafe_path_reason(&self.name)
     }
 
-    /// Whether this entry's stored name would escape an extraction directory.
+    /// Whether this entry's stored name is unsafe for extraction.
     ///
     /// See [`ArchiveEntry::unsafe_path_reason`], which says which way.
     #[must_use]
@@ -366,9 +366,38 @@ impl ArchiveEntry {
 /// Bit 15 of the Windows attributes: the high sixteen carry a Unix mode.
 const UNIX_EXTENSION: u32 = 0x8000;
 
+// Win32 recognizes device stems even with an extension or a space before
+// the extension. Only the ASCII letters fold. The three superscripts are
+// also device numbers on Windows.
+fn windows_device_name(part: &str) -> bool {
+    let stem = part
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"]
+        .iter()
+        .any(|name| stem.eq_ignore_ascii_case(name))
+    {
+        return true;
+    }
+    let Some((prefix, number)) = stem.split_at_checked(3) else {
+        return false;
+    };
+    (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+        && matches!(
+            number,
+            "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+        )
+}
+
 /// The shared implementation of [`ArchiveEntry::unsafe_path_reason`], also used
 /// by the reader when the caller has asked for unsafe names to be refused.
 pub(crate) fn unsafe_path_reason(name: &str) -> Option<&'static str> {
+    path_reason(name, cfg!(any(windows, target_arch = "wasm32")))
+}
+
+fn path_reason(name: &str, windows: bool) -> Option<&'static str> {
     if name.is_empty() {
         return Some("the entry has no name");
     }
@@ -389,6 +418,14 @@ pub(crate) fn unsafe_path_reason(name: &str) -> Option<&'static str> {
         let bytes = component.as_bytes();
         if bytes.len() >= 2 && bytes[1] == b':' && bytes[0].is_ascii_alphabetic() {
             return Some("the name names a drive");
+        }
+        if windows && component != "." {
+            if component.contains(':') || component.ends_with(['.', ' ']) {
+                return Some("the component is not a regular Windows file name");
+            }
+            if windows_device_name(component) {
+                return Some("the component names a Windows device");
+            }
         }
     }
     None
@@ -638,11 +675,17 @@ impl Default for SubStreamOffsets {
 }
 
 impl SubStreamOffsets {
+    // Shared with the header budget, which reserves this table during
+    // parsing even though the map is built after the header is released.
+    pub(crate) fn needs_table(mut counts: impl Iterator<Item = usize>) -> bool {
+        counts.any(|count| count != 1)
+    }
+
     pub(crate) fn from_counts<I>(counts: I) -> Result<Self, crate::Error>
     where
         I: ExactSizeIterator<Item = usize> + Clone,
     {
-        if counts.clone().all(|count| count == 1) {
+        if !Self::needs_table(counts.clone()) {
             return Ok(Self::Identity(counts.len()));
         }
         let mut offsets = Vec::with_capacity(counts.len());
@@ -749,5 +792,54 @@ mod metadata_snapshot_tests {
                 Some(1)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod windows_name_tests {
+    use super::*;
+    #[test]
+    fn windows_device_stems_are_distinct_from_ordinary_names() {
+        for name in [
+            "Con",
+            "prn.txt",
+            "AUX .log",
+            "nul",
+            "ConIn$",
+            "conout$.txt",
+            "com1",
+            "COM0",
+            "lPt0.txt",
+            "LPT9.dat",
+            "Com²",
+            "lpt³",
+        ] {
+            assert!(windows_device_name(name), "{name}");
+        }
+        for name in ["console", "x.aux", "COM10", "lpt", "éé", "日本語", "file."] {
+            assert!(!windows_device_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn windows_component_rules_are_host_specific() {
+        for name in [
+            "dir/aux.txt",
+            "dir/COM0",
+            "dir/LPT0.txt",
+            "dir/part.",
+            "dir/part ",
+            "dir/part:stream",
+            r"dir\LPT²",
+        ] {
+            assert_eq!(
+                unsafe_path_reason(name).is_some(),
+                cfg!(any(windows, target_arch = "wasm32")),
+                "{name}"
+            );
+            assert!(path_reason(name, true).is_some(), "{name}");
+            assert!(path_reason(name, false).is_none(), "{name}");
+        }
+        assert_eq!(path_reason("./dir/普通.txt", true), None);
     }
 }

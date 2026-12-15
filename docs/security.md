@@ -58,7 +58,7 @@ sets them, because only the caller knows what it can afford.
 
 | Field | Default | The attack it closes | When it is hit |
 | --- | --- | --- | --- |
-| `memory_limit_bytes` | unlimited | A block declaring a 4 GiB dictionary. A header or block chaining several coders that each fit it alone. Bounds `Archive::decoder_memory_estimate`, and, for every decode including the encoded header's, the sum of the chain's LZMA, LZMA2 and PPMd coders before any of them is built. Both charge each such coder one figure, rounded to the same whole KiB: its window as the decoder allocates it (clamped to the coder's output, rounded up as `lzma-turbo` rounds it), unless lent, and its state, an LZMA coder's probability table at its `lc + lp` (about 6 MiB at `lc = 8, lp = 4`) when that is over the 1 MiB margin, so a limit the estimate fits is never refused mid-decode; caps the zstd window at what that sum leaves. | `Error::MemoryLimited` (from the estimate) / `Error::MaxMemLimited` (a chain or coder at decode time, carrying the chain's total) before the decoder exists. A parallel LZMA2 decode that cannot fit its in-flight runs in the budget degrades to single-threaded instead of failing. |
+| `memory_limit_bytes` | unlimited | Parsing separately charges the buffered and decoded headers, entry and stream tables, coders, properties, names (up to three UTF-8 bytes per UTF-16 unit) and stream map against one budget. Logical sizes exclude allocator slack, parser scratch (with the scan of at most 1 MiB for a lost end header) and the lazy name index. Decoder costs are checked separately. A block declaring a 4 GiB dictionary. A header or block chaining several coders that each fit it alone. Bounds `Archive::decoder_memory_estimate`, and, for every decode including the encoded header's, the sum of the chain's LZMA, LZMA2 and PPMd coders before any of them is built. Both charge each such coder one figure, rounded to the same whole KiB: its window as the decoder allocates it (clamped to the coder's output, rounded up as `lzma-turbo` rounds it), unless lent, and its state, an LZMA coder's probability table at its `lc + lp` (about 6 MiB at `lc = 8, lp = 4`) when that is over the 1 MiB margin, so a limit the estimate fits is never refused mid-decode; caps the zstd window at what that sum leaves. | `Error::MemoryLimited` (from the estimate) / `Error::MaxMemLimited` (a chain or coder at decode time, carrying the chain's total) before the decoder exists. A parallel LZMA2 decode that cannot fit its in-flight runs in the budget degrades to single-threaded instead of failing. |
 | `window_allocator` | none | Not a bound: the caller's own memory for LZMA and LZMA2 dictionaries and PPMd model arenas over `max_in_ram_window_bytes` (for example a memory-mapped scratch file). The rule is per buffer: a lent buffer counts nothing against `memory_limit_bytes`, one at or under `max_in_ram_window_bytes` is RAM and counted, and the coder's other state is always counted. Every LZMA2 decoder takes the allocator, so a threaded decode lends each worker buffer over the limit whether or not its dictionary is, each at most `lzma-turbo`'s worker bound for the dictionary (four dictionaries held to 1 MiB..=256 MiB, or the dictionary if larger) and at most `max_lent_window_bytes`, on the caller's thread count; a positional LZMA2 run (`PositionalLzma2Folder`) lends its ring, asked once per run. On `wasm32-unknown-unknown` the field is skipped by `wasm-bindgen`: Rust callers set it as anywhere else, JavaScript callers cannot and decode every window in RAM. An encoded header takes the same decision, its window clamped to `max_header_unpacked_bytes`. Every other coder stays in RAM and counted: zstd's window (at most 128 MiB, sized by `window_log_max`), brotli, BZip2, deflate, LZ4, the filters and the pipeline's pipes, none of which sizes a buffer from a header past the bounds in the codec table below. `Archive::decoder_memory(&limits, threads)` reports, apart, the bytes one folder holds in RAM and the most windows and bytes a decode on `threads` threads can have lent at once, threaded LZMA2 workers, folders side by side and positional runs included, so a caller can reserve scratch space first. | The allocator is asked only after the ceiling below passes. A refusal is `Error::WindowAllocatorFailed { bytes, error }` carrying the allocator's own error, and so is a panic in the allocator, caught in a build that unwinds (with `panic = "abort"`, the default on `wasm32-unknown-unknown`, it ends the process), after which the allocator may be called again by other workers of the decode or by a later decode sharing the limits; memory shorter than asked, null, or longer than `isize::MAX` is dropped and reported as `InvalidInput` in the same variant. |
 | `max_in_ram_window_bytes` | unlimited | Which windows are lent: one larger than this is asked of `window_allocator`. No effect without an allocator. Each buffer is judged alone, at the size the codec allocates: the LZMA dictionary clamped to the coder's output and rounded as the LZMA SDK rounds it, a threaded LZMA2 worker's run buffer, a positional run's ring (the dictionary clamped to the run's output), or the PPMd model rounded up to 4 bytes. | The decoder, the up-front check and `Archive::decoder_memory` make the one decision on the clamped window, so heap is charged exactly when a buffer is heap. |
 | `max_lent_window_bytes` | 4 GiB | A block declaring a window of terabytes, which a lending caller would otherwise be asked for: a 7z LZMA2 dictionary property reaches 4 GiB, an LZMA dictionary 4 GiB, a PPMd model 4 GiB, and a file-backed allocator honours any size. | `Error::LimitExceeded { what: LentWindowBytes }`, from the chain check and again per coder, before the allocator is asked. A ceiling under `lzma-turbo`'s worker bound for a dictionary that fits it does not refuse a threaded decode: a run longer than the ceiling decodes on one thread, into the dictionary, and completes. |
@@ -75,7 +75,7 @@ sets them, because only the caller knows what it can afford.
 | `max_unpack_ratio` | unlimited | The same, expressed as output per packed byte. Off by default: LZMA legitimately reaches ratios in the thousands on repetitive data, so only a caller who knows what it is feeding should set it. | `Error::LimitExceeded { what: UnpackRatio }` at open. |
 | `max_aes_cycles_power` | 24 | `2^power` SHA-256 rounds from a header a caller merely opened. The field is six bits, so up to 2^62 rounds is expressible; 63 is the format's raw-key mode, which hashes nothing and is not limited. 24 is what 7-Zip itself will not exceed. A caller can lower it; the crate will not go above 24 whatever is asked, because that also keeps the `1 << power` shift in range. | `Error::LimitExceeded { what: AesCyclesPower }` before the first round. |
 | `max_aes_kdf_rounds` | 2^28 | The per-header bound says nothing about how many times a key is derived: an archive with many encrypted blocks, each with its own salt, multiplies the work. This counts the SHA-256 rounds actually run over the reader's password, encoded headers and repeated block decodes included; a cached key costs nothing. | `Error::LimitExceeded { what: AesKdfRounds }` before the derivation that would exceed it, so it can fail during extraction as well as at open. |
-| `reject_unsafe_paths` | false | Path traversal on extraction. Off by default because a reader is not always a writer: a consumer listing an archive should see what it really contains, and `ArchiveEntry::is_unsafe_path` says which entries are dangerous. A consumer that extracts should set it. | `Error::UnsafeEntryName { name, reason }` at open, for the first entry that would escape. |
+| `reject_unsafe_paths` | false | Unsafe extraction names, including device names on Windows and wasm32. Listing can still inspect the original names by default. | `Error::UnsafeEntryName { name, reason }` at open on the first unsafe entry. |
 
 `ArchiveLimits::unlimited()` removes every configurable structural bound, for
 a caller reading archives it wrote itself. Nothing in this crate calls it. Some
@@ -91,7 +91,7 @@ in force, and what the archive declared — both in the bound's own unit.
 `requested` is what was *declared*, not what was reached: nothing of that size
 was ever allocated, decoded or derived. `Limit::field()` gives the
 `ArchiveLimits` field name, and `Error::limit_hit()` maps every way a limit is
-reported — including the two that predate `LimitExceeded` — onto the one enum.
+reported — including the three that predate `LimitExceeded` — onto the one enum.
 
 ## Bounds that are not caller-settable
 
@@ -179,17 +179,16 @@ report the difference rather than the consumer having to guess.
 
 ## Extraction
 
-The library does not extract; `util::decompress` does, and it joins each entry
-name to the destination itself with a component walk that refuses `..`, a root,
-and a drive at the start of any component, treating `\` as a separator on every
-platform.
+The extraction helpers treat both `/` and `\` as separators and reject
+parent components, roots and drives in any component. On Windows and wasm32
+they also reject device names (including `aux.txt`, `COM0` and `LPT0`), colons
+and components ending in a dot or space, except `.` itself. A WebAssembly
+callback can hand the name to a Windows host.
 
-A consumer that writes files itself gets the same policy in queryable form:
-
-- `ArchiveEntry::is_unsafe_path()` / `unsafe_path_reason()` — whether this
-  name would leave the extraction directory, and which way.
-- `ArchiveLimits::reject_unsafe_paths` — make such an archive unreadable
-  instead.
+- `ArchiveEntry::is_unsafe_path()` and `unsafe_path_reason()` check a single
+  stored name and report why it is unsafe.
+- Setting `ArchiveLimits::reject_unsafe_paths` rejects the entire archive at
+  open if any entry fails that check, even when listing it.
 - `ArchiveEntry::is_symlink()` / `unix_mode()` — a symlink is stored as an
   ordinary entry whose *content* is the link target. A consumer that does not
   check writes a small text file where a link was meant; one that does create

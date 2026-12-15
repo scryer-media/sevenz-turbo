@@ -1879,8 +1879,14 @@ fn a_drive_anywhere_in_a_name_is_unsafe() {
             "{name}"
         );
     }
-    for name in ["a/12:30", "a/ab:c", "C/x", "a/:b"] {
-        assert!(!ArchiveEntry::new_file(name).is_unsafe_path(), "{name}");
+    assert!(!ArchiveEntry::new_file("C/x").is_unsafe_path());
+    for name in ["a/12:30", "a/ab:c", "a/:b"] {
+        // These are not drives, but Windows also reserves stream separators.
+        assert_eq!(
+            ArchiveEntry::new_file(name).is_unsafe_path(),
+            cfg!(any(windows, target_arch = "wasm32")),
+            "{name}"
+        );
     }
 }
 
