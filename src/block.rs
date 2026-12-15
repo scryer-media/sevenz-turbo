@@ -341,6 +341,23 @@ impl Block {
         };
     }
 
+    /// Bytes of the records this block keeps outside its own table and its
+    /// coders' table: a coder the inline form cannot hold, and the graph of a
+    /// folder that is not a single coder or a chain of two. The arrays those
+    /// records point at are not included.
+    pub(crate) fn boxed_record_bytes(&self) -> usize {
+        let coders = self
+            .coders
+            .iter()
+            .filter(|coder| matches!(coder.storage, CoderStorage::Full(_)))
+            .count();
+        let graph = match self.streams {
+            BlockStreams::Graph(_) => size_of::<StreamGraph>(),
+            _ => 0,
+        };
+        coders * size_of::<FullCoder>() + graph
+    }
+
     pub(crate) fn total_input_streams(&self) -> usize {
         match &self.streams {
             BlockStreams::Empty => 0,

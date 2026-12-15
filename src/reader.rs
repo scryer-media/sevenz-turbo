@@ -2533,6 +2533,10 @@ impl Archive {
             packed_streams,
             SmallSlice::default(),
         );
+        // Which records a folder keeps boxed is known once it is built. They
+        // are a few fixed-size ones, so a refusal here holds no more than
+        // this folder's.
+        bounds.charge::<u8>(block.boxed_record_bytes())?;
 
         Self::validate_coder_graph(&block)?;
 
@@ -6707,6 +6711,45 @@ mod decoded_header_buffer_tests {
 #[cfg(test)]
 mod count_limit_tests {
     use super::*;
+
+    #[test]
+    fn boxed_coder_and_graph_records_are_charged() {
+        // Coders, bind pairs and, where there is more than one, packed streams.
+        let mut long_properties = vec![1, 0x24, 6, 0xF1, 7, 1, 18];
+        long_properties.extend([0; 18]);
+        let single = vec![1, 1, 0x21];
+        let pair = vec![2, 1, 0x21, 1, 3, 1, 0];
+        let chain = vec![3, 1, 0x21, 1, 3, 1, 4, 1, 0, 2, 1];
+        for (wire, coders, inputs, properties, boxed) in [
+            (single, 1, 1, 0, false),
+            (pair, 2, 2, 0, false),
+            (long_properties, 1, 1, 18, true),
+            (chain, 3, 3, 0, true),
+        ] {
+            let used = std::cell::Cell::new(0);
+            let limits = ArchiveLimits::default();
+            let bounds = HeaderBounds::new(wire.len(), &limits, &used);
+            let block = Archive::read_block(&mut wire.as_slice(), bounds).unwrap();
+            assert_eq!(block.boxed_record_bytes() > 0, boxed);
+            let tables = coders * (size_of::<Coder>() + size_of::<u64>())
+                + (coders - 1) * size_of::<BindPair>()
+                + (inputs + 1 - coders) * size_of::<u64>()
+                + properties;
+            let total = (tables + block.boxed_record_bytes()) as u64;
+            assert_eq!(used.get(), total);
+
+            let refused = |limit| {
+                let limits = ArchiveLimits::memory(limit);
+                let used = std::cell::Cell::new(0);
+                let bounds = HeaderBounds::new(wire.len(), &limits, &used);
+                Archive::read_block(&mut wire.as_slice(), bounds)
+                    .err()
+                    .and_then(|error| error.limit_hit())
+            };
+            assert_eq!(refused(total), None);
+            assert_eq!(refused(total - 1), Some(Limit::MemoryBytes));
+        }
+    }
 
     #[test]
     fn header_tables_share_a_checked_budget_across_parse_phases() {
