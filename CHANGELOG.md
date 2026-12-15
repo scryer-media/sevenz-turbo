@@ -495,6 +495,13 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.4 - 2026-12-15
+
+- A finite memory limit also bounds the combined size of end-header buffers
+  and the tables and names read from them. The decoder budget stays separate.
+- On Windows the extraction helpers reject device names, stream separators
+  and components ending in a dot or space.
+
 ## 0.31.3
 
 - `ArchiveWriter::set_aes_iv_seed` derives every AES IV the writer uses, for

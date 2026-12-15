@@ -43,7 +43,11 @@ const MIB: u64 = 1024 * KIB;
     wasm_bindgen::prelude::wasm_bindgen
 )]
 pub struct ArchiveLimits {
-    /// Largest decoder footprint the caller will allow, in bytes.
+    /// Budget in bytes for each of two independent costs: decoder memory
+    /// and header parsing. Parsing counts buffered headers and their logical
+    /// metadata tables, including the stream map and up to three UTF-8 bytes
+    /// per UTF-16 unit. This is not a process memory limit. Allocator slack,
+    /// short-lived parser scratch and the optional lazy lookup index are extra.
     ///
     /// Default: no limit. Bounds [`Archive::decoder_memory_estimate`], which
     /// is dominated by the dictionary a block declares, and, when a header or

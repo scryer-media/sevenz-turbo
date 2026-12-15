@@ -1289,7 +1289,11 @@ impl Archive {
         if reader_len.saturating_sub(1) <= min_pos {
             return Err(corrupt());
         }
-        let window_start = min_pos.max(reader_len.saturating_sub(opts.limits.max_end_header_bytes));
+        let window_limit = opts
+            .limits
+            .max_end_header_bytes
+            .min(opts.limits.memory_limit_bytes);
+        let window_start = min_pos.max(reader_len.saturating_sub(window_limit));
         let mut window = vec![0; (reader_len - window_start) as usize];
         reader.seek(SeekFrom::Start(window_start))?;
         reader.read_exact(&mut window)?;
@@ -1316,8 +1320,10 @@ impl Archive {
                         ..(header_end - window_start) as usize]
                 });
             let result = match header {
-                Some(header) => Self::parse_next_header(header, reader, password, opts)
-                    .and_then(|archive| Self::finish_archive(archive, reader_len, opts))?,
+                Some(header) => {
+                    Self::parse_next_header(header, reader, password, opts, window.len())
+                        .and_then(|archive| Self::finish_archive(archive, reader_len, opts))?
+                }
                 // Not inside the window: only when the start header is not at
                 // the start of the file, which the one caller rules out.
                 None => Self::init_archive(
@@ -1348,6 +1354,13 @@ impl Archive {
             for (i, &nid) in chunk.iter().enumerate().rev() {
                 let pos = begin + i as u64;
                 if (nid == K_ENCODED_HEADER || nid == K_HEADER) && pos >= prev_data_size {
+                    if reader_len - pos <= opts.limits.max_end_header_bytes {
+                        return Err(Error::limit(
+                            Limit::MemoryBytes,
+                            opts.limits.memory_limit_bytes,
+                            reader_len - pos,
+                        ));
+                    }
                     return Err(Error::EndHeaderTooLarge {
                         limit_bytes: opts.limits.max_end_header_bytes,
                         declared_bytes: reader_len - pos,
@@ -1443,7 +1456,17 @@ impl Archive {
             .ok_or_else(|| Error::corrupted("next header offset out of range"))?;
         reader.seek(SeekFrom::Start(header_pos))?;
 
-        let mut buf = vec![0; next_header_size_int];
+        if start_header.next_header_size > opts.limits.memory_limit_bytes {
+            return Err(Error::limit(
+                Limit::MemoryBytes,
+                opts.limits.memory_limit_bytes,
+                start_header.next_header_size,
+            ));
+        }
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(next_header_size_int)
+            .map_err(|_| Error::corrupted("cannot reserve the end header"))?;
+        buf.resize(next_header_size_int, 0);
         reader.read_exact(&mut buf)?;
         if verify_crc && u64::from(crc32(&buf)) != start_header.next_header_crc {
             return Err(Error::NextHeaderCrcMismatch);
@@ -1463,7 +1486,7 @@ impl Archive {
             return Ok(Archive::default());
         }
 
-        let archive = Self::parse_next_header(&buf, reader, password, opts)?;
+        let archive = Self::parse_next_header(&buf, reader, password, opts, buf.len())?;
         // Like CDbEx::FillLinks, stream maps depend only on parsed metadata.
         // Release the plain header before allocating those final maps, rather
         // than keeping both complete representations live (a decoded header
@@ -1479,8 +1502,10 @@ impl Archive {
         reader: &mut R,
         password: &Password,
         opts: &DecodeOptions<'_>,
+        buffered: usize,
     ) -> Result<Self, Error> {
-        let next_header_size_int = next_header.len();
+        let used = std::cell::Cell::new(buffered as u64);
+        let bounds = HeaderBounds::new(next_header.len(), opts.limits, &used);
         let decoded;
         let mut archive = Archive::default();
         let mut buf_reader = next_header;
@@ -1500,7 +1525,7 @@ impl Archive {
                 reader,
                 &mut archive,
                 password,
-                HeaderBounds::new(next_header_size_int, opts.limits),
+                bounds,
                 opts,
             )?;
             // The header's own chain says whether it decrypts, as a block's
@@ -1524,7 +1549,10 @@ impl Archive {
             Self::read_header(
                 &mut header,
                 &mut archive,
-                HeaderBounds::new(header_len_bound, opts.limits),
+                HeaderBounds {
+                    bytes: header_len_bound,
+                    ..bounds
+                },
             )?;
         } else if nid == K_ENCODED_HEADER {
             // A compressed header that decodes to another one. Nothing writes
@@ -1672,6 +1700,7 @@ impl Archive {
         // Each coder is checked against the memory limit as it is built, which
         // alone lets a chain of them hold the limit several times over; the
         // chain is refused here, as a whole, before any of them allocates.
+        bounds.charge::<u8>(unpack_size)?;
         let coder_sizes = || {
             block
                 .ordered_coder_iter()
@@ -1764,6 +1793,7 @@ impl Archive {
             // C: SzReadStreamsInfo defaults to one sub-stream per folder;
             // SzReadHeader2 derives its size and inherits its folder CRC.
             let count = bounds.count(archive.blocks.len() as u64, Limit::Entries)?;
+            bounds.substreams(count)?;
             let mut info = SubStreamsInfo {
                 unpack_sizes: Vec::with_capacity(count),
                 has_crc: BitSet::with_capacity(count),
@@ -1791,6 +1821,10 @@ impl Archive {
         bounds: HeaderBounds<'_>,
     ) -> Result<(), Error> {
         let num_files = bounds.count(read_variable_u64(header)?, Limit::Entries)?;
+        bounds.charge::<ArchiveEntry>(num_files)?;
+        bounds.charge::<Option<usize>>(num_files)?;
+        // Empty stream, empty file, anti and one property bitmap.
+        bounds.charge::<[u8; 4]>(num_files.div_ceil(8))?;
         let mut files: Vec<ArchiveEntry> = vec![Default::default(); num_files];
 
         let mut is_empty_stream: Option<BitSet> = None;
@@ -1833,6 +1867,8 @@ impl Archive {
                     let size = bounds.count(size, Limit::TotalNameBytes)?;
                     // let mut names = vec![0u8; size - 1];
                     // header.read_exact(&mut names)?;
+                    // Each UTF-16 unit takes at most three UTF-8 bytes.
+                    bounds.charge::<[u8; 3]>((size - 1) / 2)?;
                     let names_reader = NamesReader::new(
                         header,
                         size - 1,
@@ -2130,6 +2166,7 @@ impl Archive {
         let num_pack_streams = bounds.count(read_variable_u64(header)?, Limit::Entries)?;
         let mut nid = header.read_u8()?;
         if nid == K_SIZE {
+            bounds.charge::<[u64; 2]>(num_pack_streams)?; // sizes and offsets
             archive.pack_sizes = vec![0u64; num_pack_streams];
             for i in 0..archive.pack_sizes.len() {
                 archive.pack_sizes[i] = read_variable_u64(header)?;
@@ -2138,6 +2175,8 @@ impl Archive {
         }
 
         if nid == K_CRC {
+            bounds.charge::<u64>(num_pack_streams)?;
+            bounds.charge::<u8>(num_pack_streams.div_ceil(8))?;
             archive.pack_crcs_defined = read_all_or_bits(header, num_pack_streams)?;
             archive.pack_crcs = vec![0; num_pack_streams];
             for i in 0..num_pack_streams {
@@ -2168,6 +2207,9 @@ impl Archive {
         // Grow into the count rather than reserving it: a `Block` is a hundred-odd
         // bytes and the count is one, so the reservation is the amplification the
         // byte bound alone does not cover.
+        bounds.charge::<Block>(num_blocks)?;
+        bounds.charge::<[usize; 2]>(num_blocks)?;
+        bounds.charge::<u8>(num_blocks.div_ceil(8))?;
         archive.blocks.reserve(num_blocks.min(1024));
         let external = header.read_u8()?;
         if external != 0 {
@@ -2250,6 +2292,7 @@ impl Archive {
             nid = header.read_u8()?;
         }
 
+        bounds.substreams(total_unpack_streams)?;
         let mut sub_streams_info = SubStreamsInfo::default();
         sub_streams_info
             .unpack_sizes
@@ -2299,7 +2342,9 @@ impl Archive {
         }
 
         if nid == K_CRC {
+            bounds.charge::<u8>(num_digests.div_ceil(8))?;
             let has_missing_crc = read_all_or_bits(header, num_digests)?;
+            bounds.charge::<u32>(num_digests)?;
             let mut missing_crcs = vec![0; num_digests];
             for (i, missing_crc) in missing_crcs.iter_mut().enumerate() {
                 if has_missing_crc.contains(i) {
@@ -2353,6 +2398,8 @@ impl Archive {
         if num_coders as u64 > MAX_BLOCK_CODERS_AND_STREAMS {
             return Err(Error::corrupted("block has more than 64 coders"));
         }
+        bounds.charge::<Coder>(num_coders)?;
+        bounds.charge::<u64>(num_coders)?; // unpack sizes
         let mut coders = Vec::with_capacity(num_coders);
         let mut total_in_streams: u64 = 0;
         let mut total_out_streams: u64 = 0;
@@ -2406,6 +2453,7 @@ impl Archive {
             coder.set_stream_counts(input_streams, output_streams);
             if has_attributes {
                 let properties_size = bounds.size(read_variable_u64(header)?)?;
+                bounds.charge::<u8>(properties_size)?;
                 let mut props = SmallSlice::with_len(properties_size);
                 header.read_exact(&mut props)?;
                 coder.set_properties(props);
@@ -2426,6 +2474,7 @@ impl Archive {
             return Err(Error::corrupted("Total output streams can't be 0"));
         }
         let num_bind_pairs = total_out_streams - 1;
+        bounds.charge::<BindPair>(num_bind_pairs)?;
         let mut bind_pairs = Vec::with_capacity(num_bind_pairs);
         for _ in 0..num_bind_pairs {
             let bp = BindPair {
@@ -2453,6 +2502,7 @@ impl Archive {
         if num_packed_streams == 0 {
             return Err(Error::corrupted("block has no packed streams"));
         }
+        bounds.charge::<u64>(num_packed_streams)?;
         let mut packed_streams = SmallSlice::with_len(num_packed_streams);
         if num_packed_streams == 1 {
             let index = first_unbound_input(&bind_pairs, total_in_streams);
@@ -2622,11 +2672,44 @@ impl Archive {
 struct HeaderBounds<'a> {
     bytes: usize,
     limits: &'a ArchiveLimits,
+    used: &'a std::cell::Cell<u64>,
 }
 
 impl<'a> HeaderBounds<'a> {
-    fn new(bytes: usize, limits: &'a ArchiveLimits) -> Self {
-        Self { bytes, limits }
+    fn new(bytes: usize, limits: &'a ArchiveLimits, used: &'a std::cell::Cell<u64>) -> Self {
+        Self {
+            bytes,
+            limits,
+            used,
+        }
+    }
+
+    // The encoded and plain headers share the same ledger. Charge each
+    // table once, before allocating it. Count logical elements, including
+    // the stream map built after parsing, independently of allocator slack.
+    fn charge<T>(self, count: usize) -> Result<(), Error> {
+        let layout = std::alloc::Layout::array::<T>(count)
+            .map_err(|_| Error::corrupted("header array size overflow"))?;
+        let total = self
+            .used
+            .get()
+            .checked_add(layout.size() as u64)
+            .ok_or_else(|| Error::corrupted("header memory size overflow"))?;
+        if total > self.limits.memory_limit_bytes {
+            return Err(Error::limit(
+                Limit::MemoryBytes,
+                self.limits.memory_limit_bytes,
+                total,
+            ));
+        }
+        self.used.set(total);
+        Ok(())
+    }
+
+    fn substreams(self, count: usize) -> Result<(), Error> {
+        self.charge::<u64>(count)?;
+        self.charge::<u32>(count)?;
+        self.charge::<u8>(count.div_ceil(8))
     }
 
     /// Checks a count of things the header goes on to describe.
@@ -6606,28 +6689,49 @@ mod count_limit_tests {
     use super::*;
 
     #[test]
+    fn header_tables_share_a_checked_budget_across_parse_phases() {
+        let limits = ArchiveLimits::memory(48);
+        let used = std::cell::Cell::new(16);
+        let outer = HeaderBounds::new(16, &limits, &used);
+        outer.charge::<u64>(2).unwrap();
+        let inner = HeaderBounds { bytes: 12, ..outer };
+        inner.charge::<u32>(4).unwrap();
+        assert_eq!(
+            inner.charge::<u8>(1).unwrap_err().limit_hit(),
+            Some(Limit::MemoryBytes)
+        );
+        assert_eq!(used.get(), 48);
+        assert!(outer.charge::<u64>(usize::MAX).is_err());
+    }
+
+    #[test]
     fn aggregate_counts_check_overflow_and_both_limits() {
         let limits = ArchiveLimits {
             max_entries: 10,
             ..ArchiveLimits::default()
         };
-        let bounds = HeaderBounds::new(20, &limits);
+        let used = std::cell::Cell::new(0);
+        let bounds = HeaderBounds::new(20, &limits, &used);
         assert_eq!(bounds.add_count(4, 6).unwrap(), 10);
         assert_eq!(
             bounds.add_count(5, 6).unwrap_err().limit_hit(),
             Some(Limit::Entries)
         );
         assert_eq!(
-            HeaderBounds::new(8, &limits)
+            HeaderBounds::new(8, &limits, &std::cell::Cell::new(0))
                 .add_count(4, 5)
                 .unwrap_err()
                 .limit_hit(),
             Some(Limit::ArchiveBytes)
         );
         assert!(
-            HeaderBounds::new(usize::MAX, &ArchiveLimits::unlimited())
-                .add_count(usize::MAX, 1)
-                .is_err()
+            HeaderBounds::new(
+                usize::MAX,
+                &ArchiveLimits::unlimited(),
+                &std::cell::Cell::new(0)
+            )
+            .add_count(usize::MAX, 1)
+            .is_err()
         );
     }
 }
@@ -6641,7 +6745,7 @@ mod metadata_wire_tests {
         Archive::read_sub_streams_info(
             &mut wire,
             archive,
-            HeaderBounds::new(len, &ArchiveLimits::default()),
+            HeaderBounds::new(len, &ArchiveLimits::default(), &std::cell::Cell::new(0)),
         )
     }
 
@@ -6877,7 +6981,11 @@ mod metadata_wire_tests {
                 Archive::read_sub_streams_info(
                     &mut wire.as_slice(),
                     &mut archive,
-                    HeaderBounds::new(wire.len(), &ArchiveLimits::default()),
+                    HeaderBounds::new(
+                        wire.len(),
+                        &ArchiveLimits::default(),
+                        &std::cell::Cell::new(0),
+                    ),
                 )
                 .unwrap();
                 assert_eq!(archive.sub_stream(0).unwrap().crc, Some(crc));
