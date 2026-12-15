@@ -325,17 +325,14 @@ impl Error {
 
     /// Which bound this error reports, for any of the ways one is reported.
     ///
-    /// [`Error::EndHeaderTooLarge`] and [`Error::MemoryLimited`] predate
-    /// [`Error::LimitExceeded`] and are still raised in their own shapes so
-    /// that existing consumers keep working; this maps all three onto the one
-    /// enum, so a consumer that only wants to say which limit stopped it does
-    /// not have to know which of them is older.
+    /// Includes the older end-header, memory estimate and decoder errors
+    /// alongside [`Error::LimitExceeded`].
     #[must_use]
     pub fn limit_hit(&self) -> Option<Limit> {
         match self {
             Self::LimitExceeded { what, .. } => Some(*what),
             Self::EndHeaderTooLarge { .. } => Some(Limit::EndHeaderBytes),
-            Self::MemoryLimited { .. } => Some(Limit::MemoryBytes),
+            Self::MemoryLimited { .. } | Self::MaxMemLimited { .. } => Some(Limit::MemoryBytes),
             _ => None,
         }
     }

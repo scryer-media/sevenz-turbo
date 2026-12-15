@@ -499,8 +499,9 @@ arm, and this crate can add a variant without a breaking release.
 
 - A finite memory limit also bounds the combined size of end-header buffers
   and the tables and names read from them. The decoder budget stays separate.
-- On Windows the extraction helpers reject device names, stream separators
+- On Windows and wasm32 the extraction helpers reject device names, stream separators
   and components ending in a dot or space.
+- `Error::limit_hit()` recognizes decoder memory refusals as `Limit::MemoryBytes`.
 
 ## 0.31.3
 

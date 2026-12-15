@@ -75,7 +75,7 @@ sets them, because only the caller knows what it can afford.
 | `max_unpack_ratio` | unlimited | The same, expressed as output per packed byte. Off by default: LZMA legitimately reaches ratios in the thousands on repetitive data, so only a caller who knows what it is feeding should set it. | `Error::LimitExceeded { what: UnpackRatio }` at open. |
 | `max_aes_cycles_power` | 24 | `2^power` SHA-256 rounds from a header a caller merely opened. The field is six bits, so up to 2^62 rounds is expressible; 63 is the format's raw-key mode, which hashes nothing and is not limited. 24 is what 7-Zip itself will not exceed. A caller can lower it; the crate will not go above 24 whatever is asked, because that also keeps the `1 << power` shift in range. | `Error::LimitExceeded { what: AesCyclesPower }` before the first round. |
 | `max_aes_kdf_rounds` | 2^28 | The per-header bound says nothing about how many times a key is derived: an archive with many encrypted blocks, each with its own salt, multiplies the work. This counts the SHA-256 rounds actually run over the reader's password, encoded headers and repeated block decodes included; a cached key costs nothing. | `Error::LimitExceeded { what: AesKdfRounds }` before the derivation that would exceed it, so it can fail during extraction as well as at open. |
-| `reject_unsafe_paths` | false | Path traversal on extraction. Off by default because a reader is not always a writer: a consumer listing an archive should see what it really contains, and `ArchiveEntry::is_unsafe_path` says which entries are dangerous. A consumer that extracts should set it. | `Error::UnsafeEntryName { name, reason }` at open, for the first entry that would escape. |
+| `reject_unsafe_paths` | false | Unsafe extraction names, including device names on Windows and wasm32. Listing can still inspect the original names by default. | `Error::UnsafeEntryName { name, reason }` at open on the first unsafe entry. |
 
 `ArchiveLimits::unlimited()` removes every configurable structural bound, for
 a caller reading archives it wrote itself. Nothing in this crate calls it. Some
@@ -91,7 +91,7 @@ in force, and what the archive declared — both in the bound's own unit.
 `requested` is what was *declared*, not what was reached: nothing of that size
 was ever allocated, decoded or derived. `Limit::field()` gives the
 `ArchiveLimits` field name, and `Error::limit_hit()` maps every way a limit is
-reported — including the two that predate `LimitExceeded` — onto the one enum.
+reported — including the three that predate `LimitExceeded` — onto the one enum.
 
 ## Bounds that are not caller-settable
 
@@ -179,17 +179,16 @@ report the difference rather than the consumer having to guess.
 
 ## Extraction
 
-The library does not extract; `util::decompress` does, and it joins each entry
-name to the destination itself with a component walk that refuses `..`, a root,
-and a drive at the start of any component, treating `\` as a separator on every
-platform.
+The extraction helpers treat both `/` and `\` as separators and reject
+parent components, roots and drives in any component. On Windows and wasm32
+they also reject device names (including `aux.txt`, `COM0` and `LPT0`), colons
+and components ending in a dot or space, except `.` itself. A WebAssembly
+callback can hand the name to a Windows host.
 
-A consumer that writes files itself gets the same policy in queryable form:
-
-- `ArchiveEntry::is_unsafe_path()` / `unsafe_path_reason()` — whether this
-  name would leave the extraction directory, and which way.
-- `ArchiveLimits::reject_unsafe_paths` — make such an archive unreadable
-  instead.
+- `ArchiveEntry::is_unsafe_path()` and `unsafe_path_reason()` check a single
+  stored name and report why it is unsafe.
+- Setting `ArchiveLimits::reject_unsafe_paths` rejects the entire archive at
+  open if any entry fails that check, even when listing it.
 - `ArchiveEntry::is_symlink()` / `unix_mode()` — a symlink is stored as an
   ordinary entry whose *content* is the link target. A consumer that does not
   check writes a small text file where a link was meant; one that does create

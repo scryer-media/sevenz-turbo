@@ -1263,7 +1263,7 @@ impl Archive {
     /// Looks for the end header back from the end of a file whose start header
     /// is zeroed, trying each byte that could begin one, last first.
     ///
-    /// The bytes searched are read once. A candidate's header runs from it to
+    /// Normally the scan reads each byte once. A candidate's header runs from it to
     /// the end of the file, so it is parsed from a slice of that buffer,
     /// rather than read out of the file again for each of up to a megabyte of
     /// candidates. The buffer stops where a candidate's header would pass
@@ -1319,28 +1319,46 @@ impl Archive {
                     &window[(header_end - next_header_size - window_start) as usize
                         ..(header_end - window_start) as usize]
                 });
-            let result = match header {
-                Some(header) => {
-                    Self::parse_next_header(header, reader, password, opts, window.len())
-                        .and_then(|archive| Self::finish_archive(archive, reader_len, opts))?
+            if let Some(header) = header {
+                match Self::parse_next_header(header, reader, password, opts, window.len()) {
+                    // The scan may hold payload bytes the parser does not need.
+                    // Only retry a table budget refusal, never a decoder or
+                    // structural error. Drop the scan before reading the exact
+                    // suffix so both buffers are never live together.
+                    Err(Error::LimitExceeded {
+                        what: Limit::MemoryBytes,
+                        ..
+                    }) if header.len() < window.len() => {}
+                    parsed => {
+                        let result = Self::finish_archive(parsed?, reader_len, opts)?;
+                        if !result.files.is_empty() {
+                            return Ok(result);
+                        }
+                        continue;
+                    }
                 }
-                // Not inside the window: only when the start header is not at
-                // the start of the file, which the one caller rules out.
-                None => Self::init_archive(
-                    reader,
-                    StartHeader {
-                        next_header_offset,
-                        next_header_size,
-                        next_header_crc: 0,
-                    },
-                    password,
-                    false,
-                    opts,
-                )?,
-            };
+            }
+            let window_len = window.len();
+            drop(window);
+            let result = Self::init_archive(
+                reader,
+                StartHeader {
+                    next_header_offset,
+                    next_header_size,
+                    next_header_crc: 0,
+                },
+                password,
+                false,
+                opts,
+            )?;
             if !result.files.is_empty() {
                 return Ok(result);
             }
+            // An empty candidate does not end the search.
+            drop(result);
+            window = vec![0; window_len];
+            reader.seek(SeekFrom::Start(window_start))?;
+            reader.read_exact(&mut window)?;
         }
 
         // Below the window, a candidate's header would be over the limit.
@@ -1566,6 +1584,12 @@ impl Archive {
         } else {
             return Err(Error::corrupted("Broken or unsupported archive: no Header"));
         }
+        bounds.charge_offsets(
+            archive
+                .blocks
+                .iter()
+                .map(|block| block.num_unpack_sub_streams),
+        )?;
         Ok(archive)
     }
 
@@ -2687,6 +2711,14 @@ impl<'a> HeaderBounds<'a> {
     // The encoded and plain headers share the same ledger. Charge each
     // table once, before allocating it. Count logical elements, including
     // the stream map built after parsing, independently of allocator slack.
+    fn charge_offsets(self, counts: impl ExactSizeIterator<Item = usize>) -> Result<(), Error> {
+        let blocks = counts.len();
+        if SubStreamOffsets::needs_table(counts) {
+            self.charge::<usize>(blocks)?;
+        }
+        Ok(())
+    }
+
     fn charge<T>(self, count: usize) -> Result<(), Error> {
         let layout = std::alloc::Layout::array::<T>(count)
             .map_err(|_| Error::corrupted("header array size overflow"))?;
@@ -6705,6 +6737,34 @@ mod count_limit_tests {
     }
 
     #[test]
+    fn only_explicit_offsets_cost_one_word_per_block() {
+        let bytes = (2 * size_of::<usize>()) as u64;
+        let limits = ArchiveLimits::memory(bytes);
+        let used = std::cell::Cell::new(0);
+        let bounds = HeaderBounds::new(16, &limits, &used);
+        bounds.charge_offsets([1, 1].into_iter()).unwrap();
+        assert_eq!(used.get(), 0);
+        bounds.charge_offsets([1, 2].into_iter()).unwrap();
+        assert_eq!(used.get(), bytes);
+        assert_eq!(
+            bounds
+                .charge_offsets([0].into_iter())
+                .unwrap_err()
+                .limit_hit(),
+            Some(Limit::MemoryBytes)
+        );
+    }
+
+    #[test]
+    fn decoder_refusals_report_the_memory_limit() {
+        let error = Error::MaxMemLimited {
+            max_kb: 1,
+            actaul_kb: 2,
+        };
+        assert_eq!(error.limit_hit(), Some(Limit::MemoryBytes));
+    }
+
+    #[test]
     fn aggregate_counts_check_overflow_and_both_limits() {
         let limits = ArchiveLimits {
             max_entries: 10,
@@ -8262,6 +8322,19 @@ mod silent_hardening_tests {
         let mut bytes = SEVEN_Z_SIGNATURE.to_vec();
         bytes.extend([0, 4]);
         bytes.resize(32, 0); // A writer stopped before filling in its start header.
+        // A small budget fits this header and its tables, but not a full
+        // recovery scan alongside them. Include a payload before the header.
+        let mut padded = bytes.clone();
+        padded.resize(128 << 10, 0);
+        padded.extend_from_slice(&header);
+        let limits = ArchiveLimits::memory(64 << 10);
+        let recovered =
+            Archive::read_with_limits(&mut Cursor::new(&padded), &Password::empty(), &limits)
+                .unwrap();
+        assert_eq!(recovered.files.len(), names.len());
+        let (scan, reference) = recover_both(&padded, &limits);
+        assert_eq!(scan, reference);
+
         bytes.extend_from_slice(&header);
         let open = |limit| {
             Archive::read_with_limits(
