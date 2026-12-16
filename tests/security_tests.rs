@@ -2070,9 +2070,10 @@ fn an_lzma2_dictionary_over_512_mib_is_sevenz_turbos_to_refuse() {
         let error = decode(ArchiveLimits::default());
         assert!(
             !is_memory_limit(&error),
-            "refused by a memory limit: {error:?}"
+            "refused by a memory limit: {:?}",
+            error.limit_hit()
         );
-        assert!(error.io_error().is_some(), "{error:?}");
+        assert!(error.io_error().is_some());
     }
 
     let error = decode(ArchiveLimits::memory(512 << 20));
