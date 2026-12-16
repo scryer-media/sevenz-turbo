@@ -495,6 +495,24 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.5 - 2026-12-16
+
+32-bit targets. Nothing changes on a 64-bit target.
+
+- With no memory limit, a parallel LZMA2 decode on a 32-bit target is planned
+  within 1 GiB, as 7-Zip's decoder is (`sizeof(size_t) << 28`). The limit only
+  narrows the parallel decode; nothing is refused because of it. A limit the
+  caller sets is used as given.
+- A BCJ2 output, an AES stream position and a member's declared size past
+  4 GiB are no longer cut to their low 32 bits. The extraction helpers refuse
+  a member larger than the target can buffer instead of buffering part of it,
+  and the read buffer for a member past 4 GiB starts at the usual 4 MiB cap.
+- The LZMA and LZMA2 encoders take each level's dictionary from
+  `lzma-turbo`'s defaults, which give levels 7 to 9 a 64 MiB dictionary on a
+  32-bit target. The dictionaries are the same as before.
+- Requires `lzma-turbo` 0.12.3.
+- The test suite builds and runs on 32-bit targets.
+
 ## 0.31.4 - 2026-12-15
 
 - A finite memory limit also bounds the combined size of end-header buffers

@@ -703,7 +703,7 @@ mod security {
 
     const SEVEN_Z_SIGNATURE: [u8; 6] = [0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C];
 
-    /// CRC-32/ISO-HDLC over the start/next headers, reusing the crate's own `crc32fast`
+    /// CRC-32/ISO-HDLC over the start/next headers, from the crate's own `lzma-turbo`
     /// dependency (available to integration tests) so the crafted archives pass verification.
     fn crc32(data: &[u8]) -> u32 {
         lzma_turbo::crc::crc32(data)
@@ -1234,7 +1234,7 @@ mod security {
         next_header.extend_from_slice(&[K_END, K_END]); // unpack_info end, streams_info end
 
         // The next header continues with zeros up to its declared size.
-        let mut hasher = crc32fast::Hasher::new();
+        let mut hasher = lzma_turbo::crc::Crc32::new();
         hasher.update(&next_header);
         let zeros = vec![0u8; 1 << 20];
         let mut left = NEXT_HEADER_SIZE - next_header.len() as u64;

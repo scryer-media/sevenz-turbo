@@ -1976,8 +1976,7 @@ fn one_lzma2_block(dict_prop: u8, unpack_size: u64) -> Vec<u8> {
 /// ceiling, a caller's window allocator would be asked for 4 GiB of disk.
 /// `max_lent_window_bytes` refuses it as a limit before the allocator is
 /// asked; the default ceiling, which admits 4 GiB, asks once and reports the
-/// allocator's refusal.
-#[cfg(target_pointer_width = "64")]
+/// allocator's refusal. A 32-bit target cannot be asked for that window.
 #[test]
 fn a_huge_declared_window_is_refused_before_the_allocator_is_asked() {
     let bytes = one_lzma2_block(40, 8 << 30);
@@ -2000,18 +1999,22 @@ fn a_huge_declared_window_is_refused_before_the_allocator_is_asked() {
         max_lent_window_bytes: 1 << 30,
         ..lending.clone()
     });
+    let window = lzma_turbo::Lzma2Decoder::window_len(40).unwrap() as u64;
     assert!(
         matches!(
             error,
             Error::LimitExceeded {
                 what: Limit::LentWindowBytes,
                 limit: 0x4000_0000,
-                requested: 0x1_0000_0000,
-            }
+                requested,
+            } if requested == window
         ),
         "{error:?}"
     );
     assert_eq!(allocator.0.load(std::sync::atomic::Ordering::SeqCst), 0);
+    if usize::BITS < 64 {
+        return;
+    }
 
     let error = decode(lending);
     assert!(
@@ -2031,8 +2034,8 @@ fn a_huge_declared_window_is_refused_before_the_allocator_is_asked() {
 /// alone. `lzma-turbo`'s own 512 MiB default is not applied: unlimited, the
 /// block gets past the dictionary and fails on its cut-short stream; under a
 /// 512 MiB `memory_limit_bytes`, sevenz-turbo's own limit refuses it; lent,
-/// the allocator is asked for the whole dictionary.
-#[cfg(target_pointer_width = "64")]
+/// the allocator is asked for the whole dictionary. Unlimited, a 32-bit
+/// target is not asked to hold the dictionary in RAM.
 #[test]
 fn an_lzma2_dictionary_over_512_mib_is_sevenz_turbos_to_refuse() {
     // Property 35: 3 << 28 bytes. 1 GiB of output keeps it unclamped.
@@ -2063,12 +2066,14 @@ fn an_lzma2_dictionary_over_512_mib_is_sevenz_turbos_to_refuse() {
         false
     };
 
-    let error = decode(ArchiveLimits::default());
-    assert!(
-        !is_memory_limit(&error),
-        "refused by a memory limit: {error:?}"
-    );
-    assert!(error.io_error().is_some(), "{error:?}");
+    if usize::BITS == 64 {
+        let error = decode(ArchiveLimits::default());
+        assert!(
+            !is_memory_limit(&error),
+            "refused by a memory limit: {error:?}"
+        );
+        assert!(error.io_error().is_some(), "{error:?}");
+    }
 
     let error = decode(ArchiveLimits::memory(512 << 20));
     assert_eq!(error.limit_hit(), Some(Limit::MemoryBytes), "{error:?}");

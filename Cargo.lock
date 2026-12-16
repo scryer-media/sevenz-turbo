@@ -554,9 +554,9 @@ checksum = "b83f46d2bed8db39aaca16b85570e4da8f1e4b6ecf7df77bd18cf4452b42b014"
 
 [[package]]
 name = "crc-turbo"
-version = "1.11.2"
+version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbcde4e0db1258357b16be023e12dcdf7ce42c8b7aa5d6d52134943002e0bcd1"
+checksum = "6d123053a59431af3d9961f14b3227b11a9ea45f352beea66a030910e9a0432f"
 dependencies = [
  "digest 0.10.7",
  "spin",
@@ -1356,9 +1356,9 @@ checksum = "5e2a88783b84d2d67ef2791778a9e76bfb68b8017aaf6c9d7d5f2626a478b16c"
 
 [[package]]
 name = "lzma-turbo"
-version = "0.12.2"
+version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "df4d47b3d2de246d8a1dc5ec9dd76a6218b396f44919c3dcb148743f403efe3e"
+checksum = "5b04b0ffd01294de0299b3b2fc5f9a984d97b68e9e7ed743033ee12242835264"
 dependencies = [
  "aws-lc-rs",
  "crc-turbo",
@@ -1816,7 +1816,7 @@ dependencies = [
 
 [[package]]
 name = "sevenz-turbo"
-version = "0.31.4"
+version = "0.31.5"
 dependencies = [
  "aes",
  "aws-lc-rs",

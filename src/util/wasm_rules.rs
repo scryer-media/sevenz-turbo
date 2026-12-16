@@ -19,12 +19,12 @@ fn member_buffer_len_within(
             "entry declares {size} bytes, more than max_unpack_bytes ({max_unpack_bytes})"
         ));
     }
-    if size > max_len {
-        return Err(format!(
+    match usize::try_from(size) {
+        Ok(len) if size <= max_len => Ok(len),
+        _ => Err(format!(
             "entry declares {size} bytes, more than this target can buffer"
-        ));
+        )),
     }
-    Ok(size as usize)
 }
 
 /// The error a failed extraction callback ends the extraction with, from the
@@ -52,10 +52,12 @@ mod tests {
 
     #[test]
     fn an_unlimited_caller_is_bounded_only_by_the_target() {
-        assert_eq!(
-            member_buffer_len_within(1 << 40, u64::MAX, u64::MAX).unwrap(),
-            1 << 40
-        );
+        // A tebibyte is a length only a 64-bit target can hold.
+        let tib = member_buffer_len_within(1 << 40, u64::MAX, u64::MAX);
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(tib.unwrap(), 1 << 40);
+        #[cfg(target_pointer_width = "32")]
+        assert!(tib.unwrap_err().contains("this target"));
         let err = member_buffer_len_within(u64::from(u32::MAX) + 1, u64::MAX, u64::from(u32::MAX))
             .unwrap_err();
         assert!(err.contains("this target"), "{err}");

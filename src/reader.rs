@@ -38,6 +38,12 @@ use crate::{
 /// read; this only stops a tiny archive from forcing a huge up-front allocation.
 pub(crate) const MAX_PREALLOC_BYTES: usize = 4 << 20;
 
+/// The capacity to start a buffer for a member of `size` declared bytes
+/// with: the size, up to [`MAX_PREALLOC_BYTES`].
+fn prealloc_len(size: u64) -> usize {
+    usize::try_from(size).map_or(MAX_PREALLOC_BYTES, |size| size.min(MAX_PREALLOC_BYTES))
+}
+
 /// 7-Zip's ceiling on a block's coders and on its input streams
 /// (`k_NumCodersStreams_in_Folder_MAX`). It holds whatever [`ArchiveLimits`] say: the decode
 /// stack is built recursively, one frame per coder, so an unbounded chain overflows the stack.
@@ -3895,8 +3901,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let uncompressed_len = *block
             .unpack_sizes()
             .get(in_stream_index)
-            .ok_or_else(|| Error::corrupted("in_stream_index out of range"))?
-            as usize;
+            .ok_or_else(|| Error::corrupted("in_stream_index out of range"))?;
         if coder.num_in_streams() == 1 {
             let input = Self::get_in_stream(
                 block,
@@ -3937,7 +3942,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 inputs.push(chain.pipeline.top(input));
             }
             return Ok(Stage::Here(Box::new(crate::decoder::ReadOnly(
-                Bcj2Reader::with_chunks(inputs, uncompressed_len as u64, |input, max, spare| {
+                Bcj2Reader::with_chunks(inputs, uncompressed_len, |input, max, spare| {
                     input.take_chunk(max, spare)
                 }),
             ))));
@@ -4574,9 +4579,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 }
                 .for_each_entries(&mut |archive_entry, reader| {
                     if std::ptr::eq(archive_entry, target_file_ptr) {
-                        let mut data = Vec::with_capacity(
-                            (archive_entry.size as usize).min(MAX_PREALLOC_BYTES),
-                        );
+                        let mut data = Vec::with_capacity(prealloc_len(archive_entry.size));
                         reader.read_to_end(&mut data)?;
                         result = Some(data);
                         Ok(false)
@@ -4628,7 +4631,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     &opts,
                 )?;
 
-                let mut data = Vec::with_capacity((file.size as usize).min(MAX_PREALLOC_BYTES));
+                let mut data = Vec::with_capacity(prealloc_len(file.size));
                 let mut decoder: Box<dyn Read> =
                     Box::new(BoundedReader::new(&mut block_reader, file.size));
 
@@ -6661,6 +6664,21 @@ fn read_decoded_header(
         ));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod prealloc_tests {
+    use super::*;
+
+    /// A member past 4 GiB starts at the cap on every target; on a 32-bit
+    /// one its size is not cut to its low bits first.
+    #[test]
+    fn a_member_past_four_gib_preallocates_the_cap() {
+        assert_eq!(prealloc_len(0), 0);
+        assert_eq!(prealloc_len(17), 17);
+        assert_eq!(prealloc_len(u64::from(u32::MAX) + 18), MAX_PREALLOC_BYTES);
+        assert_eq!(prealloc_len(u64::MAX), MAX_PREALLOC_BYTES);
+    }
 }
 
 #[cfg(test)]
