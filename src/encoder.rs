@@ -405,16 +405,8 @@ impl LzmaSettings {
 
     pub(crate) fn sdk(level: u32) -> Self {
         let level = level.min(9);
-        let mut props = lzma_turbo::LzmaEncProps::new().with_level(level);
-        // C: `LzmaEncProps_Normalize` gives levels 7 to 9 a 64 MiB dictionary
-        // on a 32-bit build (`1 << (sizeof(size_t) / 2 + 24)`). `lzma-turbo`
-        // pins the 64-bit terms, and their 256 MiB at levels 8 and 9 is past
-        // the largest dictionary a 32-bit target encodes with.
-        if cfg!(target_pointer_width = "32") && level > 6 {
-            props = props.with_dict_size(1 << 26);
-        }
         Self {
-            props,
+            props: lzma_turbo::LzmaEncProps::new().with_level(level),
             input_size: None,
         }
     }
@@ -1083,6 +1075,24 @@ mod tests {
     use super::lzma2_block_plan;
     use super::lzma2_property_for;
     use crate::codec::lzma_turbo::lzma2_dictionary_size;
+
+    /// Each level's dictionary is `lzma-turbo`'s default for it, which
+    /// follows `LzmaEncProps_Normalize`: levels 7 to 9 are 64 MiB on a 32-bit
+    /// target.
+    #[test]
+    fn level_dictionaries_are_the_lzma_defaults_for_the_target_width() {
+        let wide = [16, 18, 20, 22, 24, 25, 26, 27, 28, 28];
+        let narrow = [16, 18, 20, 22, 24, 25, 26, 26, 26, 26];
+        let want = if usize::BITS == 64 { wide } else { narrow };
+        for (level, bits) in (0u32..).zip(want) {
+            let default = lzma_turbo::LzmaEncProps::new()
+                .with_level(level)
+                .dict_size();
+            let asked = super::LzmaSettings::sdk(level).dict_size();
+            assert_eq!(asked, default, "level {level}");
+            assert_eq!(asked, 1 << bits, "level {level}");
+        }
+    }
 
     #[test]
     fn downstream_finalization_errors_are_returned_by_every_finishing_codec() {

@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/scryer-media/sevenz-turbo"
 # Raised from upstream's 1.93: `lzma-turbo` requires 1.95.
 rust-version = "1.95"
-version = "0.31.4"
+version = "0.31.5"
 # Repository scaffolding that has no business in the crate archive.
 exclude = [".github/", ".githooks/", ".gitleaks.toml", ".gitattributes", "renovate.json", "AGENTS.md", ".cargo/", "xtask/", "rust-toolchain.toml"]
 
@@ -109,7 +109,7 @@ getrandom = { version = "0.4", optional = true }
 # A caret requirement: the floor this crate is known to need, not a pin.
 # `Cargo.lock` fixes the exact version that was tested, and CI builds with
 # `--locked`.
-lzma-turbo = { version = "0.12.2", default-features = false, features = ["std", "asm", "crc", "filters"] }
+lzma-turbo = { version = "0.12.3", default-features = false, features = ["std", "asm", "crc", "filters"] }
 ppmd-turbo = { version = "0.2.3", optional = true }
 lz4_flex = { version = "0.14", optional = true, default-features = false, features = ["frame", "checked-decode"] }
 nt-time = { version = "0.15", optional = true }

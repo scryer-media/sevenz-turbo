@@ -400,6 +400,21 @@ const MT_MIN_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 /// whatever ceiling it is given.
 const MT_BACKSTOP_PER_THREAD_BYTES: u64 = 384 * 1024 * 1024;
 
+/// The memory limit a parallel LZMA2 decode is planned against: the caller's,
+/// or with none ([`u64::MAX`]) on a 32-bit target 1 GiB, which the backstop
+/// for every core's threads would otherwise outgrow. It only narrows the
+/// parallel decode; it refuses nothing.
+///
+/// C: the `sizeof(size_t) << 28` default of `_memUsage` in `Lzma2Decoder.cpp`.
+/// The 64-bit default stays none.
+const fn mt_memory_limit(memory_limit_bytes: u64) -> u64 {
+    if memory_limit_bytes == u64::MAX && usize::BITS < 64 {
+        (core::mem::size_of::<usize>() as u64) << 28
+    } else {
+        memory_limit_bytes
+    }
+}
+
 /// Recently closed runs whose sizes the read-ahead is taken from.
 ///
 /// One run is enough for the streams an encoder writes, where every run but
@@ -968,6 +983,8 @@ impl Lzma2Plan {
     /// target: what the decode settles at is its backlog of complete runs,
     /// taken from the size of the runs the stream turns out to have.
     ///
+    /// On a 32-bit target no budget is 1 GiB: see [`mt_memory_limit`].
+    ///
     /// If that leaves less than 32 MiB, **the coder decodes single-threaded
     /// rather than failing**. A memory limit is a statement about what the
     /// caller can afford, not a request to decode in parallel; refusing the
@@ -990,6 +1007,7 @@ impl Lzma2Plan {
         if (threads <= 1 && !adaptive) || unpacked_len <= MT_MIN_BLOCK_BYTES {
             return Self::SingleThreaded;
         }
+        let memory_limit_bytes = mt_memory_limit(memory_limit_bytes);
         let budgeted = Self::budgeted_threads(threads, adaptive, memory_limit_bytes);
         let Some(memory_limit) = Self::mt_budget(budgeted, memory_limit_bytes, dict_size) else {
             return Self::SingleThreaded;
@@ -3213,21 +3231,27 @@ mod window_bytes_tests {
         }
     }
 
-    fn asked(build: impl FnOnce(lzma_turbo::WindowBacking)) -> u64 {
+    fn asked(build: impl FnOnce(lzma_turbo::WindowBacking)) -> Option<u64> {
         let recorder = Arc::new(Recorder(Mutex::new(Vec::new())));
         build(lzma_turbo::WindowBacking::new(
             Arc::clone(&recorder) as Arc<dyn lzma_turbo::WindowAllocator>,
             0,
         ));
         let asked = recorder.0.lock().unwrap();
-        assert_eq!(asked.len(), 1);
-        asked[0] as u64
+        assert!(asked.len() <= 1);
+        asked.first().map(|&len| len as u64)
+    }
+
+    /// What the codec asks an allocator for a window of `bytes`: all of it,
+    /// unless it is past `isize::MAX`, which no slice holds and a 32-bit
+    /// target never asks for.
+    fn asked_for(bytes: u64) -> Option<u64> {
+        isize::try_from(bytes).is_ok().then_some(bytes)
     }
 
     /// [`lzma_window_bytes`] and [`lzma2_window_bytes`], `lzma-turbo`'s own
     /// figures, are what it asks a window allocator for, at every rounding
     /// boundary and for every LZMA2 property byte.
-    #[cfg(target_pointer_width = "64")]
     #[test]
     fn the_window_size_is_what_the_codec_asks_for() {
         for dict in [
@@ -3251,22 +3275,23 @@ mod window_bytes_tests {
                         .is_err()
                 );
             });
-            assert_eq!(got, lzma_window_bytes(dict), "LZMA dictionary {dict}");
+            assert_eq!(
+                got,
+                asked_for(lzma_window_bytes(dict)),
+                "LZMA dictionary {dict}"
+            );
         }
         for prop in 0..=40u8 {
             let dict = lzma2_dictionary_size(&[prop]).unwrap();
             let got = asked(|backing| {
                 assert!(Lzma2Reader::with_window(&[][..], prop, u64::MAX, backing).is_err());
             });
-            assert_eq!(got, lzma_window_bytes(dict), "LZMA2 property {prop}");
-            assert_eq!(
-                got,
-                lzma2_window_bytes(prop).unwrap(),
-                "LZMA2 property {prop}"
-            );
+            let window = lzma2_window_bytes(prop).unwrap();
+            assert_eq!(window, lzma_window_bytes(dict), "LZMA2 property {prop}");
+            assert_eq!(got, asked_for(window), "LZMA2 property {prop}");
             // A threaded worker's bound is never under the dictionary the
             // chase decoder is lent.
-            assert!(lzma2_worker_window_bytes(prop).unwrap() >= got);
+            assert!(lzma2_worker_window_bytes(prop).unwrap() >= window);
         }
         assert!(lzma2_window_bytes(41).is_err());
     }
@@ -3516,6 +3541,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn no_limit_is_one_gib_on_a_32_bit_target_only() {
+        let want = if usize::BITS == 64 { u64::MAX } else { 1 << 30 };
+        assert_eq!(mt_memory_limit(u64::MAX), want);
+        assert_eq!(mt_memory_limit(u64::MAX - 1), u64::MAX - 1);
+        assert_eq!(mt_memory_limit(16), 16);
+    }
+
+    /// With no caller limit a 32-bit target plans every decode within 1 GiB
+    /// less the decoder's own footprint, however many threads it may widen
+    /// to; a caller's limit is the caller's on either target.
+    #[test]
+    fn with_no_limit_a_32_bit_target_plans_within_one_gib() {
+        let control = Arc::new(Lzma2Control::new(8));
+        let dict = 32 << 20;
+        let in_flight = |threads, adaptive, limit| {
+            let Lzma2Plan::Adaptive { memory_limit, .. } =
+                Lzma2Plan::for_block(threads, adaptive, limit, dict, u64::MAX, &control, &[])
+            else {
+                panic!("a large block is decoded in parallel");
+            };
+            memory_limit
+        };
+        for (threads, adaptive) in [(8, false), (64, false), (1, true)] {
+            let want = if usize::BITS == 64 {
+                u64::from(Lzma2Plan::budgeted_threads(threads, adaptive, u64::MAX))
+                    * MT_BACKSTOP_PER_THREAD_BYTES
+            } else {
+                (1 << 30) - u64::from(dict) - LZ_STATE_BYTES
+            };
+            assert_eq!(in_flight(threads, adaptive, u64::MAX), want);
+            assert_eq!(
+                in_flight(threads, adaptive, 8 << 30),
+                (8 << 30) - u64::from(dict) - LZ_STATE_BYTES
+            );
+        }
+    }
+
     /// An adaptive coder starts at one thread and is widened later, so with
     /// no caller limit its budget holds runs for every thread it may widen
     /// to, not just the one it starts at. A fixed coder, or any coder under a
@@ -3531,10 +3594,13 @@ mod tests {
         else {
             panic!("an adaptive coder over a large block is the parallel one");
         };
-        assert_eq!(
-            memory_limit,
-            u64::from(parallelism) * MT_BACKSTOP_PER_THREAD_BYTES
-        );
+        // A 32-bit target has a limit of 1 GiB instead: see the next test.
+        if usize::BITS == 64 {
+            assert_eq!(
+                memory_limit,
+                u64::from(parallelism) * MT_BACKSTOP_PER_THREAD_BYTES
+            );
+        }
         assert_eq!(Lzma2Plan::budgeted_threads(1, true, u64::MAX), parallelism);
         assert_eq!(Lzma2Plan::budgeted_threads(300, true, u64::MAX), 300);
         assert_eq!(Lzma2Plan::budgeted_threads(1, false, u64::MAX), 1);

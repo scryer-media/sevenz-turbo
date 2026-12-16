@@ -50,7 +50,7 @@ pub(crate) struct Aes256Sha256Decoder<R> {
     plain: Box<[u8]>,
     plain_start: usize,
     plain_end: usize,
-    pos: usize,
+    pos: u64,
     /// Plaintext still to hand over: the coder's unpack size, which stops
     /// short of the final block's padding. Unbounded until
     /// [`Self::limit_output`] is called.
@@ -179,7 +179,7 @@ impl<R: Read> Aes256Sha256Decoder<R> {
         let size = (self.plain_end - self.plain_start).min(max);
         let start = self.plain_start;
         self.plain_start += size;
-        self.pos += size;
+        self.pos += size as u64;
         self.output_left -= size as u64;
         sink(&self.plain[start..start + size]);
         Ok(size)
@@ -220,7 +220,7 @@ impl<R: Read> Aes256Sha256Decoder<R> {
         let size = (self.plain_end - self.plain_start).min(buf.len());
         buf[..size].copy_from_slice(&self.plain[self.plain_start..self.plain_start + size]);
         self.plain_start += size;
-        self.pos += size;
+        self.pos += size as u64;
         size
     }
 }
@@ -258,7 +258,7 @@ impl<R: Read> Aes256Sha256Decoder<R> {
 
         // The bulk path: everything happens inside `buf`.
         let whole = self.decrypt_into(buf)?;
-        self.pos += whole;
+        self.pos += whole as u64;
         Ok(whole)
     }
 }
@@ -291,7 +291,7 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
                 } else {
                     self.plain_start += n as usize;
                     self.output_left = self.output_left.saturating_sub(n as u64);
-                    Ok(self.pos as u64 + n as u64)
+                    Ok(self.pos + n as u64)
                 }
             }
         }
@@ -1372,6 +1372,28 @@ mod tests {
         assert!(decoder.plain.is_empty());
         assert_eq!(decoder.read(&mut buffer).unwrap(), 0);
         assert!(decoder.plain.is_empty());
+    }
+
+    /// The plaintext position runs on past 4 GiB on every target.
+    #[test]
+    fn the_position_passes_four_gib() {
+        let original = long_input();
+        let (encoded, options, password) = encode(&original);
+        let mut decoder = Aes256Sha256Decoder::new(
+            Cursor::new(encoded),
+            &options.properties(),
+            &password,
+            MAX_AES_CYCLES_POWER,
+            u64::MAX,
+        )
+        .unwrap();
+        let start = u64::from(u32::MAX) - 7;
+        decoder.pos = start;
+        let mut prefix = [0; 16];
+        decoder.read_exact(&mut prefix).unwrap();
+        assert_eq!(prefix, original[..16]);
+        let at = decoder.stream_position().unwrap();
+        assert_eq!(at, start + 16);
     }
 
     #[test]
