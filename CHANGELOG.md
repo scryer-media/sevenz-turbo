@@ -499,6 +499,9 @@ arm, and this crate can add a variant without a breaking release.
 
 32-bit targets. Nothing changes on a 64-bit target.
 
+- Raise the lzma-turbo requirement to 0.12.4, ppmd-turbo to 0.2.4 and
+  bzip2-turbo to 0.2.3, which run their vector kernels on 32-bit x86, and lock
+  crc-turbo 1.13.1 for its AVX2 tiers there.
 - With no memory limit, a parallel LZMA2 decode on a 32-bit target is planned
   within 1 GiB, as 7-Zip's decoder is (`sizeof(size_t) << 28`). The limit only
   narrows the parallel decode; nothing is refused because of it. A limit the

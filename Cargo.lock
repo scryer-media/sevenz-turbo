@@ -248,9 +248,9 @@ dependencies = [
 
 [[package]]
 name = "bzip2-turbo"
-version = "0.2.2"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89c597068d0026578bb8aced3c2eb44beb7134c772daa2ba189382cb026e3224"
+checksum = "081ea42f34b3cdb54dae385db78ae33aa36a7416956c7817c2bee8326626c20b"
 dependencies = [
  "crc-turbo",
 ]
@@ -554,9 +554,9 @@ checksum = "b83f46d2bed8db39aaca16b85570e4da8f1e4b6ecf7df77bd18cf4452b42b014"
 
 [[package]]
 name = "crc-turbo"
-version = "1.13.0"
+version = "1.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6d123053a59431af3d9961f14b3227b11a9ea45f352beea66a030910e9a0432f"
+checksum = "b973af6315ecc0b0851777bea276f27b8d65c615ab4938047d589f476e45894e"
 dependencies = [
  "digest 0.10.7",
  "spin",
@@ -1356,9 +1356,9 @@ checksum = "5e2a88783b84d2d67ef2791778a9e76bfb68b8017aaf6c9d7d5f2626a478b16c"
 
 [[package]]
 name = "lzma-turbo"
-version = "0.12.3"
+version = "0.12.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b04b0ffd01294de0299b3b2fc5f9a984d97b68e9e7ed743033ee12242835264"
+checksum = "4ae1a6cf5bcd6d6c2f55053d7cf5ce039d9ca6f18a6c80d36416fa0f222fda38"
 dependencies = [
  "aws-lc-rs",
  "crc-turbo",
@@ -1569,9 +1569,9 @@ checksum = "cd4acc8d264ea385db64ccfdcdfd5909ee9eda0975666723d59f3bfec80b3611"
 
 [[package]]
 name = "ppmd-turbo"
-version = "0.2.3"
+version = "0.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c867fd7c0cc3266ba567952a9e8d02d21229f197e2ca105cfcb14ce2386e99e7"
+checksum = "b3a3c750b1f40e435b45e6d3de2193a10ec847627b68ed180c78fc4ded7d8593"
 
 [[package]]
 name = "proc-macro2"
