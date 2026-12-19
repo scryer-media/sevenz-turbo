@@ -8,7 +8,7 @@ mod release;
 use std::{env, process::ExitCode};
 
 const TASKS: &str = "\
-cargo xtask release     cut a release; see `cargo xtask release --help`
+cargo xtask release --dry-run  check locally; publish through GitHub Actions
 cargo xtask pre-commit  what .githooks/pre-commit runs";
 
 fn main() -> ExitCode {
