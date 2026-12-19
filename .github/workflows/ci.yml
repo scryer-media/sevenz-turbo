@@ -537,7 +537,7 @@ jobs:
     timeout-minutes: 45
     env:
       # Pinned: the lanes are only comparable if they ran on one runtime.
-      WASMTIME_VERSION: 50.0.1
+      WASMTIME_VERSION: 50.0.5
       # Bump the emsdk release and the commit its tag names together.
       EMSDK_VERSION: 7.0.0
       EMSDK_COMMIT: 1693ce7359fc9694f198694f902a2cc061239b86
