@@ -138,6 +138,26 @@ impl Lzma2Options {
         self.settings.set_nice_len(nice_len);
     }
 
+    /// Whether chunks that follow stored chunks and look as incompressible
+    /// are stored without being compressed first. On by default: input that
+    /// does not compress is written several times faster, and decodes the
+    /// same. 7-Zip tries every chunk, so with this on the packed bytes of
+    /// such input are not 7-Zip's, and a chunk that repeats earlier data can
+    /// be stored where 7-Zip would have matched it. Turn it off for 7-Zip's
+    /// bytes.
+    pub fn set_skip_incompressible(&mut self, skip: bool) {
+        self.settings.set_skip_incompressible(skip);
+    }
+
+    /// Stores a chunk unless compressing it saves more than `per_mille`
+    /// thousandths of its size; values over 1000 are taken as 1000. A stored
+    /// chunk decodes at the speed of a copy, so data that barely compresses
+    /// is read back far faster for a little more archive. Zero, the default,
+    /// is 7-Zip's rule.
+    pub fn set_min_chunk_saving(&mut self, per_mille: u16) {
+        self.settings.set_min_chunk_saving(per_mille);
+    }
+
     /// The block size in force: the chunk size, but never below the
     /// dictionary, so that a block is never smaller than what its coder could
     /// look back over.

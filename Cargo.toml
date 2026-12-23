@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/scryer-media/sevenz-turbo"
 # Raised from upstream's 1.93: `lzma-turbo` requires 1.95.
 rust-version = "1.95"
-version = "0.31.6"
+version = "0.31.7"
 # Repository scaffolding that has no business in the crate archive.
 exclude = [".github/", ".githooks/", ".gitleaks.toml", ".gitattributes", "renovate.json", "AGENTS.md", ".cargo/", "xtask/", "rust-toolchain.toml"]
 
@@ -109,7 +109,7 @@ getrandom = { version = "0.4", optional = true }
 # A caret requirement: the floor this crate is known to need, not a pin.
 # `Cargo.lock` fixes the exact version that was tested, and CI builds with
 # `--locked`.
-lzma-turbo = { version = "0.12", default-features = false, features = ["std", "asm", "crc", "filters"] }
+lzma-turbo = { version = "0.12.5", default-features = false, features = ["std", "asm", "crc", "filters"] }
 ppmd-turbo = { version = "0.2", optional = true }
 lz4_flex = { version = "0.14", optional = true, default-features = false, features = ["frame", "checked-decode"] }
 nt-time = { version = "0.15", optional = true }
@@ -214,3 +214,7 @@ opt-level = 3
 # tested and measured on a host that has them. Never set for a build that ships.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sevenz_turbo_unthreaded)"] }
+
+# `lzma-turbo` 0.12.5 is not on crates.io yet. Remove with its release.
+[patch.crates-io]
+lzma-turbo = { git = "https://github.com/scryer-media/lzma-turbo", rev = "99dcb3557cd6120a640a8a2f5b4d431c660e45af" }

@@ -406,7 +406,9 @@ impl LzmaSettings {
     pub(crate) fn sdk(level: u32) -> Self {
         let level = level.min(9);
         Self {
-            props: lzma_turbo::LzmaEncProps::new().with_level(level),
+            props: lzma_turbo::LzmaEncProps::new()
+                .with_level(level)
+                .with_flat_chunk_skip(true),
             input_size: None,
         }
     }
@@ -419,7 +421,7 @@ impl LzmaSettings {
             props = props.with_match_cycles(0);
         }
         Self {
-            props,
+            props: props.with_flat_chunk_skip(true),
             input_size: None,
         }
     }
@@ -428,6 +430,15 @@ impl LzmaSettings {
         self.props = self
             .props
             .with_dict_size(bytes.clamp(Self::DICT_SIZE_MIN, 4_294_967_280));
+    }
+
+    /// LZMA2 only; LZMA has no stored chunks and ignores both.
+    pub(crate) fn set_skip_incompressible(&mut self, skip: bool) {
+        self.props = self.props.with_flat_chunk_skip(skip);
+    }
+
+    pub(crate) fn set_min_chunk_saving(&mut self, per_mille: u16) {
+        self.props = self.props.with_min_chunk_saving(per_mille);
     }
 
     pub(crate) fn set_nice_len(&mut self, bytes: u32) {

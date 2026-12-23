@@ -166,6 +166,12 @@ LZMA2 levels follow the 7-Zip SDK: level 0 uses a 64 KiB dictionary and
 level 9 a 256 MiB one on 64-bit targets (64 MiB on 32-bit targets).
 `Lzma2Options::from_xz_level` keeps the xz-style presets.
 
+LZMA2 stores input that does not compress without trying every chunk of it,
+which 7-Zip does not do: such input is written several times faster, and its
+packed bytes differ from 7-Zip's. `Lzma2Options::set_skip_incompressible(false)`
+turns that off, and `set_min_chunk_saving` also stores chunks that compress
+only a little.
+
 ### Solid archives
 
 A solid archive compresses better, but reading one file means decompressing
