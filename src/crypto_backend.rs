@@ -268,10 +268,13 @@ impl Aes256CbcLike for RustCryptoAes256Cbc {
         if !data.len().is_multiple_of(AES_BLOCK_LEN) {
             return Err(AesError::BlockAlignment);
         }
-        for block in data.chunks_exact_mut(AES_BLOCK_LEN) {
-            let block: &mut [u8; AES_BLOCK_LEN] = block.try_into().expect("exact chunk");
-            self.0.decrypt_block(block.into());
-        }
+        // All the blocks in one call. CBC decryption is parallel, and the
+        // cipher runs as many blocks at once as the CPU has room for (8 on
+        // ARMv8 and AES-NI, up to 64 with VAES), but only when it is handed
+        // them together: a block per call waits out every block's latency
+        // and picks the CPU's implementation again each time.
+        let (blocks, _) = cbc::cipher::Block::<Aes256>::slice_as_chunks_mut(data);
+        self.0.decrypt_blocks(blocks);
         Ok(())
     }
 }
@@ -449,10 +452,11 @@ impl Aes256CbcEncLike for RustCryptoAes256CbcEnc {
         if !data.len().is_multiple_of(AES_BLOCK_LEN) {
             return Err(AesError::BlockAlignment);
         }
-        for block in data.chunks_exact_mut(AES_BLOCK_LEN) {
-            let block: &mut [u8; AES_BLOCK_LEN] = block.try_into().expect("exact chunk");
-            self.0.encrypt_block(block.into());
-        }
+        // One call for them all: CBC encryption is serial, so this only
+        // saves picking the CPU's implementation and loading the chaining
+        // state once a block.
+        let (blocks, _) = cbc::cipher::Block::<Aes256>::slice_as_chunks_mut(data);
+        self.0.encrypt_blocks(blocks);
         Ok(())
     }
 }
