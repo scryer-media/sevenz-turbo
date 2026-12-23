@@ -1,11 +1,11 @@
 //! Stored folders read, checksummed and decrypted off the calling thread.
 //!
 //! A stored folder of 8 MiB or more, decoded with two threads or more from a
-//! complete positional source, is read ahead on a thread that checksums as it
-//! reads, and an AES one is decrypted on a second. None of that may show in
-//! what comes out: the same bytes, hook calls and errors as one thread gives,
-//! a read error after every byte before it, and a caller that stops — or
-//! whose sink fails — stops the reading too.
+//! complete positional source, is read, decrypted and checksummed in spans on
+//! worker threads. None of that may show in what comes out: the same bytes,
+//! hook calls and errors as one thread gives, a read error after every byte
+//! before it, and a caller that stops — or whose sink fails — stops the
+//! reading too.
 #![cfg(feature = "compress")]
 
 use std::io::{self, Cursor, Write};
@@ -29,7 +29,7 @@ fn payload(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-/// One folder's files: sizes that put file boundaries inside the 1 MiB
+/// One folder's files: sizes that put file boundaries inside the
 /// spans and across them, an empty file, a one-byte file, and an odd tail,
 /// `scale` MiB or so in all.
 fn members(scale: usize) -> Vec<(String, Vec<u8>)> {
@@ -87,7 +87,7 @@ fn stored_aes(files: &[(String, Vec<u8>)], password: &str) -> Vec<u8> {
 /// What the positional source saw.
 #[derive(Default)]
 struct Log {
-    /// Bytes read on a stored folder's reader thread.
+    /// Bytes read on the span workers.
     off_thread: AtomicU64,
     /// Bytes read in all.
     served: AtomicU64,
@@ -284,7 +284,7 @@ fn same_at_every_width(archive: &[u8], password: &str, files: &[(String, Vec<u8>
         let folder: u64 = files.iter().map(|f| f.1.len() as u64).sum();
         assert!(
             log.off_thread.load(Ordering::Relaxed) >= folder,
-            "{threads} threads: the folder was not read on its own thread"
+            "{threads} threads: the folder was not read on the workers"
         );
     }
 }
@@ -441,15 +441,15 @@ fn a_read_error_mid_encrypted_folder_follows_every_byte_before_it() {
 }
 
 /// Reading stops with the caller: what was read past the bytes the caller
-/// took is no more than the spans the stages may be ahead by.
-fn stops_with_the_caller(archive: &[u8], password: &str, drive: Drive, taken: u64, stages: u64) {
+/// took is no more than the spans the workers may be ahead by.
+fn stops_with_the_caller(archive: &[u8], password: &str, drive: Drive, taken: u64) {
     let log = Arc::new(Log::default());
     let (_, _, _) = decode(archive, password, drive, &log);
     let served = log.served.load(Ordering::Relaxed);
     let off_thread = log.off_thread.load(Ordering::Relaxed);
     assert!(off_thread > 0, "the folder was not read ahead");
-    // Four 1 MiB spans a stage, and a span's worth of slack.
-    let bound = taken + stages * (4 << 20) + (1 << 20);
+    // At four threads, nine spans of 256 KiB and what is read beside them.
+    let bound = taken + (3 << 20);
     assert!(
         off_thread <= bound,
         "read {off_thread} bytes off the calling thread for {taken} taken"
@@ -460,17 +460,17 @@ fn stops_with_the_caller(archive: &[u8], password: &str, drive: Drive, taken: u6
 }
 
 #[test]
-fn stopping_early_stops_the_reader_thread() {
+fn stopping_early_stops_the_workers() {
     let files = members(40);
     let drive = Drive {
         stop_after: Some(1),
         ..Drive::at(4)
     };
-    stops_with_the_caller(&stored(&files), "", drive, files[0].1.len() as u64, 1);
+    stops_with_the_caller(&stored(&files), "", drive, files[0].1.len() as u64);
 }
 
 #[test]
-fn a_failing_sink_stops_the_reader_thread() {
+fn a_failing_sink_stops_the_workers() {
     let files = members(40);
     let room = 3 << 20;
     let drive = Drive {
@@ -484,19 +484,19 @@ fn a_failing_sink_stops_the_reader_thread() {
         Some(Error::Io(error, _)) => assert_eq!(error.kind(), io::ErrorKind::StorageFull),
         other => panic!("the sink's error was not passed on: {other:?}"),
     }
-    stops_with_the_caller(&stored(&files), "", drive, room as u64, 1);
+    stops_with_the_caller(&stored(&files), "", drive, room as u64);
 }
 
 #[cfg(feature = "aes256")]
 #[test]
-fn a_failing_sink_stops_both_encrypted_stages() {
+fn a_failing_sink_stops_the_decrypting_workers() {
     let files = members(40);
     let room = 3 << 20;
     let drive = Drive {
         sink_room: room,
         ..Drive::at(4)
     };
-    stops_with_the_caller(&stored_aes(&files, "pw"), "pw", drive, room as u64, 2);
+    stops_with_the_caller(&stored_aes(&files, "pw"), "pw", drive, room as u64);
 }
 
 /// Is the `7zz` oracle available? With `SEVENZ_TURBO_7ZZ_REQUIRED` set, a

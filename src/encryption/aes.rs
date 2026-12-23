@@ -57,6 +57,56 @@ pub(crate) struct Aes256Sha256Decoder<R> {
     output_left: u64,
 }
 
+/// The key of an `aes256` coder and where its stream starts, for a caller
+/// that decrypts the stream in pieces, in any order and on any thread. CBC
+/// needs only the ciphertext block in front of a piece to start there.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SpanCipher {
+    key: Zeroizing<[u8; 32]>,
+    iv: [u8; 16],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpanCipher {
+    pub(crate) fn new(
+        properties: &[u8],
+        password: &Password,
+        limits: &crate::ArchiveLimits,
+    ) -> Result<Self, crate::Error> {
+        let (key, iv) = get_aes_key(
+            properties,
+            password,
+            limits.max_aes_cycles_power,
+            limits.max_aes_kdf_rounds,
+        )?;
+        Ok(Self { key, iv })
+    }
+
+    /// A decryptor for what follows the ciphertext block `previous`, or for
+    /// the start of the stream.
+    pub(crate) fn starting_after(&self, previous: Option<&[u8]>) -> std::io::Result<SpanDecryptor> {
+        Aes256Cbc::new(self.key.as_ref(), previous.unwrap_or(&self.iv))
+            .map(SpanDecryptor)
+            .map_err(crypto_error)
+    }
+}
+
+/// Decrypts one piece of a stream, a whole number of blocks at a time.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SpanDecryptor(Aes256Cbc);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SpanDecryptor {
+    pub(crate) fn decrypt(&mut self, blocks: &mut [u8]) -> std::io::Result<()> {
+        self.0.decrypt(blocks).map_err(crypto_error)
+    }
+}
+
+/// The error of a stream that ends inside a cipher block.
+pub(crate) fn torn_block() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "IllegalBlockSize")
+}
+
 impl<R> Drop for Aes256Sha256Decoder<R> {
     fn drop(&mut self) {
         self.plain.as_mut().zeroize();
@@ -96,10 +146,7 @@ impl<R: Read> Aes256Sha256Decoder<R> {
         if self.carry_len == 0 {
             Ok(0)
         } else {
-            Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "IllegalBlockSize",
-            ))
+            Err(torn_block())
         }
     }
 

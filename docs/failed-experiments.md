@@ -116,12 +116,19 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
 
 - **A stage thread when the sink does nothing.** A stored folder is 5-9% slower
   from two threads. Kept on: no thread or size gate can tell that sink from one
-  that writes, and with one that writes it is 29% faster.
+  that writes, and with one that writes it is 29% faster. That was one
+  reading thread; the span workers that replaced it are faster into both.
   `docs/benchmarking.md`.
 - **Stage threads for folders under `FOLDER_STAGE_BYTES` (8 MiB).** The threads
   cost more than the overlap gains. `src/reader.rs`.
 - **AES over parallel LZMA2 with the cipher on its own thread.** A wash; it stays
   sequential. Commit `d7b008c`, `src/pipeline.rs`.
+- **Reading and decrypting under parallel LZMA2 on the stored folders' span
+  workers.** `aes_mx1.7z`, medians of 7. Two workers gained 0.7% at two to
+  eight threads on Graviton4 and 0.4%, 0.4% and 1.9% on Xeon 8488C, and lost
+  0.8% and 1.5% at sixteen, for 1.1-1.4 MiB more. One worker lost 4% at
+  sixteen on both; four were level there, for 2.1-2.4 MiB. The LZMA2 workers
+  are the bound: the cipher is under 1% of the CPU time.
 - **`Pipeline::reserve`/`start` for AES over COPY.** It would change every AES
   chain at two threads, and a 256 KiB pipe chunk is a quarter of the best span.
   Commit `78f5836` (reasoned, not measured).
@@ -130,6 +137,28 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
 - **Sizing stored buffers to the folder, as a speed fix.** No change on 4,096
   small members at one or eight threads; kept as a memory fix only. Commit
   `c4fd4bb`.
+- **Waking the span workers for every span handed back.** With eight workers
+  and a sink that digests, a stored folder took 0.179 s on Xeon 8488C against
+  0.145 s with one reading thread: the wake-ups cost the caller more than the
+  bytes. The caller wakes one worker, and only when few buffers are in use.
+  `src/reader/store_overlap.rs`.
+- **More than eight span workers.** Twelve and sixteen were 5-10% faster into a
+  sink that does nothing, for 35-65% more CPU time.
+  `src/reader/store_overlap.rs`.
+- **Spans of 512 KiB, or 256 KiB above four workers.** No faster beyond spread
+  at eight workers, and 2 MiB (256 KiB) to 6 MiB (512 KiB) more memory.
+- **A new buffer whenever a span worker's own is not back.** Instead of taking
+  any free one: 114 stored AES folders of 9 MiB at eight threads took 0.119 s
+  against 0.111 s on Xeon 8488C. A worker takes its own when it is there.
+  `src/reader/store_overlap.rs`.
+- **Three spans a worker instead of two, at four and eight workers.** At most
+  8% faster (AES at four) and mostly level, for 1 MiB more. Two and three
+  workers do have more, nine spans: with five, two AES workers on Xeon 8488C
+  ran out of buffers and idled, 0.171 s against 0.154 s.
+- **One worker reading at a time, the others checksumming or decrypting.** At
+  eight threads on Xeon 8488C a stored folder took 0.291 s against 0.025 s with
+  each worker reading its own span: the copy out of the page cache is most of
+  its time.
 
 ## CRC
 

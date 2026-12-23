@@ -3455,9 +3455,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             })
             .ok_or_else(|| Error::corrupted("block offset out of range"))?;
 
-        // A large stored folder, with threads to spare and a cursor of its
-        // own on the archive, is read ahead on a thread that checksums as it
-        // reads (and decrypts on another): see `store_overlap`.
+        // A large stored folder, with threads to spare and an archive that
+        // can be read from any of them, is read, decrypted and checksummed in
+        // spans on worker threads: see `store_overlap`.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(decoder) =
             Self::stored_overlap(archive, block_index, block_offset, password, &opts)?
@@ -3563,9 +3563,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
     }
 
     /// The decode chain of a stored folder (COPY, AES, or AES under COPY)
-    /// with its reading, checksumming and decryption on threads of their
-    /// own, or `None` where the folder is decoded on the calling thread as
-    /// before.
+    /// with its reading, checksumming and decryption on worker threads, a
+    /// span of it each, or `None` where the folder is decoded on the calling
+    /// thread as before.
     ///
     /// Only for a folder of at least [`FOLDER_STAGE_BYTES`] — below that the
     /// threads cost more than the overlap gains, and the folder-parallel
@@ -3601,48 +3601,39 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let Some(aes) = stored_chain(block) else {
             return Ok(None);
         };
-        let stages = 1 + u64::from(aes.is_some());
-        let spans_kb =
-            usize::try_from(stages * store_overlap::STAGE_BYTES / 1024).unwrap_or(usize::MAX);
-        if opts
-            .reserved_kb
-            .saturating_add(opts.unsized_kb)
-            .saturating_add(spans_kb)
-            > opts.limits.memory_limit_kb()
-        {
+        #[cfg(not(feature = "aes256"))]
+        if aes.is_some() {
+            let _ = password;
             return Ok(None);
         }
+        let held_kb = opts.reserved_kb.saturating_add(opts.unsized_kb);
+        let room_kb = opts.limits.memory_limit_kb().saturating_sub(held_kb);
+        let room = (room_kb as u64).saturating_mul(1024);
+        let Some(shape) = store_overlap::Shape::new(opts.threads, room) else {
+            return Ok(None);
+        };
         let first_pack_stream_index = archive.stream_map.block_first_pack_stream_index[block_index];
-        let pack_size = archive.pack_sizes[first_pack_stream_index];
-        let mut cursor = ReadAtCursor::new(Arc::clone(positional));
-        cursor.seek(SeekFrom::Start(block_offset))?;
-        let packed = BoundedReader::new(cursor, pack_size);
+        let stream = store_overlap::Stream {
+            source: Arc::clone(positional),
+            offset: block_offset,
+            packed: archive.pack_sizes[first_pack_stream_index],
+            // As much of the coders' output as the serial path would give
+            // the folder.
+            len: aes.map_or(unpack_size, |index| {
+                block.get_unpack_size_at_index(index).min(unpack_size)
+            }),
+            #[cfg(feature = "aes256")]
+            cipher: aes
+                .map(|index| {
+                    let properties = block.coders[index].properties();
+                    crate::encryption::SpanCipher::new(properties, password, opts.limits)
+                })
+                .transpose()?,
+        };
         let checksums = (!opts.checksum_splits.is_empty()).then(|| {
             store_overlap::Checksums::new(Arc::clone(control), opts.checksum_splits, unpack_size)
         });
-        let plain = match aes {
-            None => store_overlap::spawn(packed, unpack_size, checksums),
-            #[cfg(feature = "aes256")]
-            Some(index) => {
-                let Ok(fetch) = store_overlap::spawn(packed, pack_size, None) else {
-                    return Ok(None);
-                };
-                let coder = &block.coders[index];
-                let len = block.get_unpack_size_at_index(index);
-                // The serial path's decoder, over the fetched ciphertext.
-                let crate::decoder::Decoder::Aes256Sha256(decrypting) =
-                    add_decoder(fetch, len, coder, password, opts)?
-                else {
-                    return Ok(None);
-                };
-                store_overlap::spawn(decrypting, unpack_size, checksums)
-            }
-            #[cfg(not(feature = "aes256"))]
-            Some(_) => {
-                let _ = password;
-                return Ok(None);
-            }
-        };
+        let plain = store_overlap::spawn(stream, shape, checksums, Arc::clone(control));
         let Ok(plain) = plain else {
             return Ok(None);
         };

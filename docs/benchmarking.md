@@ -369,10 +369,10 @@ while our parallel path is capped by the archive's chunking.
 
 #### Stored folders read ahead
 
-From two threads a stored folder of 8 MiB or more is read on a stage thread,
-which checksums each file as it reads, and an AES one is decrypted on a
-second; the caller only hands the spans to its sink (see
-`src/reader/store_overlap.rs`). Two fixtures from the same 1 GiB payload,
+0.28 read a stored folder of 8 MiB or more on one stage thread from two
+threads up, which checksummed each file as it read, and decrypted an AES one
+on a second. Span workers have replaced those stages; see the next section.
+Two fixtures from the same 1 GiB payload,
 `store.7z` (`7zz a -mx=0`) and `aes_store.7z` (`-mx=0 -p -mhe=on`), each one
 folder; `decode-bench op decode` before (0.28.0 at `46a143c`) and after, run
 alternately, median of 9, host load 8-11 on 18 cores. Every lane produced
@@ -410,6 +410,39 @@ size gate separates that case, because the difference is the caller's
 sink; a consumer that writes what it decodes is the other case. The second
 thread runs at two threads and above alike, so 2, 4 and 8 measure the
 same. Peak RSS grows by the spans in flight: 4 MiB per stage at most.
+
+#### Stored folders in spans
+
+A stored folder of 8 MiB or more is now cut into spans, and up to eight
+workers each read, decrypt and checksum spans of their own (see
+`src/reader/store_overlap.rs`): nine 256 KiB spans up to four workers and,
+above, 128 KiB ones, two a worker and one for the caller, so 2.3 MiB at most.
+The same 1 GiB payload as above, `decode-bench op decode` before (`4735a2e`)
+and after, run alternately, median of 11, AWS-LC, 16 vCPUs; the eight-thread
+rows are from a second host of each kind. Every lane produced digest
+`4b5a5dbbc22a93c3`. Wall and CPU (user + system):
+
+| Fixture, sink | Threads | Xeon 8488C before | after | `7zz t` | Graviton4 before | after | `7zz t` |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| `store.7z`, digest | 2 | 0.148 s, 0.23 s | **0.097 s**, 0.25 s | 0.355 s, 0.34 s | 0.082 s, 0.13 s | **0.058 s**, 0.14 s | 0.128 s, 0.12 s |
+| `store.7z`, digest | 4 | 0.148 s, 0.23 s | **0.100 s**, 0.26 s | 0.356 s, 0.34 s | 0.083 s, 0.13 s | **0.058 s**, 0.14 s | 0.129 s, 0.12 s |
+| `store.7z`, digest | 8 | 0.162 s, 0.24 s | **0.106 s**, 0.28 s | 0.376 s, 0.37 s | 0.078 s, 0.12 s | **0.059 s**, 0.15 s | 0.119 s, 0.11 s |
+| `store.7z`, none | 2 | 0.151 s, 0.14 s | **0.076 s**, 0.14 s | 0.354 s, 0.34 s | 0.079 s, 0.07 s | **0.048 s**, 0.09 s | 0.128 s, 0.11 s |
+| `store.7z`, none | 4 | 0.153 s, 0.15 s | **0.041 s**, 0.15 s | 0.355 s, 0.34 s | 0.081 s, 0.07 s | **0.026 s**, 0.09 s | 0.131 s, 0.12 s |
+| `store.7z`, none | 8 | 0.167 s, 0.16 s | **0.028 s**, 0.18 s | 0.376 s, 0.36 s | 0.074 s, 0.07 s | **0.015 s**, 0.10 s | 0.123 s, 0.11 s |
+| `aes_store.7z`, digest | 2 | 0.227 s, 0.44 s | **0.168 s**, 0.40 s | 0.604 s, 0.50 s | 0.251 s, 0.36 s | **0.139 s**, 0.32 s | 0.265 s, 0.26 s |
+| `aes_store.7z`, digest | 4 | 0.229 s, 0.44 s | **0.106 s**, 0.39 s | 0.604 s, 0.50 s | 0.251 s, 0.36 s | **0.077 s**, 0.31 s | 0.266 s, 0.26 s |
+| `aes_store.7z`, digest | 8 | 0.238 s, 0.46 s | **0.121 s**, 0.46 s | 0.663 s, 0.53 s | 0.265 s, 0.38 s | **0.071 s**, 0.32 s | 0.261 s, 0.25 s |
+| `aes_store.7z`, none | 2 | 0.228 s, 0.36 s | **0.157 s**, 0.29 s | 0.601 s, 0.51 s | 0.235 s, 0.29 s | **0.138 s**, 0.26 s | 0.265 s, 0.26 s |
+| `aes_store.7z`, none | 4 | 0.228 s, 0.36 s | **0.096 s**, 0.30 s | 0.603 s, 0.50 s | 0.228 s, 0.28 s | **0.077 s**, 0.26 s | 0.266 s, 0.26 s |
+| `aes_store.7z`, none | 8 | 0.240 s, 0.39 s | **0.059 s**, 0.34 s | 0.661 s, 0.53 s | 0.227 s, 0.27 s | **0.049 s**, 0.28 s | 0.259 s, 0.25 s |
+
+One thread takes the same path as before and measures the same. A sink that
+does nothing costs a plain stored folder more CPU time than one reading thread
+did, since the copies out of the page cache land on more cores; the AES one
+costs less up to four threads, since the ciphertext is no longer handed from
+one thread to another. With the digest the caller's own work is the bound from
+two threads for the stored folder.
 
 #### `mt.7z` and `st.7z`
 

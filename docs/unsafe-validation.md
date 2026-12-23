@@ -66,15 +66,16 @@ with zero-size sub-streams, a solid block with empty-stream files
 interleaved between its streamed ones, a non-solid archive decoded
 folder-parallel from the positional source, a BCJ2 chain over parallel LZMA2,
 the committed BCJ2 archives, a corrupt block, and decodes a callback stops
-or fails part way through. `reader::store_overlap::tests` covers a stored-folder stage's spans in
-order and cut at its limit, an error after every byte before it and again
-on a retried read, per-file checksums folded before the bytes arrive, a
-dropped consumer stopping its stage, and a panicking stage resumed on its
-consumer. `tests/store_overlap_tests.rs` decodes 12 MiB and 40 MiB solid
+or fails part way through. `reader::store_overlap::tests` covers a stored folder's spans, made
+by one to several workers and delivered in order, cut at the folder's length
+and decrypted across span boundaries, an error after every byte before it and
+again on a retried read, per-file checksums folded before the bytes arrive, a
+dropped consumer stopping its workers, a thread ceiling that holds workers
+back and one that is raised, and a panicking worker resumed on its consumer. `tests/store_overlap_tests.rs` decodes 12 MiB and 40 MiB solid
 stored folders, plain and AES-256, at one to eight threads from a positional
 source: byte-identical to one thread, damaged, read from a source that fails
 part way, stopped early, and written to a sink that fails, each checking
-that the stage threads stop with the caller. Those stage threads are not in
+that the worker threads stop with the caller. Those threads are not in
 the Miri or Memcheck lanes, which hold no concurrency tests.
 The concurrency tests use RustCrypto so that the
 AES and SHA-256 inside the pipeline are Rust the sanitizers instrument.
