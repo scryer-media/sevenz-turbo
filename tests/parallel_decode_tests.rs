@@ -500,8 +500,8 @@ impl ReadAt for Shared {
 /// Runs long enough that a positional source is read by threads of its
 /// own: the same bytes, a clean stop, and an error for a source that
 /// fails, with no thread left holding the source after any of them.
-#[test]
-fn a_long_run_is_read_ahead_on_its_own_threads() {
+fn read_ahead_on_its_own_threads(password: &str) {
+    let password = Password::from(password);
     let members = vec![
         ("ember_vale/a.bin".to_owned(), noise(5 << 20, 1)),
         ("ember_vale/b.bin".to_owned(), payload(3 << 20, 2)),
@@ -510,12 +510,19 @@ fn a_long_run_is_read_ahead_on_its_own_threads() {
     // Three runs, two of them over the size the threads are started at.
     let mut options = Lzma2Options::from_level_mt(1, 2, 6 << 20);
     options.set_dictionary_size(64 << 10);
-    let bytes = solid_archive(vec![options.into()], &members);
+    #[allow(unused_mut)]
+    let mut methods = vec![options.into()];
+    #[cfg(feature = "aes256")]
+    if !password.is_empty() {
+        let aes = encoder_options::AesEncoderOptions::new(password.clone());
+        methods.insert(0, aes.into());
+    }
+    let bytes = solid_archive(methods, &members);
     assert!(bytes.len() > 9 << 20);
     let open = |source: &std::sync::Arc<Watched>, threads| {
         let mut reader = ArchiveReader::from_read_at(
             Shared(std::sync::Arc::clone(source)),
-            Password::empty(),
+            password.clone(),
             Default::default(),
         )
         .unwrap()
@@ -544,4 +551,16 @@ fn a_long_run_is_read_ahead_on_its_own_threads() {
         assert!(extract(&mut open(&source, threads)).is_err());
         assert_eq!(std::sync::Arc::strong_count(&source), 1);
     }
+}
+
+#[test]
+fn a_long_run_is_read_ahead_on_its_own_threads() {
+    read_ahead_on_its_own_threads("");
+}
+
+/// Under AES those threads decrypt what they read.
+#[cfg(feature = "aes256")]
+#[test]
+fn an_encrypted_long_run_is_read_ahead_on_its_own_threads() {
+    read_ahead_on_its_own_threads("lanternfish");
 }

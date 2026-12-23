@@ -3544,11 +3544,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
             && !opts.adaptive_lzma2
             && !opts.single_run_lzma2
             && serial_coder.is_none())
-            .then(|| {
-                let pack = (block_offset, archive.pack_sizes[first_pack_stream_index]);
-                Self::lzma2_packed_input(block, pack, &opts)
-            })
-            .flatten();
+        .then(|| {
+            let pack = (block_offset, archive.pack_sizes[first_pack_stream_index]);
+            Self::lzma2_packed_input(block, pack, password, &opts)
+        })
+        .flatten();
         let mut opts = DecodeOptions {
             lzma2_packed: packed.as_ref(),
             ..opts
@@ -3605,24 +3605,52 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
     /// What the one LZMA2 coder of `block` reads, where it can be read at an
     /// offset: the pack stream at `pack` (its offset and length) when the coder
-    /// is the first of the chain. What it reads under anything else is not in
-    /// the archive.
+    /// is the first of the chain, or that stream decrypted when AES alone is
+    /// below it. What it reads under anything else is not in the archive.
     fn lzma2_packed_input(
         block: &Block,
         (offset, len): (u64, u64),
+        password: &Password,
         opts: &DecodeOptions<'_>,
     ) -> Option<PackedInput> {
         let source = opts.positional?;
-        let lzma2 = |coder: &&Coder| coder.encoder_method_id() == EncoderMethod::ID_LZMA2;
+        let is = |coder: &Coder, method| coder.encoder_method_id() == method;
+        let lzma2 = |coder: &&Coder| is(coder, EncoderMethod::ID_LZMA2);
         if block.coders.iter().filter(lzma2).count() != 1 {
             return None;
         }
-        let (_, bottom) = block.ordered_coder_iter().next()?;
-        lzma2(&bottom).then(|| PackedInput {
-            source: Arc::clone(source),
-            offset,
-            len,
-        })
+        let mut chain = block.ordered_coder_iter();
+        let (first, bottom) = chain.next()?;
+        if lzma2(&bottom) {
+            return Some(PackedInput {
+                source: Arc::clone(source),
+                offset,
+                len,
+            });
+        }
+        #[cfg(feature = "aes256")]
+        if is(bottom, EncoderMethod::ID_AES256_SHA256)
+            && chain.next().is_some_and(|(_, coder)| lzma2(&coder))
+        {
+            // Derived here just before the chain's AES coder asks for the same
+            // key, which it then finds in the password's cache.
+            let plain = crate::encryption::Aes256ReadAt::new(
+                Arc::clone(source),
+                (offset, len),
+                bottom.properties(),
+                password,
+                opts.limits,
+            )?;
+            return Some(PackedInput {
+                source: Arc::new(plain),
+                offset: 0,
+                // Not the padding of the last block.
+                len: block.get_unpack_size_at_index(first).min(len),
+            });
+        }
+        #[cfg(not(feature = "aes256"))]
+        let _ = (first, password);
+        None
     }
 
     /// The decode chain of a stored folder (COPY, AES, or AES under COPY)

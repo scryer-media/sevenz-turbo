@@ -5,8 +5,9 @@
 //! waits for the seven before it. With a positional source the pieces of the
 //! stream are read by several threads at once and taken in stream order, so
 //! the runs reach the workers sooner. The delivering thread still walks the
-//! chunk headers and feeds the decoder; only the reads, and the page faults
-//! of the buffers they fill, are moved.
+//! chunk headers and feeds the decoder; only the reads, the page faults of
+//! the buffers they fill and, in an encrypted folder, the decryption that is
+//! part of its source's read, are moved.
 //!
 //! Piece `n` always goes to thread `n % threads`, whose two channels are each
 //! in stream order, so nothing is reordered here. At most

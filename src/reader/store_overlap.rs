@@ -532,7 +532,7 @@ impl Pool {
                 // Only the last read of the stream can end inside a block.
                 span.filled = span.filled.min(blocks);
                 if let Some(end @ Ok(())) = &mut span.end {
-                    *end = Err(crate::encryption::torn_block());
+                    *end = Err(crate::encryption::illegal_block_size());
                 }
             }
             let (previous, data) = data.split_at_mut(LEAD_BYTES);

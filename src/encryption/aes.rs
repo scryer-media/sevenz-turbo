@@ -1,4 +1,7 @@
-use std::io::{Read, Seek};
+use std::{
+    io::{Read, Seek},
+    sync::Arc,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(feature = "compress")]
@@ -13,6 +16,7 @@ use crate::crypto_backend::{
 use crate::crypto_backend::{Aes256CbcEnc, Aes256CbcEncLike};
 #[cfg(feature = "compress")]
 use crate::encoder_options::AesEncoderOptions;
+use crate::positional::ReadAt;
 
 /// The size of the pieces the cipher is handed, both ways, unless a caller's
 /// own buffer is larger. A multiple of the block size. Per-call overhead in
@@ -22,6 +26,10 @@ const AES_CHUNK_LEN: usize = 64 << 10;
 
 fn crypto_error(err: AesError) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, err)
+}
+
+pub(crate) fn illegal_block_size() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidData, "IllegalBlockSize")
 }
 
 /// The 7z `aes256` decoder.
@@ -102,11 +110,6 @@ impl SpanDecryptor {
     }
 }
 
-/// The error of a stream that ends inside a cipher block.
-pub(crate) fn torn_block() -> std::io::Error {
-    std::io::Error::new(std::io::ErrorKind::InvalidData, "IllegalBlockSize")
-}
-
 impl<R> Drop for Aes256Sha256Decoder<R> {
     fn drop(&mut self) {
         self.plain.as_mut().zeroize();
@@ -146,7 +149,7 @@ impl<R: Read> Aes256Sha256Decoder<R> {
         if self.carry_len == 0 {
             Ok(0)
         } else {
-            Err(torn_block())
+            Err(illegal_block_size())
         }
     }
 
@@ -342,6 +345,116 @@ impl<R: Read + Seek> Seek for Aes256Sha256Decoder<R> {
                 }
             }
         }
+    }
+}
+
+/// The plaintext of an encrypted pack stream, readable at any offset.
+///
+/// A CBC block decrypts from its own ciphertext and the block before it, so
+/// pieces of one stream can be read and decrypted on several threads at once.
+/// Offsets count from the start of the stream.
+pub(crate) struct Aes256ReadAt {
+    source: Arc<dyn ReadAt>,
+    /// Where the ciphertext starts in `source`, and its length.
+    offset: u64,
+    len: u64,
+    key: Zeroizing<[u8; 32]>,
+    iv: [u8; AES_BLOCK_LEN],
+}
+
+impl Aes256ReadAt {
+    /// `None` where no key comes of `properties` and `password`: the decoder
+    /// built for the same stream is what reports why.
+    pub(crate) fn new(
+        source: Arc<dyn ReadAt>,
+        (offset, len): (u64, u64),
+        properties: &[u8],
+        password: &Password,
+        limits: &crate::ArchiveLimits,
+    ) -> Option<Self> {
+        offset.checked_add(len)?;
+        let (key, iv) = get_aes_key(
+            properties,
+            password,
+            limits.max_aes_cycles_power,
+            limits.max_aes_kdf_rounds,
+        )
+        .ok()?;
+        Some(Self {
+            source,
+            offset,
+            len,
+            key,
+            iv,
+        })
+    }
+
+    /// Fills `buf` from `at` in the ciphertext, short only at its end.
+    fn read_ciphertext(&self, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+        let left = self.len.saturating_sub(at);
+        let want = usize::try_from(left).map_or(buf.len(), |left| left.min(buf.len()));
+        let mut filled = 0;
+        while filled < want {
+            let from = self.offset + at + filled as u64;
+            match self.source.read_at(&mut buf[filled..want], from) {
+                Ok(0) => break,
+                Ok(n) if n > want - filled => {
+                    return Err(std::io::Error::other(
+                        "the archive source read past its buffer",
+                    ));
+                }
+                Ok(n) => filled += n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(filled)
+    }
+
+    /// Reads and decrypts the whole blocks that fill `buf`, from the block at
+    /// `at`. Zero is the end of the stream; a partial block there is the error
+    /// it is to [`Aes256Sha256Decoder`].
+    fn read_blocks(&self, buf: &mut [u8], at: u64) -> std::io::Result<usize> {
+        let filled = self.read_ciphertext(buf, at)?;
+        let whole = filled - filled % AES_BLOCK_LEN;
+        if whole == 0 {
+            return if filled == 0 {
+                Ok(0)
+            } else {
+                Err(illegal_block_size())
+            };
+        }
+        let mut iv = self.iv;
+        if at > 0 && self.read_ciphertext(&mut iv, at - AES_BLOCK_LEN as u64)? < AES_BLOCK_LEN {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        Aes256Cbc::new(self.key.as_ref(), &iv)
+            .and_then(|mut cipher| cipher.decrypt(&mut buf[..whole]))
+            .map_err(crypto_error)?;
+        Ok(whole)
+    }
+}
+
+impl ReadAt for Aes256ReadAt {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        if buf.is_empty() || offset >= self.len {
+            return Ok(0);
+        }
+        let into = (offset % AES_BLOCK_LEN as u64) as usize;
+        if into == 0 && buf.len() >= AES_BLOCK_LEN {
+            let whole = buf.len() - buf.len() % AES_BLOCK_LEN;
+            return self.read_blocks(&mut buf[..whole], offset);
+        }
+        // Part of a block, at either end of an unaligned read.
+        let mut block = Zeroizing::new([0; AES_BLOCK_LEN]);
+        let decrypted = self.read_blocks(block.as_mut(), offset - into as u64)?;
+        let size = decrypted.saturating_sub(into).min(buf.len());
+        buf[..size].copy_from_slice(&block[into..into + size]);
+        Ok(size)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.len)
     }
 }
 
@@ -1419,6 +1532,58 @@ mod tests {
         assert!(decoder.plain.is_empty());
         assert_eq!(decoder.read(&mut buffer).unwrap(), 0);
         assert!(decoder.plain.is_empty());
+    }
+
+    /// Any offset and length give what the decoder gives in order, over a
+    /// source that starts part way in and goes on past the stream.
+    #[test]
+    fn reads_at_an_offset_match_the_decoder() {
+        let original: Vec<u8> = (0..1000u32).map(|i| (i * i / 7) as u8).collect();
+        let (encoded, options, password) = encode(&original);
+        let whole = encoded.len();
+        let open = |ciphertext: &[u8]| {
+            let source = [&[7; 5], ciphertext, &[9; 40]].concat();
+            Aes256ReadAt::new(
+                Arc::new(source),
+                (5, ciphertext.len() as u64),
+                &options.properties(),
+                &password,
+                &crate::ArchiveLimits::default(),
+            )
+            .unwrap()
+        };
+        let read = |plain: &Aes256ReadAt, offset: usize, len: usize| {
+            let mut out = vec![0; len];
+            let mut filled = 0;
+            while filled < len {
+                match plain.read_at(&mut out[filled..], (offset + filled) as u64)? {
+                    0 => break,
+                    n => filled += n,
+                }
+            }
+            out.truncate(filled);
+            std::io::Result::Ok(out)
+        };
+        let plain = open(&encoded);
+        let all = read(&plain, 0, whole + 100).unwrap();
+        assert_eq!(all.len(), whole);
+        assert_eq!(all[..original.len()], original);
+        for offset in [0, 1, 15, 16, 17, 480, 991, whole - 1, whole, whole + 9] {
+            for len in [1, 15, 16, 17, 100, 2000] {
+                let from = offset.min(whole);
+                assert_eq!(
+                    read(&plain, offset, len).unwrap(),
+                    all[from..(from + len).min(whole)],
+                    "{len} at {offset}"
+                );
+            }
+        }
+
+        // Cut inside a block: every whole block, and then the decoder's error.
+        let cut = open(&encoded[..40]);
+        assert_eq!(read(&cut, 0, 32).unwrap(), all[..32]);
+        let error = read(&cut, 0, 40).unwrap_err();
+        assert_eq!(error.to_string(), "IllegalBlockSize");
     }
 
     /// The plaintext position runs on past 4 GiB on every target.

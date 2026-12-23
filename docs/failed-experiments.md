@@ -107,6 +107,10 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
   `lzma_turbo.rs` (reasoned, not measured).
 - **A read-ahead floor beyond the budget.** At eight threads under 1 GiB, three
   runs fit where six were affordable. `lzma_turbo.rs`.
+- **Giving the decoder only the threads a memory limit has run pairs for.** On
+  128 MiB runs under 850 MiB to 3 GiB at four to sixteen threads, up to 13%
+  less peak memory but no faster on arm64, and 0.6% slower at sixteen threads
+  on x86-64.
 - **Charging each thread for its read-ahead in `affordable_threads`.** It
   affords fewer threads for more time than the memory saves. `lzma_turbo.rs`
   (reasoned, not measured).
@@ -154,7 +158,8 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
 - **Stage threads for folders under `FOLDER_STAGE_BYTES` (8 MiB).** The threads
   cost more than the overlap gains. `src/reader.rs`.
 - **AES over parallel LZMA2 with the cipher on its own thread.** A wash; it stays
-  sequential. Commit `d7b008c`, `src/pipeline.rs`.
+  sequential. Commit `d7b008c`, `src/pipeline.rs`. Over long runs the input
+  threads decrypt what they read instead, which is a gain.
 - **Reading and decrypting under parallel LZMA2 on the stored folders' span
   workers.** `aes_mx1.7z`, medians of 7. Two workers gained 0.7% at two to
   eight threads on Graviton4 and 0.4%, 0.4% and 1.9% on Xeon 8488C, and lost
