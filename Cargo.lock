@@ -1357,7 +1357,8 @@ checksum = "5e2a88783b84d2d67ef2791778a9e76bfb68b8017aaf6c9d7d5f2626a478b16c"
 [[package]]
 name = "lzma-turbo"
 version = "0.12.5"
-source = "git+https://github.com/scryer-media/lzma-turbo?rev=2aa6b5f57192dc68c3e73f7c027cbaf9316a673e#2aa6b5f57192dc68c3e73f7c027cbaf9316a673e"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c3d8628328cade7b247844c54a5e71e0f478e4e953debdd27c1ff2c56adc4371"
 dependencies = [
  "aws-lc-rs",
  "crc-turbo",

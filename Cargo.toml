@@ -214,7 +214,3 @@ opt-level = 3
 # tested and measured on a host that has them. Never set for a build that ships.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ["cfg(sevenz_turbo_unthreaded)"] }
-
-# `lzma-turbo` 0.12.5 is not on crates.io yet. Remove with its release.
-[patch.crates-io]
-lzma-turbo = { git = "https://github.com/scryer-media/lzma-turbo", rev = "2aa6b5f57192dc68c3e73f7c027cbaf9316a673e" }
