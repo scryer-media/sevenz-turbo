@@ -188,6 +188,15 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
   busy at threads=8. Commit `d278180`.
 - **An AES key cache that did not survive clones.** 21.7 s against 450.7 ms for
   2,049 folders. Commit `fb65b2d`.
+- **Rounding a small folder's encoder window up, or keeping its read-ahead
+  buffer, to stop glibc heap growth.** Non-solid level 5, 8,192 files of up to
+  57 KB, output unchanged. Rounding to a power of two, and reusing the buffer,
+  each did nothing. A 1 MiB floor plus reuse took peak RSS at 16 threads from
+  62.9 to 54.1 MB (arm64) and 64.2 to 57.6 MB (x86-64), but saved nothing at 4
+  or 8 threads. Much of the peak is the allocator's: with
+  `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=524288` the unchanged writer
+  peaks at 44.5 MB instead of 64.4 (arm64) and 47.6 instead of 65.1 (x86-64),
+  in the same time. `src/writer.rs`.
 
 ## I/O sizes
 
