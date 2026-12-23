@@ -336,6 +336,9 @@ arm, and this crate can add a variant without a breaking release.
 
 ### Encoding
 
+- LZMA2 stores input that does not compress without trying every chunk of
+  it (0.31.7), where 7-Zip compresses each chunk first and then stores it.
+  `Lzma2Options::set_skip_incompressible(false)` restores 7-Zip's bytes.
 - The LZMA2 byte-stream bridges opt into ordered subblock delivery, reducing
   staging memory on macOS ARM64 while retaining backpressure and I/O errors.
 - Large Linux LZMA/LZMA2 folders use a bounded, aligned source buffer with
@@ -494,6 +497,20 @@ arm, and this crate can add a variant without a breaking release.
 - The vendored BCJ round-trip tests generate their sample data instead of
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
+
+## 0.31.7 - 2026-12-23
+
+- LZMA2 skips input that does not compress, by default. Once two chunks in
+  a row have been stored and the next looks the same, it is stored without
+  being compressed first, and one chunk in sixteen is tried anyway. Such
+  input is written several times faster and decodes as before. The packed
+  bytes of that input are no longer 7-Zip's, and a chunk that repeats
+  earlier incompressible data can be stored where 7-Zip would have matched
+  it. `Lzma2Options::set_skip_incompressible(false)` turns it off.
+- `Lzma2Options::set_min_chunk_saving(per_mille)` stores a chunk unless
+  compressing it saves more than that share of its size, so data that
+  barely compresses is read back at the speed of a copy. Off by default.
+- Requires `lzma-turbo` 0.12.5.
 
 ## 0.31.6 - 2026-12-23
 

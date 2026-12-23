@@ -640,6 +640,64 @@ fn a_non_canonical_lzma2_dictionary_round_trips() {
     assert!(reader.read_file("far.bin").unwrap() == content);
 }
 
+/// Input that does not compress is stored, by default without the encoder
+/// trying every chunk of it, and comes back whole under each setting; text
+/// beside it is still compressed.
+#[cfg(feature = "compress")]
+#[test]
+fn incompressible_lzma2_input_is_stored_and_round_trips() {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut content: Vec<u8> = (0..(6usize << 20))
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u8
+        })
+        .collect();
+    let noise = content.len();
+    let text = std::fs::read("tests/resources/apache2.txt").unwrap();
+    for _ in 0..64 {
+        content.extend_from_slice(&text);
+    }
+
+    let mut every_chunk = Lzma2Options::from_level(3);
+    every_chunk.set_skip_incompressible(false);
+    let mut with_a_bar = Lzma2Options::from_level(3);
+    with_a_bar.set_min_chunk_saving(10);
+    let mut threaded = Lzma2Options::from_level_mt(3, 3, 1 << 20);
+    threaded.set_dictionary_size(1 << 20);
+    let configs = [
+        ("default", Lzma2Options::from_level(3)),
+        ("every chunk", every_chunk),
+        ("minimum saving", with_a_bar),
+        ("threaded", threaded),
+    ];
+
+    for (name, options) in configs {
+        let mut bytes = Vec::new();
+        {
+            let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes)).unwrap();
+            writer.set_content_methods(vec![options.into()]);
+            writer
+                .push_archive_entry(
+                    ArchiveEntry::new_file("mixed.bin"),
+                    Some(Cursor::new(content.as_slice())),
+                )
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(
+            bytes.len() < noise + noise / 100 + text.len() * 8,
+            "{name}: {} bytes for {noise} of noise and compressible text",
+            bytes.len()
+        );
+        let mut reader =
+            ArchiveReader::new(Cursor::new(bytes.as_slice()), Password::empty()).unwrap();
+        assert!(reader.read_file("mixed.bin").unwrap() == content, "{name}");
+    }
+}
+
 /// A chunk size of zero means "the dictionary", as it always has, and still
 /// compresses in parallel blocks rather than being refused or going solid.
 #[cfg(feature = "compress")]
