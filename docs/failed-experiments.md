@@ -46,6 +46,38 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
 - **Read pieces of 4 MiB, then 1 MiB.** At 4 MiB one piece held four 1 MiB runs
   for every run being decoded; at 1 MiB a mebibyte of overrun stayed parked.
   It is 256 KiB. `MT_INPUT_READ_BYTES` in `lzma_turbo.rs`.
+- **Input threads on every parallel decode.** Three threads read a positional
+  source ahead, which is worth 5-10% on 128 MiB runs, but on 1,024 runs of
+  1 MiB at sixteen threads they took cores from the workers: 2% slower on
+  x86-64 and 3% on arm64, and one such thread was 6% slower on both. They
+  start at a run of 4 MiB, and not for a lone run, where they gained 0.8% for
+  4 MiB more memory. `MT_INPUT_THREADS_RUN_BYTES` in `lzma_turbo.rs`.
+- **More input threads.** Against three, six were 2% faster on x86-64 and 1-3%
+  slower on arm64, and four 1% faster and up to 1% slower.
+- **Input threads reading 512 KiB or 1 MiB at a time.** At 1 MiB, 1% faster than
+  256 KiB on x86-64 and level to 1% faster on arm64, for 11 MiB more memory at
+  four threads. 512 KiB was no better than 1 MiB for the same memory.
+- **2 MiB input pieces on huge pages, not zeroed first.** Read on the
+  delivering thread, 1.45-1.48x slower at four threads (9.3 s against 6.4 on
+  x86-64), as the pair bound allows for pieces of 256 KiB. Read by three
+  threads, 3% faster than 256 KiB pieces on x86-64 and 1% slower on arm64, for
+  17 MiB more memory at two and four threads. Huge pages or skipping the
+  zeroing alone changed nothing.
+- **Input held for one to eight runs beyond the threads.** On 1 MiB runs no
+  thread count from four to sixteen was faster on either architecture, and
+  each run held is its size in memory.
+- **Counting what the input threads hold as the next run's input.** It took the
+  room of a run pair, so that two threads decoded with one until the first run
+  was out: 13.0 s against 10.5 on arm64. It is charged to the budget alone,
+  in `room_for_a_run`.
+- **Input threads under any memory limit that held their pieces.** A limit of
+  just over four run pairs lost the last one to them: 9.97 s against 6.87 at
+  four threads on x86-64. A limit must hold a pair of the longest run for
+  every thread and 8 MiB beside. `limit_holds_input_threads`.
+- **Starting the runs already fed before feeding more.** Draining once at the
+  head of each delivery, so that no idle worker waits for the feed or the copy
+  out, with and without extra runs held: no difference on 1 MiB runs at eight or
+  sixteen threads, on either architecture.
 
 ### Refusals and draining
 
@@ -75,6 +107,10 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
   `lzma_turbo.rs` (reasoned, not measured).
 - **A read-ahead floor beyond the budget.** At eight threads under 1 GiB, three
   runs fit where six were affordable. `lzma_turbo.rs`.
+- **Giving the decoder only the threads a memory limit has run pairs for.** On
+  128 MiB runs under 850 MiB to 3 GiB at four to sixteen threads, up to 13%
+  less peak memory but no faster on arm64, and 0.6% slower at sixteen threads
+  on x86-64.
 - **Charging each thread for its read-ahead in `affordable_threads`.** It
   affords fewer threads for more time than the memory saves. `lzma_turbo.rs`
   (reasoned, not measured).
@@ -116,12 +152,24 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
 
 - **A stage thread when the sink does nothing.** A stored folder is 5-9% slower
   from two threads. Kept on: no thread or size gate can tell that sink from one
-  that writes, and with one that writes it is 29% faster.
+  that writes, and with one that writes it is 29% faster. That was one
+  reading thread; the span workers that replaced it are faster into both.
   `docs/benchmarking.md`.
 - **Stage threads for folders under `FOLDER_STAGE_BYTES` (8 MiB).** The threads
   cost more than the overlap gains. `src/reader.rs`.
 - **AES over parallel LZMA2 with the cipher on its own thread.** A wash; it stays
-  sequential. Commit `d7b008c`, `src/pipeline.rs`.
+  sequential. Commit `d7b008c`, `src/pipeline.rs`. Over long runs the input
+  threads decrypt what they read instead, which is a gain.
+- **Reading and decrypting under parallel LZMA2 on the stored folders' span
+  workers.** `aes_mx1.7z`, medians of 7. Two workers gained 0.7% at two to
+  eight threads on Graviton4 and 0.4%, 0.4% and 1.9% on Xeon 8488C, and lost
+  0.8% and 1.5% at sixteen, for 1.1-1.4 MiB more. One worker lost 4% at
+  sixteen on both; four were level there, for 2.1-2.4 MiB. The LZMA2 workers
+  are the bound: the cipher is under 1% of the CPU time.
+- **A bottom coder on its own thread reading the pack stream through its own
+  cursor.** The file reads move onto the slowest stage: BZip2 over LZMA was
+  0.4% slower at 4 to 16 threads on x86-64, and Deflate under BCJ lost 1% on
+  x86-64 and arm64. The calling thread still feeds it. `src/reader.rs`.
 - **`Pipeline::reserve`/`start` for AES over COPY.** It would change every AES
   chain at two threads, and a 256 KiB pipe chunk is a quarter of the best span.
   Commit `78f5836` (reasoned, not measured).
@@ -130,6 +178,28 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
 - **Sizing stored buffers to the folder, as a speed fix.** No change on 4,096
   small members at one or eight threads; kept as a memory fix only. Commit
   `c4fd4bb`.
+- **Waking the span workers for every span handed back.** With eight workers
+  and a sink that digests, a stored folder took 0.179 s on Xeon 8488C against
+  0.145 s with one reading thread: the wake-ups cost the caller more than the
+  bytes. The caller wakes one worker, and only when few buffers are in use.
+  `src/reader/store_overlap.rs`.
+- **More than eight span workers.** Twelve and sixteen were 5-10% faster into a
+  sink that does nothing, for 35-65% more CPU time.
+  `src/reader/store_overlap.rs`.
+- **Spans of 512 KiB, or 256 KiB above four workers.** No faster beyond spread
+  at eight workers, and 2 MiB (256 KiB) to 6 MiB (512 KiB) more memory.
+- **A new buffer whenever a span worker's own is not back.** Instead of taking
+  any free one: 114 stored AES folders of 9 MiB at eight threads took 0.119 s
+  against 0.111 s on Xeon 8488C. A worker takes its own when it is there.
+  `src/reader/store_overlap.rs`.
+- **Three spans a worker instead of two, at four and eight workers.** At most
+  8% faster (AES at four) and mostly level, for 1 MiB more. Two and three
+  workers do have more, nine spans: with five, two AES workers on Xeon 8488C
+  ran out of buffers and idled, 0.171 s against 0.154 s.
+- **One worker reading at a time, the others checksumming or decrypting.** At
+  eight threads on Xeon 8488C a stored folder took 0.291 s against 0.025 s with
+  each worker reading its own span: the copy out of the page cache is most of
+  its time.
 
 ## CRC
 
@@ -155,6 +225,15 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
   busy at threads=8. Commit `d278180`.
 - **An AES key cache that did not survive clones.** 21.7 s against 450.7 ms for
   2,049 folders. Commit `fb65b2d`.
+- **Rounding a small folder's encoder window up, or keeping its read-ahead
+  buffer, to stop glibc heap growth.** Non-solid level 5, 8,192 files of up to
+  57 KB, output unchanged. Rounding to a power of two, and reusing the buffer,
+  each did nothing. A 1 MiB floor plus reuse took peak RSS at 16 threads from
+  62.9 to 54.1 MB (arm64) and 64.2 to 57.6 MB (x86-64), but saved nothing at 4
+  or 8 threads. Much of the peak is the allocator's: with
+  `GLIBC_TUNABLES=glibc.malloc.mmap_threshold=524288` the unchanged writer
+  peaks at 44.5 MB instead of 64.4 (arm64) and 47.6 instead of 65.1 (x86-64),
+  in the same time. `src/writer.rs`.
 
 ## I/O sizes
 
@@ -162,6 +241,10 @@ Byte-at-a-time and tiny-block paths, all fixed; do not bring them back. PPMd
 byte reads (12.5 s, 5.8 s after), PPMd byte writes (37.3 s, 5.1 s after), the
 AES encoder at 16 B blocks (5.4 s, 4.5 s after), and BCJ at 4 KiB reads (1,033
 reads, 69 after). `CHANGELOG.md`.
+
+- **A 32 KiB or 128 KiB buffer in the BCJ reader.** Neither changed the user
+  cycles of a one-thread decode of the x86 and arm64 filter fixtures against
+  64 KiB, on x86-64. `FILTER_BUF_SIZE` in `src/codec/filter/bcj.rs`.
 
 ## Bench harness and measurement
 

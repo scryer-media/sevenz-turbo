@@ -68,7 +68,7 @@ Variants:
 | variant | role | binary |
 |---|---|---|
 | `sevenz-turbo` | candidate | `decode-bench` built with default features (AWS-LC cryptography) |
-| `sevenz-turbo native-crypto` | candidate (AES rows only) | `decode-bench --features native-crypto` (RustCrypto) |
+| `sevenz-turbo native-crypto` | candidate (AES rows only) | `decode-bench --no-default-features --features native-crypto` (RustCrypto) |
 | `sevenz-turbo no-ledger` | candidate (decode ledger rows with no limit) | the same `decode-bench`, run without `--ledger`: the decode as a consumer runs it, in the same passes as the observed one |
 | `sevenz-turbo unbudgeted` | candidate (every row with a memory limit) | the same `decode-bench` command at the same threads with `--memory-limit` taken off: what the budget costs (see [Memory budget rows](#memory-budget-rows)) |
 | `7zz` | reference (oracle) | the official 7-Zip console binary: `7zz t` (decode), `7zz l -slt` (list), `7zz a` (encode) |
@@ -236,7 +236,7 @@ On each host (or cross-built per target):
 ```sh
 # The candidate, in both cryptography configurations.
 cargo build --locked --release -p decode-bench
-cargo build --locked --release -p decode-bench --features native-crypto --target-dir target-native
+cargo build --locked --release -p decode-bench --no-default-features --features native-crypto --target-dir target-native
 cp target/release/decode-bench        dist/decode-bench            # AWS-LC (default)
 cp target-native/release/decode-bench dist/decode-bench-native     # RustCrypto
 # (Windows: decode-bench.exe)

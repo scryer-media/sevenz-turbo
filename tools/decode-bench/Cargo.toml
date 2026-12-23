@@ -7,11 +7,14 @@ publish = false
 rust-version = "1.97.1"
 version = "0.0.0"
 
-# `native-crypto` swaps this crate's AES-256-CBC and SHA-256 over to
-# RustCrypto, so the same binary can time either cryptography backend:
+# The cryptography backend under test. AWS-LC is the default, as it is the
+# crate's. The crate picks AWS-LC whenever both are on, so the RustCrypto
+# build turns the default off:
 #   cargo build --release -p decode-bench                        # AWS-LC
-#   cargo build --release -p decode-bench --features native-crypto
+#   cargo build --release -p decode-bench --no-default-features --features native-crypto
 [features]
+default = ["aws-lc-crypto"]
+aws-lc-crypto = ["sevenz-turbo/aws-lc-crypto"]
 native-crypto = ["sevenz-turbo/native-crypto"]
 
 [dependencies]
@@ -20,7 +23,7 @@ native-crypto = ["sevenz-turbo/native-crypto"]
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # The fork under test. `compress` is for `op encode`, the write lane the Go
 # harness in `bench/sevenz-turbo-bench` times against `7zz a`.
-sevenz-turbo = { path = "../..", default-features = false, features = ["aes256", "aws-lc-crypto", "brotli", "compress", "bzip2", "deflate", "lz4", "ppmd", "util", "zstd"] }
+sevenz-turbo = { path = "../..", default-features = false, features = ["aes256", "brotli", "compress", "bzip2", "deflate", "lz4", "ppmd", "util", "zstd"] }
 # The secondary reference: the upstream release the fork was taken from,
 # 0.22.2; Cargo.lock holds it there. `compress` is for `op encode --engine
 # upstream`.

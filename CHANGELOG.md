@@ -495,6 +495,35 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.6 - 2026-12-23
+
+Multi-threaded decoding. A one-thread decode is unchanged.
+
+- Stored and stored-AES folders of 8 MiB or more are read, decrypted and
+  checksummed by up to eight workers, a span of at most 256 KiB each: about
+  6x (stored) and 4x (AES-256) as fast at eight threads on Xeon 8488C and
+  about 5x on Graviton4, with at most 2.3 MiB in flight.
+  The per-file checksums a span carries are counted against the memory
+  limit with its bytes, so a folder of very small files gets fewer workers
+  under a tight limit rather than memory the limit did not allow.
+- BZip2 under a BCJ or delta filter decodes on the threads it is given: 2x,
+  4x and 7x as fast at two, four and eight threads. An encrypted BZip2 folder
+  decodes on every thread asked for.
+- From two threads, a BCJ or delta filter runs beside the single-threaded
+  decompressor below it (LZMA, Deflate, PPMd, or an LZMA2 stream of one run);
+  single-run LZMA2 folders under a filter also use less memory.
+- BCJ-filtered folders decode with one copy fewer.
+- With a positional source and a complete input, archives with LZMA2 runs of
+  4 MiB packed or more have their pack stream read, and decrypted when it is
+  encrypted, on up to three threads of their own: 7% less time at eight
+  threads on x86-64 and 4% on arm64, 10% and 7% when encrypted.
+- Decoding many small folders in parallel wakes threads only when they wait:
+  a small encrypted archive at 16 threads decodes about 4x as fast, and
+  larger many-folder archives take 1-3% less CPU time.
+- The `native-crypto` backend decrypts and encrypts AES-256-CBC many blocks
+  at a time: a stored AES archive on one thread decodes 1.26x as fast on Xeon
+  8488C and 1.07x on Graviton4.
+
 ## 0.31.5 - 2026-12-16
 
 32-bit targets. Nothing changes on a 64-bit target.

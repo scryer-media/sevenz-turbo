@@ -168,7 +168,7 @@ type toolFlags struct {
 func addToolFlags(set *flag.FlagSet) toolFlags {
 	return toolFlags{
 		candidate:  set.String("candidate", env("SEVENZ_BENCH_CANDIDATE", ""), "decode-bench built with default features (AWS-LC); default $SEVENZ_BENCH_CANDIDATE, then <repo>/target/release/decode-bench"),
-		native:     set.String("candidate-native", env("SEVENZ_BENCH_CANDIDATE_NATIVE", ""), "decode-bench built with --features native-crypto; its AES rows are skipped when empty"),
+		native:     set.String("candidate-native", env("SEVENZ_BENCH_CANDIDATE_NATIVE", ""), "decode-bench built with --no-default-features --features native-crypto; its AES rows are skipped when empty"),
 		oracle:     set.String("oracle", "", "official 7zz (default $SEVENZ_BENCH_ORACLE, then 7zz/7zz.exe/7z/7za on PATH)"),
 		repo:       set.String("repo", env("SEVENZ_BENCH_REPO", ""), "sevenz-turbo checkout, for rustc/commit/Cargo.lock provenance (default: git toplevel of the working directory)"),
 		allowP7zip: set.Bool("allow-p7zip", false, "accept a p7zip build as the oracle"),
@@ -215,7 +215,7 @@ func (f toolFlags) collect(ctx context.Context) (toolchain.Toolchain, suite.Tool
 			return toolchain.Toolchain{}, suite.Tools{}, prerequisite{err}
 		}
 		if err := toolchain.CheckBackend(native, "--candidate-native", toolchain.BackendNative); err != nil {
-			return toolchain.Toolchain{}, suite.Tools{}, prerequisite{fmt.Errorf("%w: build it with --features native-crypto", err)}
+			return toolchain.Toolchain{}, suite.Tools{}, prerequisite{fmt.Errorf("%w: build it with --no-default-features --features native-crypto", err)}
 		}
 		if err := toolchain.CheckEncoder(native, "--candidate-native"); err != nil {
 			return toolchain.Toolchain{}, suite.Tools{}, prerequisite{err}

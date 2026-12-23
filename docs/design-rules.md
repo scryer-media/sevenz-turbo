@@ -41,8 +41,8 @@ reader, the header parser or its limits, the public API, or the test corpus.
     CrcFolder}` as public API;
   - `lzma_turbo::crc` wherever a CRC-32 is computed (`src/reader.rs`,
     `src/writer.rs`, `src/writer/source_reader.rs`, and
-    `src/reader/store_overlap.rs`, whose stage thread checksums a stored
-    folder's files where it reads or decrypts them; see the CRC rules
+    `src/reader/store_overlap.rs`, whose workers checksum a stored
+    folder's files where they read or decrypt them; see the CRC rules
     below).
 
   The option types in `src/encoder_options.rs` name no encoder; what codes
@@ -85,6 +85,14 @@ reader, the header parser or its limits, the public API, or the test corpus.
     says. `Bcj2Sides::Inline` is the equivalent of 7-Zip's `-mtf=off` and is
     what a thread-budgeted multi-folder encode uses. This is not a
     thread-count default; do not re-raise it as one.
+  - A second carve-out, for reading: a parallel LZMA2 decode of runs of 4 MiB
+    packed or more, from a positional source with a complete input, reads its
+    pack stream, and decrypts it when it is encrypted, on up to three threads
+    beyond the count asked for (`MT_INPUT_THREADS` in
+    `src/codec/lzma_turbo.rs`). They wait on reads rather than compute, what
+    they hold is counted against the memory limit, and they are not started
+    at one thread or where the limit has no room. This is not a thread-count
+    default either.
 - **The parallel LZMA2 reader feeds whole runs, and never stops the ring.** The
   decoder gives the run at its cursor to its chase path — single-threaded, on
   the calling thread, with dispatch switched off until that run is done —

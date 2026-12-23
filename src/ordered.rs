@@ -18,7 +18,10 @@
 //!
 //! There are no timeouts anywhere: every wait is on a condition — a message, a
 //! closed queue, a free place in the window, cancellation — and every change to
-//! one of those conditions wakes the waiters.
+//! one of those conditions wakes the waiters. Who is waiting, and for what, is
+//! counted under the lock, so that a change nobody waits for costs no wake-up:
+//! a folder of one small file is a handful of messages, and most of them reach
+//! a queue the caller is not at yet.
 
 use std::{
     collections::VecDeque,
@@ -61,8 +64,27 @@ struct State<M> {
     /// Workers that have not yet exited, so that a caller waiting on a job no
     /// worker is left to claim is told rather than left waiting.
     live: usize,
-    /// Producers sleeping because a byte queue is full, not for admission.
+    /// Producers sleeping on `changed` because a byte queue is full.
     sending: usize,
+    /// The caller is asleep on `ready`, and nothing has woken it yet.
+    receiving: bool,
+    /// Workers sleeping on `admission` because the window is full.
+    windowed: usize,
+    /// Workers sleeping on `pace` because as many jobs are in hand as may be.
+    pacing: usize,
+}
+
+impl<M> State<M> {
+    /// Whether the caller has to be woken for a change to `job`'s queue: it
+    /// is asleep, and waiting for that job. Whoever is told so wakes it, so
+    /// that it is woken once.
+    fn wake_caller(&mut self, job: usize) -> bool {
+        let wake = self.receiving && job == self.current;
+        if wake {
+            self.receiving = false;
+        }
+        wake
+    }
 }
 
 struct Shared<M> {
@@ -70,7 +92,7 @@ struct Shared<M> {
     changed: Condvar,
     ready: Condvar,
     admission: Condvar,
-    paced: bool,
+    pace: Condvar,
     jobs: usize,
     window: usize,
     cap: usize,
@@ -128,10 +150,14 @@ impl<M> Sender<'_, M> {
             if slot.messages.is_empty() || slot.weight.saturating_add(weight) <= cap {
                 slot.messages.push_back((message, weight));
                 slot.weight += weight;
+                let wake_caller = state.wake_caller(self.job);
+                let wake_paced = state.pacing != 0;
                 drop(state);
-                self.shared.ready.notify_one();
-                if self.shared.paced {
-                    self.shared.admission.notify_all();
+                if wake_caller {
+                    self.shared.ready.notify_one();
+                }
+                if wake_paced {
+                    self.shared.pace.notify_all();
                 }
                 return Ok(());
             }
@@ -149,10 +175,14 @@ impl<M> Drop for Sender<'_, M> {
         if let Some(slot) = Shared::slot_mut(&mut state, self.job) {
             slot.closed = true;
         }
+        let wake_caller = state.wake_caller(self.job);
+        let wake_paced = state.pacing != 0;
         drop(state);
-        self.shared.ready.notify_one();
-        if self.shared.paced {
-            self.shared.admission.notify_all();
+        if wake_caller {
+            self.shared.ready.notify_one();
+        }
+        if wake_paced {
+            self.shared.pace.notify_all();
         }
     }
 }
@@ -175,23 +205,26 @@ impl<M> Receiver<'_, M> {
             if let Some((message, weight)) = slot.messages.pop_front() {
                 slot.weight -= weight;
                 let wake_workers = state.sending != 0;
+                let wake_paced = state.pacing != 0;
                 drop(state);
                 if wake_workers {
                     self.shared.changed.notify_all();
                 }
-                if self.shared.paced {
-                    self.shared.admission.notify_all();
+                if wake_paced {
+                    self.shared.pace.notify_all();
                 }
                 return Some(message);
             }
             if slot.closed || (!slot.claimed && live == 0) {
                 return None;
             }
+            state.receiving = true;
             state = self
                 .shared
                 .ready
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            state.receiving = false;
         }
     }
 }
@@ -209,6 +242,7 @@ impl<M> Drop for CancelGuard<'_, M> {
         self.0.changed.notify_all();
         self.0.ready.notify_one();
         self.0.admission.notify_all();
+        self.0.pace.notify_all();
     }
 }
 
@@ -223,6 +257,7 @@ impl<M> Drop for LiveGuard<'_, M> {
         self.0.changed.notify_all();
         self.0.ready.notify_one();
         self.0.admission.notify_all();
+        self.0.pace.notify_all();
     }
 }
 
@@ -244,9 +279,8 @@ fn worker<M, P, S>(
                 // One job is always let through, whatever the pace: a worker
                 // waiting here is woken by a job ending, and with none in
                 // hand there would be nothing left to wake it.
-                if state.busy < width.map_or(usize::MAX, |pace| pace().max(1))
-                    && state.next < state.current + shared.window
-                {
+                let room = state.next < state.current + shared.window;
+                if room && state.busy < width.map_or(usize::MAX, |pace| pace().max(1)) {
                     let job = state.next;
                     state.next += 1;
                     state.busy += 1;
@@ -255,10 +289,21 @@ fn worker<M, P, S>(
                     }
                     break job;
                 }
-                state = shared
-                    .admission
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
+                if room {
+                    state.pacing += 1;
+                    state = shared
+                        .pace
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.pacing -= 1;
+                } else {
+                    state.windowed += 1;
+                    state = shared
+                        .admission
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                    state.windowed -= 1;
+                }
             }
         };
         let mut sender = Sender { shared, job };
@@ -391,11 +436,14 @@ where
             cancelled: false,
             live: 0,
             sending: 0,
+            receiving: false,
+            windowed: 0,
+            pacing: 0,
         }),
         changed: Condvar::new(),
         ready: Condvar::new(),
         admission: Condvar::new(),
-        paced: width.is_some(),
+        pace: Condvar::new(),
         jobs,
         window: window.max(1),
         cap: cap.max(1),
@@ -442,18 +490,28 @@ where
             if result.is_err() {
                 state.cancelled = true;
             }
+            let wake_senders = state.sending != 0;
+            let wake_windowed = state.windowed != 0;
+            let wake_paced = state.pacing != 0;
             drop(state);
-            shared.changed.notify_all();
-            if shared.paced || result.is_err() {
-                shared.admission.notify_all();
-            } else {
-                // Advancing one job opens exactly one place in the fixed
-                // window. A byte-queue waiter cannot consume this wakeup.
-                shared.admission.notify_one();
-            }
             if let Err(error) = result {
+                // The guard above wakes every worker on the way out.
                 outcome = Err(error);
                 break;
+            }
+            if wake_senders {
+                shared.changed.notify_all();
+            }
+            if wake_windowed {
+                // Advancing one job opens exactly one place in the fixed
+                // window. The worker woken takes it, unless one that never
+                // slept has, or the pace holds it back: it then waits for
+                // the pace instead, and the place for whichever worker the
+                // pace lets through first.
+                shared.admission.notify_one();
+            }
+            if wake_paced {
+                shared.pace.notify_all();
             }
         }
         Some(outcome)
@@ -502,6 +560,10 @@ struct UnorderedState<M> {
     busy: usize,
     /// Workers that have not exited.
     live: usize,
+    /// The caller is asleep on `ready`, and nothing has woken it yet.
+    receiving: bool,
+    /// Workers asleep on `workers`.
+    waiting: usize,
     queue: VecDeque<Item<M>>,
     /// What each job has queued, by the weights its sends gave.
     weights: Vec<usize>,
@@ -555,15 +617,20 @@ impl<M> JobSender<M> for UnorderedSender<'_, M> {
                 state
                     .queue
                     .push_back(Item::Message(self.job, message, weight));
+                let wake_caller = std::mem::take(&mut state.receiving);
                 drop(state);
-                self.shared.ready.notify_one();
+                if wake_caller {
+                    self.shared.ready.notify_one();
+                }
                 return Ok(());
             }
+            state.waiting += 1;
             state = self
                 .shared
                 .workers
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
+            state.waiting -= 1;
         }
     }
 }
@@ -573,10 +640,16 @@ impl<M> Drop for UnorderedSender<'_, M> {
         let mut state = self.shared.lock();
         state.busy -= 1;
         state.queue.push_back(Item::Closed(self.job));
+        let wake_caller = std::mem::take(&mut state.receiving);
+        let wake_workers = state.waiting != 0;
         drop(state);
-        self.shared.ready.notify_one();
+        if wake_caller {
+            self.shared.ready.notify_one();
+        }
         // A job ending frees a place under the pace.
-        self.shared.workers.notify_all();
+        if wake_workers {
+            self.shared.workers.notify_all();
+        }
     }
 }
 
@@ -636,6 +709,8 @@ where
             limit: jobs,
             busy: 0,
             live: 0,
+            receiving: false,
+            waiting: 0,
             queue: VecDeque::new(),
             weights: vec![0; jobs],
         }),
@@ -660,10 +735,12 @@ where
                         state.busy += 1;
                         break job;
                     }
+                    state.waiting += 1;
                     state = shared
                         .workers
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
+                    state.waiting -= 1;
                 }
             };
             let mut sender = UnorderedSender {
@@ -692,9 +769,9 @@ where
         }
         let _cancel = UnorderedCancel(&shared);
         loop {
-            let item = {
+            let (item, wake_workers) = {
                 let mut state = shared.lock();
-                loop {
+                let item = loop {
                     if let Some(item) = state.queue.pop_front() {
                         if let Item::Message(job, _, weight) = &item {
                             state.weights[*job] -= *weight;
@@ -705,17 +782,22 @@ where
                     if state.busy == 0 && (!unclaimed || state.live == 0) {
                         break None;
                     }
+                    state.receiving = true;
                     state = shared
                         .ready
                         .wait(state)
                         .unwrap_or_else(PoisonError::into_inner);
-                }
+                    state.receiving = false;
+                };
+                (item, state.waiting != 0)
             };
             let Some(item) = item else {
                 break;
             };
             // Taking a message makes room in its job's queue.
-            shared.workers.notify_all();
+            if wake_workers {
+                shared.workers.notify_all();
+            }
             let (job, message) = match item {
                 Item::Message(job, message, _) => (job, Some(message)),
                 Item::Closed(job) => (job, None),
@@ -1240,6 +1322,44 @@ mod tests {
     impl Drop for Counted<'_> {
         fn drop(&mut self) {
             self.dropped.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Workers sleep for two reasons here, the window and the pace, and the
+    /// pace changes with every answer: a wake-up given to the wrong one, or
+    /// skipped because nobody seemed to be waiting, would leave the run
+    /// waiting for ever.
+    #[test]
+    fn a_pace_that_never_settles_strands_no_worker() {
+        for window in [1, 2, 9] {
+            let asked = AtomicUsize::new(0);
+            let mut seen = Vec::new();
+            let outcome = run_paced::<usize, (), _, _>(
+                2_000,
+                6,
+                window,
+                2,
+                &|| asked.fetch_add(1, Ordering::Relaxed) % 7,
+                |job, tx| {
+                    for piece in 0..job % 4 {
+                        if tx.send(piece, 1).is_err() {
+                            return;
+                        }
+                    }
+                },
+                |job, rx| {
+                    let mut pieces = 0;
+                    while let Some(piece) = rx.recv() {
+                        assert_eq!(piece, pieces);
+                        pieces += 1;
+                    }
+                    assert_eq!(pieces, job % 4);
+                    seen.push(job);
+                    Ok(())
+                },
+            );
+            assert_eq!(outcome, Some(Ok(())));
+            assert!(seen.iter().copied().eq(0..2_000), "window {window}");
         }
     }
 

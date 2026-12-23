@@ -32,7 +32,7 @@ use crate::codec::lzma_turbo::WindowLoan;
 use crate::codec::{
     filter::{bcj::BcjReader, delta::DeltaReader},
     lzma_turbo::{
-        Lzma2Coder, Lzma2Control, Lzma2Plan, lzma2_clamped_prop, lzma2_decoder,
+        Lzma2Coder, Lzma2Control, Lzma2Plan, PackedInput, lzma2_clamped_prop, lzma2_decoder,
         lzma2_dictionary_size,
     },
 };
@@ -75,6 +75,9 @@ pub(crate) struct DecodeOptions<'a> {
     /// Complete seekable framing proved a lone unfiltered LZMA2 run.
     /// Keep its control/CRC plan, but enter the ring without read-ahead.
     pub(crate) single_run_lzma2: bool,
+    /// The bytes this chain's one LZMA2 coder reads, when they can be read at
+    /// an offset: a parallel decode then reads them on threads of its own.
+    pub(crate) lzma2_packed: Option<&'a PackedInput>,
     /// Whether the header's checksums are to be checked at all. False only
     /// when the caller has said it verifies the bytes by other means.
     pub(crate) verify_checksums: bool,
@@ -125,6 +128,7 @@ impl<'a> DecodeOptions<'a> {
             input_complete: false,
             positional: None,
             single_run_lzma2: false,
+            lzma2_packed: None,
             verify_checksums: true,
             lzma2_control: None,
             checksum_splits: &[],
@@ -360,7 +364,11 @@ impl<R: Read> CopyReader<R> {
 
 impl<R: Read> DecodeRead for Decoder<R> {
     fn supports_borrowed(&self) -> bool {
-        matches!(self, Decoder::Lzma2(r) if r.supports_borrowed())
+        match self {
+            Decoder::Lzma2(r) => r.supports_borrowed(),
+            Decoder::Bcj(_) => true,
+            _ => false,
+        }
     }
 
     fn read_borrowed(
@@ -370,6 +378,7 @@ impl<R: Read> DecodeRead for Decoder<R> {
     ) -> Option<std::io::Result<usize>> {
         match self {
             Decoder::Lzma2(r) => r.read_borrowed(max, sink),
+            Decoder::Bcj(r) => Some(r.deliver(max, sink)),
             _ => None,
         }
     }
@@ -876,6 +885,10 @@ pub fn add_decoder<I: Read>(
             })?;
             if opts.single_run_lzma2 {
                 lz.use_single_run_ring();
+            }
+            if let Some(packed) = opts.lzma2_packed {
+                let unlimited = opts.limits.memory_limit_bytes == u64::MAX;
+                lz.read_input_from(packed.clone(), unlimited);
             }
             Ok(Decoder::Lzma2(Box::new(lz)))
         }

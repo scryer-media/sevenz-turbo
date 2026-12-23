@@ -14,9 +14,11 @@
 //!   offset to the converter's alignment;
 //! - the reader's buffer is `crate::decoder::INPUT_BUF_SIZE` bytes instead
 //!   of 4096;
-//! - when the reader's buffer fills, it moves only the bytes still to be
-//!   delivered or filtered to the front with `copy_within`, instead of
-//!   rotating the whole buffer with `rotate_left`;
+//! - before each read of its input, the reader moves only the bytes still to
+//!   be filtered to the front with `copy_within`, instead of rotating the
+//!   whole buffer with `rotate_left` when it fills;
+//! - filtered bytes can be taken from the reader's own buffer
+//!   (`BcjReader::deliver`), and `read` is a copy out of that;
 //! - `crate::Result` is `std::io::Result`, and the `encoder` feature is
 //!   `compress`;
 //! - the round-trip tests run over a generated buffer instead of the `wget`
@@ -196,76 +198,80 @@ impl<R> BcjReader<R> {
     }
 }
 
-impl<R: Read> Read for BcjReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if buf.is_empty() {
+impl<R: Read> BcjReader<R> {
+    /// Reads one more piece of the input and filters it, once everything
+    /// filtered before it has been delivered. At the end of the input, the
+    /// tail the converter had to leave becomes deliverable as it is.
+    fn refill(&mut self) -> std::io::Result<()> {
+        let state = &mut self.state;
+        debug_assert_eq!(state.filtered, 0);
+        // The converter's tail, a few bytes at most, goes to the front:
+        // consumed bytes need not travel through memory with it.
+        state
+            .filter_buf
+            .copy_within(state.pos..state.pos + state.unfiltered, 0);
+        state.pos = 0;
+        // Retried here: `read` may already have copied bytes out in this call,
+        // which an `Interrupted` handed on would lose.
+        let read = loop {
+            match self.inner.read(&mut state.filter_buf[state.unfiltered..]) {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                result => break result?,
+            }
+        };
+        if read == 0 {
+            state.end_reached = true;
+            state.filtered = state.unfiltered;
+            state.unfiltered = 0;
+        } else {
+            let pending = state.unfiltered + read;
+            state.filtered = self.filter.code(&mut state.filter_buf[..pending]);
+            state.unfiltered = pending - state.filtered;
+        }
+        Ok(())
+    }
+
+    /// Hands `sink` up to `max` of the next filtered bytes, straight from the
+    /// buffer they were filtered in; `Ok(0)` is the end of the stream.
+    pub(crate) fn deliver(
+        &mut self,
+        max: usize,
+        sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
+    ) -> std::io::Result<usize> {
+        if max == 0 {
             return Ok(0);
         }
-
-        let mut len = buf.len();
-        let mut state = core::mem::take(&mut self.state);
-        let mut off = 0;
-        let mut size = 0;
-
-        loop {
-            // Copy filtered data into the caller-provided buffer.
-            if state.filtered > 0 {
-                let copy_size = state.filtered.min(len);
-                let pos = state.pos;
-                buf[off..(off + copy_size)]
-                    .copy_from_slice(&state.filter_buf[pos..(pos + copy_size)]);
-                state.pos += copy_size;
-                state.filtered -= copy_size;
-                off += copy_size;
-                len -= copy_size;
-                size += copy_size;
+        while self.state.filtered == 0 {
+            if self.state.end_reached {
+                return Ok(0);
             }
-
-            // If end of filterBuf was reached, move the pending data to
-            // the beginning of the buffer so that more data can be
-            // copied into filterBuf on the next loop iteration.
-            if state.pos + state.filtered + state.unfiltered == FILTER_BUF_SIZE {
-                // FilterCoder moves only the bytes that still need delivery
-                // or filtering; consumed bytes need not travel through memory.
-                let end = state.pos + state.filtered + state.unfiltered;
-                state.filter_buf.copy_within(state.pos..end, 0);
-                state.pos = 0;
-            }
-
-            if len == 0 || state.end_reached {
-                self.state = state;
-                return Ok(if size > 0 { size } else { 0 });
-            }
-
-            assert_eq!(state.filtered, 0);
-            // Get more data into the temporary buffer.
-            let mut in_size = FILTER_BUF_SIZE - (state.pos + state.filtered + state.unfiltered);
-            let start = state.pos + state.filtered + state.unfiltered;
-            let temp = &mut state.filter_buf[start..(start + in_size)];
-            in_size = match self.inner.read(temp) {
-                Ok(s) => s,
-                Err(error) => {
-                    self.state = state;
-                    return Err(error);
-                }
-            };
-
-            if in_size == 0 {
-                // Mark the remaining unfiltered bytes to be ready
-                // to be copied out.
-                state.end_reached = true;
-                state.filtered = state.unfiltered;
-                state.unfiltered = 0;
-            } else {
-                // Filter the data in filterBuf.
-                state.unfiltered += in_size;
-                state.filtered = self
-                    .filter
-                    .code(&mut state.filter_buf[state.pos..(state.pos + state.unfiltered)]);
-                assert!(state.filtered <= state.unfiltered);
-                state.unfiltered -= state.filtered;
-            }
+            self.refill()?;
         }
+        let state = &mut self.state;
+        let size = state.filtered.min(max);
+        let start = state.pos;
+        state.pos += size;
+        state.filtered -= size;
+        sink(&state.filter_buf[start..start + size])?;
+        Ok(size)
+    }
+}
+
+impl<R: Read> Read for BcjReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut size = 0;
+        while size < buf.len() {
+            let left = buf.len() - size;
+            let copied = self.deliver(left, &mut |bytes| {
+                buf[size..size + bytes.len()].copy_from_slice(bytes);
+                Ok(())
+            })?;
+            if copied == 0 {
+                break;
+            }
+            size += copied;
+        }
+        Ok(size)
     }
 }
 
@@ -483,6 +489,58 @@ mod tests {
                 }
                 assert_eq!(decoded, data, "filter {filter}, read size {size}");
             }
+        }
+    }
+
+    /// Gives short reads, and interrupts every other one.
+    struct Choppy {
+        data: Cursor<Vec<u8>>,
+        calls: usize,
+    }
+
+    impl Read for Choppy {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls.is_multiple_of(2) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            let len = buf.len().min(1 + self.calls * 37 % 5000);
+            self.data.read(&mut buf[..len])
+        }
+    }
+
+    #[test]
+    fn delivered_pieces_are_the_bytes_read_gives() {
+        let data = sample(3 * FILTER_BUF_SIZE + 37);
+        let mut writer = BcjWriter::new_x86(Cursor::new(Vec::new()), 0);
+        writer.write_all(&data).unwrap();
+        let encoded = writer.finish().unwrap().into_inner();
+        for max in [1, 4093, usize::MAX] {
+            let choppy = Choppy {
+                data: Cursor::new(encoded.clone()),
+                calls: 0,
+            };
+            let mut reader = BcjReader::new_x86(choppy, 0);
+            let mut out = Vec::new();
+            loop {
+                let before = out.len();
+                let size = reader
+                    .deliver(max, &mut |bytes| {
+                        out.extend_from_slice(bytes);
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(out.len() - before, size);
+                assert!(size <= max);
+                if size == 0 {
+                    break;
+                }
+                // Reads and pieces come from one position.
+                let mut one = [0];
+                let read = reader.read(&mut one).unwrap();
+                out.extend_from_slice(&one[..read]);
+            }
+            assert_eq!(out, data, "at most {max} at a time");
         }
     }
 

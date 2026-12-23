@@ -23,7 +23,7 @@ use crate::{
     bitset::BitSet,
     block::*,
     codec::filter::bcj2::Bcj2Reader,
-    codec::lzma_turbo::{Lzma2Control, Lzma2Handle, Lzma2Progress},
+    codec::lzma_turbo::{Lzma2Control, Lzma2Handle, Lzma2Progress, PackedInput},
     container::{ArchiveLimits, BlockCompletion, SubStreamCompletion},
     decoder::{
         DecodeOptions, DecodeRead, add_decoder, check_chain_memory, unsized_coders_memory_kb,
@@ -3071,7 +3071,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// Allows bounded framing inspection anywhere in a complete input.
     ///
     /// This can reduce LZMA2 buffering, enable positional ring extraction,
-    /// and let graph workers read complete positional inputs directly.
+    /// let graph workers read complete positional inputs directly, and let a
+    /// parallel LZMA2 decode read a positional input on up to three threads
+    /// of its own.
     /// It defaults to false for custom sources: a seekable source may still
     /// be downloading, and inspection could wait for bytes beyond its ready
     /// prefix. [`Self::open`] enables it for its local file. Set it only when
@@ -3455,9 +3457,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             })
             .ok_or_else(|| Error::corrupted("block offset out of range"))?;
 
-        // A large stored folder, with threads to spare and a cursor of its
-        // own on the archive, is read ahead on a thread that checksums as it
-        // reads (and decrypts on another): see `store_overlap`.
+        // A large stored folder, with threads to spare and an archive that
+        // can be read from any of them, is read, decrypted and checksummed in
+        // spans on worker threads: see `store_overlap`.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(decoder) =
             Self::stored_overlap(archive, block_index, block_offset, password, &opts)?
@@ -3512,6 +3514,45 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 block.get_unpack_size(),
                 65_536,
             );
+        // The same proof for an LZMA2 coder at the bottom of a longer chain,
+        // under filters: with one run there is nothing for a second worker,
+        // and the coder is better given a stage that the filters overlap.
+        let bottom = block.ordered_coder_iter().next();
+        let serial_coder = bottom.and_then(|(index, coder)| {
+            let unpacked = block.get_unpack_size_at_index(index);
+            (opts.input_complete
+                && opts.threads > 1
+                && !opts.adaptive_lzma2
+                && block.coders.len() > 1
+                && crate::pipeline::parallel_lzma2_coder(block) == Some(index)
+                && coder.properties().len() == 1
+                && coder.properties()[0] <= 40
+                && unpacked > crate::codec::lzma_turbo::MT_MIN_BLOCK_BYTES
+                && crate::codec::lzma_turbo::is_single_run_with_limit(
+                    source,
+                    block_offset,
+                    archive.pack_sizes[first_pack_stream_index],
+                    unpacked,
+                    65_536,
+                ))
+            .then_some(index)
+        });
+        // An adaptive decode may stay at one thread, and a lone run is decoded
+        // as it is read, so both read their input on this one.
+        let packed = (opts.input_complete
+            && opts.threads > 1
+            && !opts.adaptive_lzma2
+            && !opts.single_run_lzma2
+            && serial_coder.is_none())
+        .then(|| {
+            let pack = (block_offset, archive.pack_sizes[first_pack_stream_index]);
+            Self::lzma2_packed_input(block, pack, password, &opts)
+        })
+        .flatten();
+        let mut opts = DecodeOptions {
+            lzma2_packed: packed.as_ref(),
+            ..opts
+        };
         // Always restore the cursor, including a declined or failed probe.
         source.seek(SeekFrom::Start(block_offset))?;
         let pack_size = archive.pack_sizes[first_pack_stream_index];
@@ -3525,7 +3566,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let block = &archive.blocks[block_index];
         // Before any coder is built: the plan's pipes are reserved with the
         // coders, so one that fits itself to what the limit leaves sees them.
-        let mut chain = Chain::new(block, &mut opts);
+        let mut chain = Chain::with_serial_coder(block, &mut opts, serial_coder);
         let opts = &opts;
         let mut stage = Stage::Leaf(Box::new(BoundedReader::new(source, pack_size)));
         for (index, coder) in block.ordered_coder_iter() {
@@ -3562,10 +3603,60 @@ impl<R: Read + Seek> ArchiveReader<R> {
         Ok((decoder, pack_size))
     }
 
+    /// What the one LZMA2 coder of `block` reads, where it can be read at an
+    /// offset: the pack stream at `pack` (its offset and length) when the coder
+    /// is the first of the chain, or that stream decrypted when AES alone is
+    /// below it. What it reads under anything else is not in the archive.
+    fn lzma2_packed_input(
+        block: &Block,
+        (offset, len): (u64, u64),
+        password: &Password,
+        opts: &DecodeOptions<'_>,
+    ) -> Option<PackedInput> {
+        let source = opts.positional?;
+        let is = |coder: &Coder, method| coder.encoder_method_id() == method;
+        let lzma2 = |coder: &&Coder| is(coder, EncoderMethod::ID_LZMA2);
+        if block.coders.iter().filter(lzma2).count() != 1 {
+            return None;
+        }
+        let mut chain = block.ordered_coder_iter();
+        let (first, bottom) = chain.next()?;
+        if lzma2(&bottom) {
+            return Some(PackedInput {
+                source: Arc::clone(source),
+                offset,
+                len,
+            });
+        }
+        #[cfg(feature = "aes256")]
+        if is(bottom, EncoderMethod::ID_AES256_SHA256)
+            && chain.next().is_some_and(|(_, coder)| lzma2(&coder))
+        {
+            // Derived here just before the chain's AES coder asks for the same
+            // key, which it then finds in the password's cache.
+            let plain = crate::encryption::Aes256ReadAt::new(
+                Arc::clone(source),
+                (offset, len),
+                bottom.properties(),
+                password,
+                opts.limits,
+            )?;
+            return Some(PackedInput {
+                source: Arc::new(plain),
+                offset: 0,
+                // Not the padding of the last block.
+                len: block.get_unpack_size_at_index(first).min(len),
+            });
+        }
+        #[cfg(not(feature = "aes256"))]
+        let _ = (first, password);
+        None
+    }
+
     /// The decode chain of a stored folder (COPY, AES, or AES under COPY)
-    /// with its reading, checksumming and decryption on threads of their
-    /// own, or `None` where the folder is decoded on the calling thread as
-    /// before.
+    /// with its reading, checksumming and decryption on worker threads, a
+    /// span of it each, or `None` where the folder is decoded on the calling
+    /// thread as before.
     ///
     /// Only for a folder of at least [`FOLDER_STAGE_BYTES`] — below that the
     /// threads cost more than the overlap gains, and the folder-parallel
@@ -3601,48 +3692,45 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let Some(aes) = stored_chain(block) else {
             return Ok(None);
         };
-        let stages = 1 + u64::from(aes.is_some());
-        let spans_kb =
-            usize::try_from(stages * store_overlap::STAGE_BYTES / 1024).unwrap_or(usize::MAX);
-        if opts
-            .reserved_kb
-            .saturating_add(opts.unsized_kb)
-            .saturating_add(spans_kb)
-            > opts.limits.memory_limit_kb()
-        {
+        #[cfg(not(feature = "aes256"))]
+        if aes.is_some() {
+            let _ = password;
             return Ok(None);
         }
+        let held_kb = opts.reserved_kb.saturating_add(opts.unsized_kb);
+        let room_kb = opts.limits.memory_limit_kb().saturating_sub(held_kb);
+        let room = (room_kb as u64).saturating_mul(1024);
+        // One more file than there are places where one starts; none where
+        // no checksums are folded.
+        let files = match opts.checksum_splits.len() {
+            0 => 0,
+            splits => splits.saturating_add(1),
+        };
+        let Some(shape) = store_overlap::Shape::new(opts.threads, room, files) else {
+            return Ok(None);
+        };
         let first_pack_stream_index = archive.stream_map.block_first_pack_stream_index[block_index];
-        let pack_size = archive.pack_sizes[first_pack_stream_index];
-        let mut cursor = ReadAtCursor::new(Arc::clone(positional));
-        cursor.seek(SeekFrom::Start(block_offset))?;
-        let packed = BoundedReader::new(cursor, pack_size);
+        let stream = store_overlap::Stream {
+            source: Arc::clone(positional),
+            offset: block_offset,
+            packed: archive.pack_sizes[first_pack_stream_index],
+            // As much of the coders' output as the serial path would give
+            // the folder.
+            len: aes.map_or(unpack_size, |index| {
+                block.get_unpack_size_at_index(index).min(unpack_size)
+            }),
+            #[cfg(feature = "aes256")]
+            cipher: aes
+                .map(|index| {
+                    let properties = block.coders[index].properties();
+                    crate::encryption::SpanCipher::new(properties, password, opts.limits)
+                })
+                .transpose()?,
+        };
         let checksums = (!opts.checksum_splits.is_empty()).then(|| {
             store_overlap::Checksums::new(Arc::clone(control), opts.checksum_splits, unpack_size)
         });
-        let plain = match aes {
-            None => store_overlap::spawn(packed, unpack_size, checksums),
-            #[cfg(feature = "aes256")]
-            Some(index) => {
-                let Ok(fetch) = store_overlap::spawn(packed, pack_size, None) else {
-                    return Ok(None);
-                };
-                let coder = &block.coders[index];
-                let len = block.get_unpack_size_at_index(index);
-                // The serial path's decoder, over the fetched ciphertext.
-                let crate::decoder::Decoder::Aes256Sha256(decrypting) =
-                    add_decoder(fetch, len, coder, password, opts)?
-                else {
-                    return Ok(None);
-                };
-                store_overlap::spawn(decrypting, unpack_size, checksums)
-            }
-            #[cfg(not(feature = "aes256"))]
-            Some(_) => {
-                let _ = password;
-                return Ok(None);
-            }
-        };
+        let plain = store_overlap::spawn(stream, shape, checksums, Arc::clone(control));
         let Ok(plain) = plain else {
             return Ok(None);
         };
@@ -4611,6 +4699,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     input_complete: self.input_complete,
                     positional: self.positional.as_ref(),
                     single_run_lzma2: false,
+                    lzma2_packed: None,
                     verify_checksums: self.verify_checksums,
                     lzma2_control: Some(&self.lzma2),
                     // One file is read here and its checksum is verified as it
@@ -5237,6 +5326,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             verify_checksums,
             lzma2_control: Some(&lzma2),
             single_run_lzma2: false,
+            lzma2_packed: None,
             checksum_splits: &splits,
             // Every file below is checked against its CRC as it is read, on
             // this thread or folded from the workers'.
