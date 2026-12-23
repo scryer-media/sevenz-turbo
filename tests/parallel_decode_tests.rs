@@ -553,6 +553,9 @@ fn read_ahead_on_its_own_threads(password: &str) {
     }
 }
 
+// The archive has several runs only when its writer has threads: under
+// `sevenz_turbo_unthreaded` it is one run, which is decoded as it is read.
+#[cfg(not(sevenz_turbo_unthreaded))]
 #[test]
 fn a_long_run_is_read_ahead_on_its_own_threads() {
     read_ahead_on_its_own_threads("");
