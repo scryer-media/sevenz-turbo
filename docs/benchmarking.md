@@ -229,7 +229,7 @@ written by `7zz a -pbench-passphrase`: `aes_store.7z` at `-mx0`, where AES (and
 the CRC) is nearly all of the work, and `aes_mx1.7z` at `-mx1`, where LZMA2
 dominates and AES is a few percent. Same box, same session, median of 3, the
 tool built twice — `cargo build --release -p decode-bench` for AWS-LC and
-`--features native-crypto` for RustCrypto — and run as
+`--no-default-features --features native-crypto` for RustCrypto — and run as
 `decode-bench --runs 3 --threads 1,8 --password …`.
 
 | Fixture | Lane | AWS-LC unpinned | RustCrypto unpinned | AWS-LC pinned | RustCrypto pinned |
