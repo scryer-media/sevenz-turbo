@@ -230,7 +230,17 @@ fn offload_plan_with(
         .iter()
         .any(|coder| is_filter(coder.encoder_method_id()))
         && !(0..count).any(parallel);
-    if heavy.iter().filter(|&&h| h).count() < if filtered { 1 } else { 2 } {
+    // Under a BZip2 coder with workers, the caller's thread only scans what
+    // the coder reads. A cipher keeps far ahead of the workers from there; a
+    // decompressor does not, and is worth a thread even alone.
+    let slow = |index: usize| {
+        heavy[index] && coders[index].encoder_method_id() != EncoderMethod::ID_AES256_SHA256
+    };
+    let wanted = match workers {
+        Some(_) => (0..count).any(slow),
+        None => heavy.iter().filter(|&&h| h).count() >= if filtered { 1 } else { 2 },
+    };
+    if !wanted {
         return 0;
     }
     let bound = |index: usize| {
@@ -307,11 +317,11 @@ pub(crate) enum Stage<'r> {
     There(usize),
 }
 
-/// The BZip2 coder of `block` with nothing over it but filters, one or more,
-/// and enough output to be worth starting workers for. A filter reads the
-/// coder's output in order, as the block's reader does when the coder is on
-/// top.
-fn bzip2_under_filters(block: &Block) -> Option<usize> {
+/// The BZip2 coder of `block` that may decode on workers of its own: the one
+/// on top, or the one with nothing over it but filters and enough output to be
+/// worth starting workers for. A filter reads the coder's output in order, as
+/// the block's reader does when the coder is on top.
+fn parallel_bzip2_coder(block: &Block) -> Option<usize> {
     let mut stream = 0u64;
     let mut first_in = Vec::with_capacity(block.coders.len());
     for coder in &block.coders {
@@ -329,9 +339,8 @@ fn bzip2_under_filters(block: &Block) -> Option<usize> {
     for _ in 0..block.coders.len() {
         let method = block.coders[at].encoder_method_id();
         if !is_filter(method) {
-            return (at != top
-                && method == EncoderMethod::ID_BZIP2
-                && block.get_unpack_size_at_index(at) >= min_stage_bytes())
+            return (method == EncoderMethod::ID_BZIP2
+                && (at == top || block.get_unpack_size_at_index(at) >= min_stage_bytes()))
             .then_some(at);
         }
         let below = block.find_bind_pair_for_in_stream(first_in[at])?;
@@ -881,13 +890,15 @@ impl<'r> Chain<'r> {
         serial: Option<usize>,
     ) -> Self {
         let parallel_lzma2 = parallel_lzma2_coder(block).filter(|&index| Some(index) != serial);
-        // A BZip2 coder under filters decodes on workers of its own, as one
-        // on top does, and the caller's thread filters what they made. Where
-        // the limit has no room for them it is a stage like any other.
+        // The BZip2 coder's own thread, the caller's, only scans and copies
+        // once workers decode, so it counts as one of them. Where the threads
+        // left or the limit have no room for two, the coder decodes on one
+        // thread and the chain is planned like any other. Only `bzip2-turbo`
+        // decodes with workers; `bzip2-permissive` is one thread.
         if cfg!(feature = "bzip2")
             && parallel_lzma2.is_none()
             && opts.threads > 1
-            && let Some(index) = bzip2_under_filters(block)
+            && let Some(index) = parallel_bzip2_coder(block)
         {
             let reserved_kb = opts.reserved_kb;
             let plan = offload_plan_with(block, opts.threads, serial, Some(index));
@@ -908,36 +919,11 @@ impl<'r> Chain<'r> {
             Some(_) => offload_plan_with(block, opts.threads, serial, None),
         };
         let offload = Self::room_for_pipes(block, opts, plan);
-        // Only `bzip2-turbo` decodes with workers; `bzip2-permissive` is one thread.
-        let parallel_bzip2 = if cfg!(feature = "bzip2")
-            && parallel_lzma2.is_none()
-            && offload.count_ones().saturating_add(1) < opts.threads
-        {
-            block
-                .coders
-                .iter()
-                .enumerate()
-                .filter(|(_, coder)| coder.encoder_method_id() == EncoderMethod::ID_BZIP2)
-                .find(|(index, _)| {
-                    !block
-                        .bind_pairs()
-                        .iter()
-                        .any(|pair| pair.out_index == *index as u64)
-                })
-                .map(|(index, _)| index)
-        } else {
-            None
-        };
-        // The coder's own thread only scans and copies once workers decode,
-        // so it counts as one of them.
-        let budget = opts.threads.saturating_sub(offload.count_ones());
-        let parallel_bzip2 = parallel_bzip2
-            .and_then(|index| Some((index, Self::room_for_bzip2_workers(opts, budget)?)));
         Self {
             pipeline: Pipeline::default(),
             offload,
             parallel_lzma2,
-            parallel_bzip2,
+            parallel_bzip2: None,
         }
     }
 
@@ -1367,7 +1353,7 @@ mod tests {
         }
         // Under a coder that is no filter, nothing changes.
         let lz4 = under(EncoderMethod::ID_LZ4, 64 * MIB);
-        assert_eq!(bzip2_under_filters(&lz4), None);
+        assert_eq!(parallel_bzip2_coder(&lz4), None);
         assert_eq!(plan(&lz4, 8, u64::MAX).1, None);
     }
 
@@ -1376,6 +1362,17 @@ mod tests {
     fn bzip2_reconstruction_workers_use_only_the_remaining_thread_budget() {
         let limits = crate::ArchiveLimits::default();
         let mut block = aes_under(EncoderMethod::ID_BZIP2, 64 << 20, 32 << 20);
+        // A cipher keeps ahead from the caller's thread: every thread works.
+        for threads in [1, 2, 3, 4, 8] {
+            let mut opts = DecodeOptions::header(&limits);
+            opts.threads = threads;
+            let chain = Chain::new(&block, &mut opts);
+            assert_eq!(chain.offload, 0);
+            let workers = (threads > 1).then_some((0, threads));
+            assert_eq!(chain.parallel_bzip2, workers);
+        }
+        // A decompressor below takes one of them.
+        block.coders[1] = coder(EncoderMethod::ID_LZMA, 1);
         for threads in [1, 2, 3, 4, 8] {
             let mut opts = DecodeOptions::header(&limits);
             opts.threads = threads;
@@ -1409,7 +1406,8 @@ mod tests {
     #[cfg(feature = "bzip2")]
     #[test]
     fn a_finite_limit_keeps_the_bzip2_worker_where_its_memory_fits() {
-        let block = aes_under(EncoderMethod::ID_BZIP2, 64 << 20, 32 << 20);
+        let mut block = aes_under(EncoderMethod::ID_BZIP2, 64 << 20, 32 << 20);
+        block.coders[1] = coder(EncoderMethod::ID_LZMA, 1);
         let unsized_kb = usize::try_from(crate::container::BZIP2_BYTES / 1024).unwrap();
         let extra_kb = |workers: u32| {
             usize::try_from(crate::container::bzip2_worker_bytes(workers).div_ceil(1024)).unwrap()
