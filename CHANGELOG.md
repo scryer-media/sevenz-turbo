@@ -503,6 +503,9 @@ Multi-threaded decoding. A one-thread decode is unchanged.
   checksummed by up to eight workers, a span of at most 256 KiB each: about
   6x (stored) and 4x (AES-256) as fast at eight threads on Xeon 8488C and
   about 5x on Graviton4, with at most 2.3 MiB in flight.
+  The per-file checksums a span carries are counted against the memory
+  limit with its bytes, so a folder of very small files gets fewer workers
+  under a tight limit rather than memory the limit did not allow.
 - BZip2 under a BCJ or delta filter decodes on the threads it is given: 2x,
   4x and 7x as fast at two, four and eight threads. An encrypted BZip2 folder
   decodes on every thread asked for.

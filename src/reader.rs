@@ -3700,7 +3700,13 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let held_kb = opts.reserved_kb.saturating_add(opts.unsized_kb);
         let room_kb = opts.limits.memory_limit_kb().saturating_sub(held_kb);
         let room = (room_kb as u64).saturating_mul(1024);
-        let Some(shape) = store_overlap::Shape::new(opts.threads, room) else {
+        // One more file than there are places where one starts; none where
+        // no checksums are folded.
+        let files = match opts.checksum_splits.len() {
+            0 => 0,
+            splits => splits.saturating_add(1),
+        };
+        let Some(shape) = store_overlap::Shape::new(opts.threads, room, files) else {
             return Ok(None);
         };
         let first_pack_stream_index = archive.stream_map.block_first_pack_stream_index[block_index];

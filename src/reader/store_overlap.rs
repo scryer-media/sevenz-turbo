@@ -80,12 +80,18 @@ pub(crate) struct Shape {
     spans: usize,
     /// How long each span is.
     span_bytes: usize,
+    /// The most checksums one span carries: one for each file that has a
+    /// byte in it.
+    parts: usize,
 }
 
 impl Shape {
     /// The shape for `threads` threads that holds at most `room` bytes, or
-    /// `None` when not even one worker fits.
-    pub(crate) fn new(threads: u32, room: u64) -> Option<Self> {
+    /// `None` when not even one worker fits. `files` is how many files the
+    /// folder's checksums are taken for, none when they are not wanted: a
+    /// span carries a checksum for each file with a byte in it, so a folder
+    /// of very small files holds as much in checksums as in bytes.
+    pub(crate) fn new(threads: u32, room: u64, files: usize) -> Option<Self> {
         (1..=threads.clamp(1, MAX_WORKERS))
             .rev()
             .map(|workers| Self {
@@ -105,13 +111,19 @@ impl Shape {
                 } else {
                     SPAN_BYTES
                 },
+                parts: 0,
+            })
+            .map(|shape| Self {
+                parts: files.min(shape.span_bytes),
+                ..shape
             })
             .find(|shape| shape.bytes() <= room)
     }
 
     /// What the spans hold at most, for the memory limit.
     pub(crate) fn bytes(self) -> u64 {
-        (self.spans * (LEAD_BYTES + self.span_bytes)) as u64
+        let span = LEAD_BYTES + self.span_bytes + self.parts * size_of::<u32>();
+        (self.spans * span) as u64
     }
 }
 
@@ -838,7 +850,7 @@ mod tests {
     }
 
     fn start(stream: Stream, workers: u32, checksums: Option<Checksums>) -> SpanReader {
-        let shape = Shape::new(workers, u64::MAX).unwrap();
+        let shape = Shape::new(workers, u64::MAX, 0).unwrap();
         spawn(
             stream,
             shape,
@@ -882,18 +894,30 @@ mod tests {
 
     #[test]
     fn the_shape_fits_its_room_and_its_threads() {
-        let one = Shape::new(1, u64::MAX).unwrap();
+        let one = Shape::new(1, u64::MAX, 0).unwrap();
         assert_eq!((one.workers, one.spans), (1, 3));
-        let most = Shape::new(256, u64::MAX).unwrap();
+        let most = Shape::new(256, u64::MAX, 0).unwrap();
         assert_eq!(most.workers, MAX_WORKERS);
-        let four = Shape::new(4, u64::MAX).unwrap();
+        let four = Shape::new(4, u64::MAX, 0).unwrap();
         assert_eq!((four.workers, four.spans), (4, 9));
-        assert_eq!(Shape::new(2, u64::MAX).unwrap().spans, 9);
+        assert_eq!(Shape::new(2, u64::MAX, 0).unwrap().spans, 9);
         // Halving the spans is what keeps the widest shape no larger.
         assert!(most.bytes() <= four.bytes());
-        assert_eq!(Shape::new(8, most.bytes() - 1).unwrap().workers, 7);
-        assert_eq!(Shape::new(8, one.bytes()), Some(one));
-        assert_eq!(Shape::new(8, one.bytes() - 1), None);
+        assert_eq!(Shape::new(8, most.bytes() - 1, 0).unwrap().workers, 7);
+        assert_eq!(Shape::new(8, one.bytes(), 0), Some(one));
+        assert_eq!(Shape::new(8, one.bytes() - 1, 0), None);
+        // A folder of files smaller than a span holds a checksum for each of
+        // them, up to one a byte, and that is counted with the bytes.
+        let few = Shape::new(4, u64::MAX, 3).unwrap();
+        assert_eq!(few.bytes(), four.bytes() + 9 * 3 * 4);
+        let tiny = Shape::new(4, u64::MAX, usize::MAX).unwrap();
+        assert_eq!(tiny.bytes(), four.bytes() + 9 * SPAN_BYTES as u64 * 4);
+        assert_eq!(Shape::new(4, four.bytes(), usize::MAX), None);
+        assert_eq!(
+            Shape::new(4, tiny.bytes() - 1, usize::MAX).unwrap().workers,
+            1
+        );
+        assert_eq!(Shape::new(1, one.bytes(), 1), None);
     }
 
     /// A short stream's one span is its own size.
@@ -1046,7 +1070,7 @@ mod tests {
             reader.read_exact(&mut [0u8; 10]).unwrap();
             drop(reader);
             let total = read.load(Ordering::Relaxed);
-            let most = Shape::new(workers, u64::MAX).unwrap().bytes();
+            let most = Shape::new(workers, u64::MAX, 0).unwrap().bytes();
             assert!(total <= most, "read {total} bytes ahead");
             // The drop joined them, so nothing holds the source any more.
             assert_eq!(Arc::strong_count(&read), 1);
@@ -1076,7 +1100,7 @@ mod tests {
         let len = input.len() as u64;
         let seen = Arc::default();
         let source = Readers(input.clone(), Arc::clone(&seen));
-        let shape = Shape::new(4, u64::MAX).unwrap();
+        let shape = Shape::new(4, u64::MAX, 0).unwrap();
         let ceiling = Arc::new(Lzma2Control::new(1));
         let mut reader = spawn(stream(source, len, len), shape, None, ceiling).unwrap();
         let mut out = Vec::new();
@@ -1114,7 +1138,7 @@ mod tests {
                 Ok(self.data.len() as u64)
             }
         }
-        let shape = Shape::new(3, u64::MAX).unwrap();
+        let shape = Shape::new(3, u64::MAX, 0).unwrap();
         let spans = shape.spans + 9;
         let input = data(spans * SPAN_BYTES);
         let len = input.len() as u64;
