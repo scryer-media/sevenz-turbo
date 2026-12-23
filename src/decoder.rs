@@ -360,7 +360,11 @@ impl<R: Read> CopyReader<R> {
 
 impl<R: Read> DecodeRead for Decoder<R> {
     fn supports_borrowed(&self) -> bool {
-        matches!(self, Decoder::Lzma2(r) if r.supports_borrowed())
+        match self {
+            Decoder::Lzma2(r) => r.supports_borrowed(),
+            Decoder::Bcj(_) => true,
+            _ => false,
+        }
     }
 
     fn read_borrowed(
@@ -370,6 +374,7 @@ impl<R: Read> DecodeRead for Decoder<R> {
     ) -> Option<std::io::Result<usize>> {
         match self {
             Decoder::Lzma2(r) => r.read_borrowed(max, sink),
+            Decoder::Bcj(r) => Some(r.deliver(max, sink)),
             _ => None,
         }
     }

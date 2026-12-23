@@ -192,6 +192,10 @@ byte reads (12.5 s, 5.8 s after), PPMd byte writes (37.3 s, 5.1 s after), the
 AES encoder at 16 B blocks (5.4 s, 4.5 s after), and BCJ at 4 KiB reads (1,033
 reads, 69 after). `CHANGELOG.md`.
 
+- **A 32 KiB or 128 KiB buffer in the BCJ reader.** Neither changed the user
+  cycles of a one-thread decode of the x86 and arm64 filter fixtures against
+  64 KiB, on x86-64. `FILTER_BUF_SIZE` in `src/codec/filter/bcj.rs`.
+
 ## Bench harness and measurement
 
 - **Byte-at-a-time CRC-32 in the sink.** A quarter of the measured time; it made
