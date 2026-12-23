@@ -439,3 +439,109 @@ fn the_committed_bcj2_archives_decode_the_same_at_two_threads() {
         );
     }
 }
+
+/// Bytes LZMA2 leaves stored, so that the pack stream is as long as they are.
+fn noise(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.wrapping_mul(0x2545_F491_4F6C_DD1D).to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// A positional source that says which threads read it, and can fail from an
+/// offset on.
+struct Watched {
+    bytes: Vec<u8>,
+    fails_at: u64,
+    input_reads: std::sync::atomic::AtomicU64,
+}
+
+impl Watched {
+    fn new(bytes: &[u8], fails_at: u64) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            bytes: bytes.to_vec(),
+            fails_at,
+            input_reads: Default::default(),
+        })
+    }
+
+    fn input_reads(&self) -> u64 {
+        self.input_reads.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// The archive as a reader takes it, with the test keeping a hold of it.
+struct Shared(std::sync::Arc<Watched>);
+
+impl ReadAt for Shared {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        if std::thread::current().name() == Some("sevenz-input") {
+            if offset >= self.0.fails_at {
+                return Err(std::io::Error::other("the disk went away"));
+            }
+            self.0
+                .input_reads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.bytes.as_slice().read_at(buf, offset)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.0.bytes.len() as u64)
+    }
+}
+
+/// Runs long enough that a positional source is read by threads of its
+/// own: the same bytes, a clean stop, and an error for a source that
+/// fails, with no thread left holding the source after any of them.
+#[test]
+fn a_long_run_is_read_ahead_on_its_own_threads() {
+    let members = vec![
+        ("ember_vale/a.bin".to_owned(), noise(5 << 20, 1)),
+        ("ember_vale/b.bin".to_owned(), payload(3 << 20, 2)),
+        ("ember_vale/c.bin".to_owned(), noise((5 << 20) + 77, 3)),
+    ];
+    // Three runs, two of them over the size the threads are started at.
+    let mut options = Lzma2Options::from_level_mt(1, 2, 6 << 20);
+    options.set_dictionary_size(64 << 10);
+    let bytes = solid_archive(vec![options.into()], &members);
+    assert!(bytes.len() > 9 << 20);
+    let open = |source: &std::sync::Arc<Watched>, threads| {
+        let mut reader = ArchiveReader::from_read_at(
+            Shared(std::sync::Arc::clone(source)),
+            Password::empty(),
+            Default::default(),
+        )
+        .unwrap()
+        .with_threads(threads);
+        reader.set_input_complete(true);
+        reader
+    };
+    for threads in [1, 2, 4] {
+        let source = Watched::new(&bytes, u64::MAX);
+        assert!(extract(&mut open(&source, threads)).unwrap() == members);
+        assert_eq!(source.input_reads() > 0, threads > 1, "{threads} threads");
+        assert_eq!(std::sync::Arc::strong_count(&source), 1);
+
+        let mut reader = open(&source, threads);
+        reader
+            .for_each_entries(|_, input| {
+                input.read_exact(&mut [0; 4096])?;
+                Ok(false)
+            })
+            .unwrap();
+        drop(reader);
+        assert_eq!(std::sync::Arc::strong_count(&source), 1);
+    }
+    for threads in [2, 4] {
+        let source = Watched::new(&bytes, 6 << 20);
+        assert!(extract(&mut open(&source, threads)).is_err());
+        assert_eq!(std::sync::Arc::strong_count(&source), 1);
+    }
+}

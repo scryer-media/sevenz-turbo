@@ -23,7 +23,7 @@ use crate::{
     bitset::BitSet,
     block::*,
     codec::filter::bcj2::Bcj2Reader,
-    codec::lzma_turbo::{Lzma2Control, Lzma2Handle, Lzma2Progress},
+    codec::lzma_turbo::{Lzma2Control, Lzma2Handle, Lzma2Progress, PackedInput},
     container::{ArchiveLimits, BlockCompletion, SubStreamCompletion},
     decoder::{
         DecodeOptions, DecodeRead, add_decoder, check_chain_memory, unsized_coders_memory_kb,
@@ -3071,7 +3071,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// Allows bounded framing inspection anywhere in a complete input.
     ///
     /// This can reduce LZMA2 buffering, enable positional ring extraction,
-    /// and let graph workers read complete positional inputs directly.
+    /// let graph workers read complete positional inputs directly, and let a
+    /// parallel LZMA2 decode read a positional input on up to three threads
+    /// of its own.
     /// It defaults to false for custom sources: a seekable source may still
     /// be downloading, and inspection could wait for bytes beyond its ready
     /// prefix. [`Self::open`] enables it for its local file. Set it only when
@@ -3535,6 +3537,22 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 ))
             .then_some(index)
         });
+        // An adaptive decode may stay at one thread, and a lone run is decoded
+        // as it is read, so both read their input on this one.
+        let packed = (opts.input_complete
+            && opts.threads > 1
+            && !opts.adaptive_lzma2
+            && !opts.single_run_lzma2
+            && serial_coder.is_none())
+            .then(|| {
+                let pack = (block_offset, archive.pack_sizes[first_pack_stream_index]);
+                Self::lzma2_packed_input(block, pack, &opts)
+            })
+            .flatten();
+        let mut opts = DecodeOptions {
+            lzma2_packed: packed.as_ref(),
+            ..opts
+        };
         // Always restore the cursor, including a declined or failed probe.
         source.seek(SeekFrom::Start(block_offset))?;
         let pack_size = archive.pack_sizes[first_pack_stream_index];
@@ -3583,6 +3601,28 @@ impl<R: Read + Seek> ArchiveReader<R> {
         }
 
         Ok((decoder, pack_size))
+    }
+
+    /// What the one LZMA2 coder of `block` reads, where it can be read at an
+    /// offset: the pack stream at `pack` (its offset and length) when the coder
+    /// is the first of the chain. What it reads under anything else is not in
+    /// the archive.
+    fn lzma2_packed_input(
+        block: &Block,
+        (offset, len): (u64, u64),
+        opts: &DecodeOptions<'_>,
+    ) -> Option<PackedInput> {
+        let source = opts.positional?;
+        let lzma2 = |coder: &&Coder| coder.encoder_method_id() == EncoderMethod::ID_LZMA2;
+        if block.coders.iter().filter(lzma2).count() != 1 {
+            return None;
+        }
+        let (_, bottom) = block.ordered_coder_iter().next()?;
+        lzma2(&bottom).then(|| PackedInput {
+            source: Arc::clone(source),
+            offset,
+            len,
+        })
     }
 
     /// The decode chain of a stored folder (COPY, AES, or AES under COPY)
@@ -4625,6 +4665,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     input_complete: self.input_complete,
                     positional: self.positional.as_ref(),
                     single_run_lzma2: false,
+                    lzma2_packed: None,
                     verify_checksums: self.verify_checksums,
                     lzma2_control: Some(&self.lzma2),
                     // One file is read here and its checksum is verified as it
@@ -5251,6 +5292,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             verify_checksums,
             lzma2_control: Some(&lzma2),
             single_run_lzma2: false,
+            lzma2_packed: None,
             checksum_splits: &splits,
             // Every file below is checked against its CRC as it is read, on
             // this thread or folded from the workers'.

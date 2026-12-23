@@ -46,6 +46,38 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
 - **Read pieces of 4 MiB, then 1 MiB.** At 4 MiB one piece held four 1 MiB runs
   for every run being decoded; at 1 MiB a mebibyte of overrun stayed parked.
   It is 256 KiB. `MT_INPUT_READ_BYTES` in `lzma_turbo.rs`.
+- **Input threads on every parallel decode.** Three threads read a positional
+  source ahead, which is worth 5-10% on 128 MiB runs, but on 1,024 runs of
+  1 MiB at sixteen threads they took cores from the workers: 2% slower on
+  x86-64 and 3% on arm64, and one such thread was 6% slower on both. They
+  start at a run of 4 MiB, and not for a lone run, where they gained 0.8% for
+  4 MiB more memory. `MT_INPUT_THREADS_RUN_BYTES` in `lzma_turbo.rs`.
+- **More input threads.** Against three, six were 2% faster on x86-64 and 1-3%
+  slower on arm64, and four 1% faster and up to 1% slower.
+- **Input threads reading 512 KiB or 1 MiB at a time.** At 1 MiB, 1% faster than
+  256 KiB on x86-64 and level to 1% faster on arm64, for 11 MiB more memory at
+  four threads. 512 KiB was no better than 1 MiB for the same memory.
+- **2 MiB input pieces on huge pages, not zeroed first.** Read on the
+  delivering thread, 1.45-1.48x slower at four threads (9.3 s against 6.4 on
+  x86-64), as the pair bound allows for pieces of 256 KiB. Read by three
+  threads, 3% faster than 256 KiB pieces on x86-64 and 1% slower on arm64, for
+  17 MiB more memory at two and four threads. Huge pages or skipping the
+  zeroing alone changed nothing.
+- **Input held for one to eight runs beyond the threads.** On 1 MiB runs no
+  thread count from four to sixteen was faster on either architecture, and
+  each run held is its size in memory.
+- **Counting what the input threads hold as the next run's input.** It took the
+  room of a run pair, so that two threads decoded with one until the first run
+  was out: 13.0 s against 10.5 on arm64. It is charged to the budget alone,
+  in `room_for_a_run`.
+- **Input threads under any memory limit that held their pieces.** A limit of
+  just over four run pairs lost the last one to them: 9.97 s against 6.87 at
+  four threads on x86-64. A limit must hold a pair of the longest run for
+  every thread and 8 MiB beside. `limit_holds_input_threads`.
+- **Starting the runs already fed before feeding more.** Draining once at the
+  head of each delivery, so that no idle worker waits for the feed or the copy
+  out, with and without extra runs held: no difference on 1 MiB runs at eight or
+  sixteen threads, on either architecture.
 
 ### Refusals and draining
 

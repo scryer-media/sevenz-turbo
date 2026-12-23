@@ -29,8 +29,9 @@ public trait over a boxed slice.
 The crate's own threading has no unsafe code, but it is where a data race or
 a use after free across threads would come from: the ordered job queue
 (`src/ordered.rs`, which the folder-parallel decode and the parallel encoders
-run on), the coder-stage pipeline (`src/pipeline.rs`), and the parallel LZMA2
-decode driven through `lzma-turbo`. The sanitizer and guard lanes run focused
+run on), the coder-stage pipeline (`src/pipeline.rs`), the threads that read
+a parallel decode's input (`src/codec/lzma_turbo/input_ahead.rs`), and the
+parallel LZMA2 decode driven through `lzma-turbo`. The sanitizer and guard lanes run focused
 tests of those as well.
 
 | Lane | Scope | Features | Platforms |
@@ -65,8 +66,9 @@ and `ArchiveReader::open`, with and without the adaptive coder: a solid block
 with zero-size sub-streams, a solid block with empty-stream files
 interleaved between its streamed ones, a non-solid archive decoded
 folder-parallel from the positional source, a BCJ2 chain over parallel LZMA2,
-the committed BCJ2 archives, a corrupt block, and decodes a callback stops
-or fails part way through. `reader::store_overlap::tests` covers a stored folder's spans, made
+the committed BCJ2 archives, a corrupt block, decodes a callback stops or
+fails part way through, and long runs whose packed bytes are read on threads
+of their own, whole, stopped early and from a source that fails. `reader::store_overlap::tests` covers a stored folder's spans, made
 by one to several workers and delivered in order, cut at the folder's length
 and decrypted across span boundaries, an error after every byte before it and
 again on a retried read, per-file checksums folded before the bytes arrive, a
