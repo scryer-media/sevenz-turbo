@@ -3512,6 +3512,29 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 block.get_unpack_size(),
                 65_536,
             );
+        // The same proof for an LZMA2 coder at the bottom of a longer chain,
+        // under filters: with one run there is nothing for a second worker,
+        // and the coder is better given a stage that the filters overlap.
+        let bottom = block.ordered_coder_iter().next();
+        let serial_coder = bottom.and_then(|(index, coder)| {
+            let unpacked = block.get_unpack_size_at_index(index);
+            (opts.input_complete
+                && opts.threads > 1
+                && !opts.adaptive_lzma2
+                && block.coders.len() > 1
+                && crate::pipeline::parallel_lzma2_coder(block) == Some(index)
+                && coder.properties().len() == 1
+                && coder.properties()[0] <= 40
+                && unpacked > crate::codec::lzma_turbo::MT_MIN_BLOCK_BYTES
+                && crate::codec::lzma_turbo::is_single_run_with_limit(
+                    source,
+                    block_offset,
+                    archive.pack_sizes[first_pack_stream_index],
+                    unpacked,
+                    65_536,
+                ))
+            .then_some(index)
+        });
         // Always restore the cursor, including a declined or failed probe.
         source.seek(SeekFrom::Start(block_offset))?;
         let pack_size = archive.pack_sizes[first_pack_stream_index];
@@ -3525,7 +3548,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let block = &archive.blocks[block_index];
         // Before any coder is built: the plan's pipes are reserved with the
         // coders, so one that fits itself to what the limit leaves sees them.
-        let mut chain = Chain::new(block, &mut opts);
+        let mut chain = Chain::with_serial_coder(block, &mut opts, serial_coder);
         let opts = &opts;
         let mut stage = Stage::Leaf(Box::new(BoundedReader::new(source, pack_size)));
         for (index, coder) in block.ordered_coder_iter() {

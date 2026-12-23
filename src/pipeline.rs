@@ -4,9 +4,9 @@
 //! below it, and on one thread that is one coder at a time: AES decrypting
 //! while the LZMA coder above it waits, or the three LZMA coders of a BCJ2
 //! graph taking turns. When the chain holds two or more coders that cost real
-//! CPU, the ones below the top can each be given a thread, and the chain then
-//! runs as a pipeline: every stage decodes its next piece while the stage
-//! above it is still on the last one.
+//! CPU, or one below a filter, the ones below the top can each be given a
+//! thread, and the chain then runs as a pipeline: every stage decodes its next
+//! piece while the stage above it is still on the last one.
 //!
 //! The stages are joined by pipes of a few [`PIPE_CHUNK`]-sized pieces each.
 //! A stage whose pipe is full waits until the stage above has taken a piece,
@@ -130,6 +130,23 @@ fn is_heavy(method: &[u8]) -> bool {
     .contains(&method)
 }
 
+/// Whether a coder is a filter that rewrites what one other coder made: light
+/// beside a decompressor, yet run over every byte, as the checksum above it is.
+fn is_filter(method: &[u8]) -> bool {
+    [
+        EncoderMethod::ID_DELTA,
+        EncoderMethod::ID_BCJ_X86,
+        EncoderMethod::ID_BCJ_PPC,
+        EncoderMethod::ID_BCJ_IA64,
+        EncoderMethod::ID_BCJ_ARM,
+        EncoderMethod::ID_BCJ_ARM64,
+        EncoderMethod::ID_BCJ_ARM_THUMB,
+        EncoderMethod::ID_BCJ_SPARC,
+        EncoderMethod::ID_BCJ_RISCV,
+    ]
+    .contains(&method)
+}
+
 /// The LZMA2 coder of `block` that may decode on worker threads of its own:
 /// the one with the most to decode, and the first of several that tie.
 ///
@@ -153,13 +170,17 @@ pub(crate) fn parallel_lzma2_coder(block: &Block) -> Option<usize> {
 /// Which of a block's coders, as a bit per coder index, decode on a thread of
 /// their own when the block is given `threads`.
 ///
-/// None of them unless at least two coders that cost real CPU would otherwise
-/// share the caller's thread, and there is more than one thread to run them
-/// on. The LZMA2 coder that will decode in parallel, which is one coder of a
+/// None of them unless at least two coders that cost real CPU, or one and a
+/// filter, would otherwise share the caller's thread, and there is more than
+/// one thread to run them on. The LZMA2 coder that will decode in parallel, which is one coder of a
 /// chain at most ([`parallel_lzma2_coder`]), is not one of the two: its work
 /// is on its own workers already, and the caller's thread only hands its
 /// output on. That is the AES-over-LZMA2 chain, where the cipher alone was
 /// left on the caller's thread and a thread of its own measured as a wash.
+///
+/// The filter counts only where no coder of the block decodes in parallel.
+/// The caller's thread keeps it and the checksum over it, and both then
+/// overlap the decompressor below.
 ///
 /// The stages of a chain with such a coder run beside its workers and are not
 /// taken out of them: for the BCJ2 chain 7-Zip writes they are the call and
@@ -195,7 +216,11 @@ fn offload_plan_with_serial(block: &Block, threads: u32, serial: Option<usize>) 
     let heavy: Vec<bool> = (0..count)
         .map(|index| is_heavy(coders[index].encoder_method_id()) && !parallel(index))
         .collect();
-    if heavy.iter().filter(|&&h| h).count() < 2 {
+    let filtered = coders
+        .iter()
+        .any(|coder| is_filter(coder.encoder_method_id()))
+        && !(0..count).any(parallel);
+    if heavy.iter().filter(|&&h| h).count() < if filtered { 1 } else { 2 } {
         return 0;
     }
     let bound = |index: usize| {
@@ -801,10 +826,7 @@ impl<'r> Chain<'r> {
     /// pipes are opened only where the limit holds the whole chain and them.
     /// Those figures stay out of `opts.reserved_kb`, which a coder fitting
     /// itself to what is left subtracts: its own would be in it.
-    pub(crate) fn new(block: &Block, opts: &mut DecodeOptions<'_>) -> Self {
-        Self::with_serial_coder(block, opts, None)
-    }
-
+    ///
     /// A framing-only probe may prove the largest LZMA2 stream is one run.
     /// Keep its ring decoder serial, while allowing it a pipeline stage to
     /// overlap the other coders. An unproven stream retains the normal plan.
@@ -860,6 +882,12 @@ impl<'r> Chain<'r> {
             parallel_lzma2,
             parallel_bzip2,
         }
+    }
+
+    /// [`Chain::with_serial_coder`], with nothing proven about the block.
+    #[cfg(test)]
+    fn new(block: &Block, opts: &mut DecodeOptions<'_>) -> Self {
+        Self::with_serial_coder(block, opts, None)
     }
 
     /// The most BZip2 decode workers, two up to `budget`, whose memory the
@@ -1181,6 +1209,38 @@ mod tests {
         let over_aes = lzma2_chain(&[64 * MIB, 60 * MIB], Some(60 * MIB));
         assert_eq!(parallel_lzma2_coder(&over_aes), Some(0));
         assert_eq!(offload_plan(&over_aes, 8), 0b110);
+    }
+
+    /// A filter over one decompressor on the caller's thread: the
+    /// decompressor gets the thread. Over a parallel LZMA2 coder there is
+    /// nothing to move, unless that coder is proven to be one run.
+    #[test]
+    fn a_filter_overlaps_the_one_coder_below_it() {
+        const MIB: u64 = 1 << 20;
+        let under = |filter: &[u8], method: &[u8], size: u64| {
+            let mut block = aes_under(filter, size, size);
+            block.coders[1] = coder(method, 1);
+            block
+        };
+        for filter in [
+            EncoderMethod::ID_BCJ_X86,
+            EncoderMethod::ID_BCJ_ARM64,
+            EncoderMethod::ID_DELTA,
+        ] {
+            let lzma = under(filter, EncoderMethod::ID_LZMA, 64 * MIB);
+            assert_eq!(offload_plan(&lzma, 1), 0);
+            assert_eq!(offload_plan(&lzma, 2), 0b10);
+            assert_eq!(offload_plan(&lzma, 8), 0b10);
+            let small = under(filter, EncoderMethod::ID_LZMA, MIB - 1);
+            assert_eq!(offload_plan(&small, 8), 0);
+            let lzma2 = under(filter, EncoderMethod::ID_LZMA2, 64 * MIB);
+            assert_eq!(offload_plan(&lzma2, 8), 0);
+            assert_eq!(offload_plan_with_serial(&lzma2, 1, Some(1)), 0);
+            assert_eq!(offload_plan_with_serial(&lzma2, 2, Some(1)), 0b10);
+        }
+        // Copy costs nothing to run, and no thread is worth it.
+        let copy = under(EncoderMethod::ID_BCJ_X86, EncoderMethod::ID_COPY, 64 * MIB);
+        assert_eq!(offload_plan(&copy, 8), 0);
     }
 
     #[test]
@@ -1822,12 +1882,13 @@ mod tests {
     /// pipeline, so the test above covers the pipeline and not just the
     /// sequential path.
     #[test]
-    fn the_chains_with_two_heavy_coders_are_pipelined() {
+    fn the_chains_with_two_heavy_coders_or_a_filter_over_one_are_pipelined() {
         for (name, archive, password) in fixtures() {
             let heavy_pair = matches!(name, "lzma2_bcj2" | "aes" | "aes_small");
+            let filtered = matches!(name, "lzma2_bcj_x86" | "delta");
             assert_eq!(
                 with_any_stage_size(|| pipelined(archive, password, 4)),
-                heavy_pair,
+                heavy_pair || filtered,
                 "{name}"
             );
             // One thread is always the sequential chain.
@@ -1897,6 +1958,94 @@ mod tests {
             );
             assert!(format!("{piped:?}").contains("ChecksumVerificationFailed"));
             assert_eq!(format!("{piped:?}"), format!("{:?}", alone.unwrap_err()));
+        }
+    }
+
+    /// An LZMA2 coder of one run under a filter gets a stage of its own, and
+    /// the block still ends in the same bytes, or the same error, as on one
+    /// thread: also where the limit cannot hold the pipes, and where there is
+    /// no thread to be had.
+    #[cfg(feature = "compress")]
+    #[test]
+    fn one_run_under_a_filter_reads_the_same_as_on_one_thread() {
+        use crate::encoder_options::{DeltaOptions, Lzma2Options};
+        use crate::{ArchiveEntry, ArchiveLimits, ArchiveReader, ArchiveWriter};
+
+        let plain = data(3 << 20);
+        for filter in [
+            EncoderMethod::BCJ_ARM64_FILTER.into(),
+            DeltaOptions::from_distance(4).into(),
+        ] {
+            let mut writer = ArchiveWriter::new(io::Cursor::new(Vec::new())).unwrap();
+            writer.set_content_methods(vec![Lzma2Options::from_level(1).into(), filter]);
+            writer
+                .push_archive_entry(
+                    ArchiveEntry::new_file("one"),
+                    Some(io::Cursor::new(plain.as_slice())),
+                )
+                .unwrap();
+            let bytes = writer.finish().unwrap().into_inner();
+            let archive =
+                crate::Archive::read(&mut io::Cursor::new(&bytes), &Password::empty()).unwrap();
+            assert!(crate::codec::lzma_turbo::is_single_run(
+                &mut io::Cursor::new(&bytes),
+                32,
+                archive.pack_sizes[0],
+                plain.len() as u64,
+            ));
+            let mut damaged = bytes.clone();
+            let middle = 32 + usize::try_from(archive.pack_sizes[0]).unwrap() / 2;
+            damaged[middle] ^= 0x55;
+
+            let read = |bytes: &[u8], threads: u32, positional: bool, limit: u64| {
+                let mut reader = ArchiveReader::with_limits(
+                    io::Cursor::new(bytes.to_vec()),
+                    Password::empty(),
+                    ArchiveLimits::memory(limit),
+                )
+                .unwrap();
+                reader.set_input_complete(true);
+                if positional {
+                    reader.set_positional_source(bytes.to_vec());
+                }
+                reader.set_threads(threads);
+                let mut out = Vec::new();
+                let result = reader.for_each_entries_direct(|_, input| {
+                    input.write_rest(&mut out)?;
+                    Ok(true)
+                });
+                (result.map_err(|error| error.to_string()), out)
+            };
+            let roomy = u64::MAX;
+            let tight = crate::container::block_coders_resident(
+                &archive.blocks[0],
+                &ArchiveLimits::default(),
+            )
+            .unwrap()
+                + (PIPE_BYTES as u64) / 2;
+            for input in [&bytes, &damaged] {
+                let alone = read(input, 1, false, roomy);
+                assert_eq!(alone.0.is_ok(), std::ptr::eq(input, &bytes));
+                assert!(alone.0.is_err() || alone.1 == plain);
+                for threads in [2, 8] {
+                    for positional in [false, true] {
+                        for limit in [roomy, tight] {
+                            for allowed in [0, 1] {
+                                let piped = with_stage_threads(allowed, || {
+                                    read(input, threads, positional, limit)
+                                });
+                                assert_eq!(piped.0, alone.0);
+                                // Up to the error, the same bytes; how many
+                                // were delivered before it depends on the
+                                // pieces they came in.
+                                let common = piped.1.len().min(alone.1.len());
+                                assert!(piped.1[..common] == alone.1[..common]);
+                                assert!(alone.0.is_err() || piped.1.len() == alone.1.len());
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

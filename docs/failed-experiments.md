@@ -129,6 +129,10 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
   0.8% and 1.5% at sixteen, for 1.1-1.4 MiB more. One worker lost 4% at
   sixteen on both; four were level there, for 2.1-2.4 MiB. The LZMA2 workers
   are the bound: the cipher is under 1% of the CPU time.
+- **A bottom coder on its own thread reading the pack stream through its own
+  cursor.** The file reads move onto the slowest stage: BZip2 over LZMA was
+  0.4% slower at 4 to 16 threads on x86-64, and Deflate under BCJ lost 1% on
+  x86-64 and arm64. The calling thread still feeds it. `src/reader.rs`.
 - **`Pipeline::reserve`/`start` for AES over COPY.** It would change every AES
   chain at two threads, and a 256 KiB pipe chunk is a quarter of the best span.
   Commit `78f5836` (reasoned, not measured).
