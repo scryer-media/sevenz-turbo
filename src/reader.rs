@@ -2908,11 +2908,15 @@ pub struct ArchiveReader<R: Read + Seek> {
     positional: Option<Arc<dyn ReadAt>>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    target_os = "wasi",
+    target_os = "emscripten"
+))]
 impl ArchiveReader<File> {
     /// Opens a 7z archive file at the given `path` and creates a [`ArchiveReader`] to read it.
     ///
-    /// The reader keeps a second handle on the file as its positional source
+    /// On native Unix and Windows the reader tries to keep a second handle as its positional source
     /// (see [`ArchiveReader::set_positional_source`]), so with more than one
     /// thread the folders of a non-solid archive decode in parallel. With the
     /// default of one thread that handle is never read.
@@ -2934,15 +2938,14 @@ impl ArchiveReader<File> {
     ) -> Result<Self, Error> {
         let file = File::open(path.as_ref())
             .map_err(|e| Error::file_open(e, path.as_ref().to_string_lossy().to_string()))?;
+        #[cfg(all(not(target_arch = "wasm32"), any(unix, windows)))]
         let positional = file.try_clone().ok();
         let mut reader = Self::with_limits(file, password, limits)?;
         reader.set_input_complete(true);
-        #[cfg(any(unix, windows))]
+        #[cfg(all(not(target_arch = "wasm32"), any(unix, windows)))]
         if let Some(positional) = positional {
             reader.set_positional_source(positional);
         }
-        #[cfg(not(any(unix, windows)))]
-        drop(positional);
         Ok(reader)
     }
 }

@@ -44,8 +44,12 @@ fn fingerprint(bytes: &[u8]) -> String {
 
 /// One line per entry of `archive`, each starting with `label`; a refusal is
 /// one line too, after whatever entries came out before it.
-fn extract<R: Read + Seek>(label: &str, archive: R, password: &str, lines: &mut Vec<String>) {
-    let mut reader = match ArchiveReader::new(archive, Password::from(password)) {
+fn extract<R: Read + Seek>(
+    label: &str,
+    reader: Result<ArchiveReader<R>, sevenz_turbo::Error>,
+    lines: &mut Vec<String>,
+) {
+    let mut reader = match reader {
         Ok(reader) => reader,
         Err(error) => {
             lines.push(format!("{label} | refused: {error}"));
@@ -136,7 +140,8 @@ fn write_rows(root: &Path, lines: &mut Vec<String>) -> std::io::Result<()> {
                 fingerprint(&bytes)
             ));
         }
-        extract(&label, Cursor::new(bytes.as_slice()), password, lines);
+        let reader = ArchiveReader::new(Cursor::new(bytes.as_slice()), Password::from(password));
+        extract(&label, reader, lines);
     }
     Ok(())
 }
@@ -159,8 +164,14 @@ fn report(root: &Path) -> std::io::Result<Vec<String>> {
             .iter()
             .find(|(fixture, _)| *fixture == name)
             .map_or("", |(_, password)| password);
-        let file = std::fs::File::open(root.join(&name))?;
-        extract(&format!("extract {name}"), file, password, &mut lines);
+        #[cfg(any(target_os = "wasi", target_os = "emscripten"))]
+        let reader = ArchiveReader::open(root.join(&name), Password::from(password));
+        #[cfg(not(any(target_os = "wasi", target_os = "emscripten")))]
+        let reader = ArchiveReader::new(
+            std::fs::File::open(root.join(&name))?,
+            Password::from(password),
+        );
+        extract(&format!("extract {name}"), reader, &mut lines);
     }
     #[cfg(feature = "compress")]
     write_rows(root, &mut lines)?;
