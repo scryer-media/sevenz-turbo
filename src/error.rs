@@ -355,7 +355,11 @@ impl Error {
         }
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        target_os = "wasi",
+        target_os = "emscripten"
+    ))]
     #[inline]
     pub(crate) fn file_open(e: std::io::Error, filename: impl Into<Cow<'static, str>>) -> Self {
         Self::Io(e, filename.into())

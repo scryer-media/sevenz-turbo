@@ -498,6 +498,15 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.8 - 2026-12-24
+
+- `ArchiveReader::open` and `open_with_limits` can read files on WASI and
+  Emscripten when the host exposes a filesystem. Directory extraction helpers
+  remain native-only.
+- Convert file times relative to the Unix epoch so that a platform need only
+  represent the requested instant. Adapted from
+  [sevenz-rust2#175](https://github.com/hasenbanck/sevenz-rust2/pull/175).
+
 ## 0.31.7 - 2026-12-23
 
 - LZMA2 skips input that does not compress, by default. Once two chunks in

@@ -22,10 +22,10 @@ impl Default for NtTime {
 impl NtTime {
     const FILE_TIMES_PER_SEC: u64 = 10_000_000;
 
-    /// The [`NtTime`] of the  unix epoch (1970-01-01).
+    /// The [`NtTime`] of the Unix epoch (1970-01-01).
     pub const UNIX_EPOCH: NtTime = NtTime::new(134774 * 86400 * Self::FILE_TIMES_PER_SEC);
 
-    /// The epoch of the [`NtTime`] (0001-01-01).
+    /// The epoch of the [`NtTime`] (1601-01-01).
     pub const NT_TIME_EPOCH: NtTime = NtTime::new(0);
 
     /// Creates a new [`NtTime`] with the given file time.
@@ -91,7 +91,8 @@ impl From<NtTime> for std::time::SystemTime {
     /// # Panics
     ///
     /// Panics when the platform's `SystemTime` cannot hold the time: on
-    /// Windows, a file time of 2^63 or more.
+    /// Windows, a file time of 2^63 or more, or on some WASI toolchains,
+    /// a time before 1970.
     #[inline]
     fn from(file_time: NtTime) -> Self {
         file_time
@@ -104,14 +105,12 @@ impl NtTime {
     /// Converts the file time to a [`SystemTime`](std::time::SystemTime), or
     /// `None` when the platform's `SystemTime` cannot hold it.
     pub(crate) fn checked_system_time(self) -> Option<std::time::SystemTime> {
-        let duration = std::time::Duration::new(
-            self.0 / NtTime::FILE_TIMES_PER_SEC,
-            u32::try_from((self.0 % NtTime::FILE_TIMES_PER_SEC) * 100)
-                .expect("the number of nanoseconds is not a valid `u32`"),
-        );
-        std::time::SystemTime::UNIX_EPOCH
-            .checked_sub(NtTime::UNIX_EPOCH.sub(NtTime::NT_TIME_EPOCH))?
-            .checked_add(duration)
+        let epoch = std::time::UNIX_EPOCH;
+        if self >= Self::UNIX_EPOCH {
+            epoch.checked_add(self.sub(Self::UNIX_EPOCH))
+        } else {
+            epoch.checked_sub(Self::UNIX_EPOCH.sub(self))
+        }
     }
 }
 
@@ -123,14 +122,17 @@ impl TryFrom<std::time::SystemTime> for NtTime {
     fn try_from(st: std::time::SystemTime) -> Result<Self, Self::Error> {
         use std::time::SystemTime;
 
-        let elapsed = st
-            .duration_since(
-                SystemTime::UNIX_EPOCH - (NtTime::UNIX_EPOCH.sub(NtTime::NT_TIME_EPOCH)),
-            )
-            .map(|d| d.as_nanos())
-            .map_err(|_| NtTimeError::Negative)?;
-
-        let file_time = u64::try_from(elapsed / 100).map_err(|_| NtTimeError::Overflow)?;
+        // Some WASI implementations cannot represent 1601 as a SystemTime.
+        // Apply the offset before rounding down to whole 100 ns ticks.
+        let offset = Self::UNIX_EPOCH.sub(Self::NT_TIME_EPOCH);
+        let elapsed = match st.duration_since(SystemTime::UNIX_EPOCH) {
+            Ok(after) => offset.checked_add(after).ok_or(NtTimeError::Overflow)?,
+            Err(before) => offset
+                .checked_sub(before.duration())
+                .ok_or(NtTimeError::Negative)?,
+        };
+        let file_time =
+            u64::try_from(elapsed.as_nanos() / 100).map_err(|_| NtTimeError::Overflow)?;
 
         Ok(Self::new(file_time))
     }
@@ -147,5 +149,60 @@ impl From<NtTime> for nt_time::FileTime {
 impl From<nt_time::FileTime> for NtTime {
     fn from(value: nt_time::FileTime) -> Self {
         Self::new(value.to_raw())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, UNIX_EPOCH};
+
+    use super::*;
+
+    #[test]
+    fn file_time_round_trips_at_platform_boundaries() {
+        const UNIX_TICKS: u64 = 116_444_736_000_000_000;
+        assert_eq!(NtTime::UNIX_EPOCH, NtTime::new(UNIX_TICKS));
+        for (ticks, expected) in [
+            (
+                0,
+                UNIX_EPOCH.checked_sub(Duration::from_secs(11_644_473_600)),
+            ),
+            (
+                UNIX_TICKS - 1,
+                UNIX_EPOCH.checked_sub(Duration::from_nanos(100)),
+            ),
+            (UNIX_TICKS, Some(UNIX_EPOCH)),
+            (
+                UNIX_TICKS + 10_000_005,
+                Some(UNIX_EPOCH + Duration::new(1, 500)),
+            ),
+        ] {
+            let file_time = NtTime::new(ticks);
+            assert_eq!(file_time.checked_system_time(), expected);
+            if let Some(time) = expected {
+                assert_eq!(NtTime::try_from(time), Ok(file_time));
+            }
+        }
+    }
+
+    #[test]
+    fn conversion_floors_subticks_and_rejects_out_of_range_times() {
+        if let Some(before) = UNIX_EPOCH.checked_sub(Duration::from_nanos(1))
+            && before < UNIX_EPOCH
+        {
+            assert_eq!(
+                NtTime::try_from(before),
+                Ok(NtTime::new(NtTime::UNIX_EPOCH.0 - 1))
+            );
+        }
+        if let Some(early) = UNIX_EPOCH.checked_sub(Duration::from_secs(11_644_473_601)) {
+            assert_eq!(NtTime::try_from(early), Err(NtTimeError::Negative));
+        }
+        if let Some(last) = NtTime::new(u64::MAX).checked_system_time() {
+            assert_eq!(NtTime::try_from(last), Ok(NtTime::new(u64::MAX)));
+            if let Some(late) = last.checked_add(Duration::from_nanos(100)) {
+                assert_eq!(NtTime::try_from(late), Err(NtTimeError::Overflow));
+            }
+        }
     }
 }
