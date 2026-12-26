@@ -498,6 +498,11 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.9 - 2026-12-26
+
+- The `lz4` feature now uses `lz4_flex` 1.0, which always encodes and
+  decodes in safe Rust. `lz4-safe` remains available as an alias for `lz4`.
+
 ## 0.31.8 - 2026-12-24
 
 - `ArchiveReader::open` and `open_with_limits` can read files on WASI and

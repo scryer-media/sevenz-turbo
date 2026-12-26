@@ -284,7 +284,7 @@ On by default: `aes256`, `aws-lc-crypto`, `bzip2`, `compress`, `ppmd` and
 - `util`: `decompress_file`, `compress_to_path` and the other one-call
   helpers.
 - `brotli`, `deflate`, `lz4`, and `zstd` enable the corresponding methods. `zstd` builds C code.
-- `lz4` uses the pointer-based `lz4_flex` kernels by default. `lz4-safe` enables LZ4 and selects both safe implementations. A consumer enabling `lz4_flex/safe-encode` or `lz4_flex/safe-decode` selects the safe implementation for that direction across the shared dependency.
+- `lz4` uses `lz4_flex` 1.0, which always encodes and decodes in safe Rust. `lz4-safe` is a compatibility alias for `lz4`.
 - `mbrotli` and `mzstd` independently enable Rust providers for the Brotli and Zstandard methods. Encoding also requires `compress`. When both providers for a method are enabled, `brotli` or `zstd` takes precedence.
 - `nt-time`: converts `NtTime` to and from `nt_time::FileTime`.
 - `default_wasm`, `aes256_wasm`, `crypto-host`, `crc-host`: see
