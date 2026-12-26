@@ -1349,6 +1349,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "lz4_flex"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd299669dda1653203f6964918007a601ac97198f71d3db01c6037f32f0c15db"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "lzma-rust2"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1806,7 +1815,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "js-sys",
- "lz4_flex",
+ "lz4_flex 0.14.2",
  "lzma-rust2",
  "ppmd-rust",
  "sha2 0.11.2",
@@ -1816,7 +1825,7 @@ dependencies = [
 
 [[package]]
 name = "sevenz-turbo"
-version = "0.31.8"
+version = "0.31.9"
 dependencies = [
  "aes",
  "aws-lc-rs",
@@ -1828,7 +1837,7 @@ dependencies = [
  "flate2",
  "getrandom 0.4.3",
  "js-sys",
- "lz4_flex",
+ "lz4_flex 1.0.0",
  "lzma-turbo",
  "mbrotli",
  "mzstd",
