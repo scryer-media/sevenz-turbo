@@ -498,6 +498,16 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.10 - 2026-12-27
+
+- WebAssembly builds with `simd128` read and write ASCII file names eight
+  characters at a time. They also scan Unicode names for their terminator
+  in parallel and widen complete ASCII blocks before a Unicode suffix.
+  See [the browser measurements](docs/benchmarking.md#webassembly-file-names).
+- Store entry flags in 7z byte order on every platform. Read and write
+  whole flag arrays and collect empty-stream, empty-file and anti-item
+  flags together.
+
 ## 0.31.9 - 2026-12-26
 
 - The `lz4` feature now uses `lz4_flex` 1.0, which always encodes and
