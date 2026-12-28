@@ -1,5 +1,7 @@
 use std::{cell::RefCell, io::Write, rc::Rc};
 
+pub(crate) use lzma_turbo::encode_lzma2_with_history;
+
 use crate::codec::lzma_turbo::writer::{Coder, LzmaTurboWriter, PullCoder, SideCoder};
 
 use crate::codec::filter::{

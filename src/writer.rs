@@ -569,6 +569,64 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         self.pushed_entry(pushed)
     }
 
+    /// Compress one plain file with the experimental parallel LZMA2 encoder.
+    /// The level-3 preset uses a 4 MiB dictionary. Match-rich regions retain
+    /// history across jobs. Other regions use independent blocks. The output
+    /// may differ in size and in the number of independently decodable runs.
+    ///
+    /// Use a writer with its default content methods. Explicit settings,
+    /// encryption and filter chains are rejected to prevent silently
+    /// bypassing them. Subsequent entries keep the original writer settings.
+    /// Both reader and writer remain on the calling thread.
+    ///
+    /// Start with two workers and 16 MiB per job. Each worker may retain an
+    /// input and output block, a 4 MiB prefix and a level-3 encoder. The
+    /// caller retains one additional buffer pair.
+    ///
+    /// # Errors
+    /// Rejects directories, anti-items, custom methods, worker counts outside
+    /// 1..=4 and block sizes outside 4..=64 MiB (specified in bytes).
+    /// I/O and worker failures follow [`Self::push_archive_entry`] poisoning.
+    pub fn push_lzma2_with_history<R: Read>(
+        &mut self,
+        entry: ArchiveEntry,
+        mut reader: R,
+        workers: usize,
+        block_size: usize,
+    ) -> Result<&ArchiveEntry> {
+        self.check_ready()?;
+        if entry.is_directory
+            || entry.is_anti_item
+            || !matches!(self.content_methods.as_slice(), [method]
+                if method.method.id() == EncoderMethod::ID_LZMA2 && method.options.is_none())
+        {
+            return Err(Error::invalid_argument(
+                "history encoding requires a plain file and default LZMA2 methods".to_owned(),
+            ));
+        }
+        let mut compressed_len = 0;
+        let mut sink = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
+        let encoded =
+            encoder::encode_lzma2_with_history(&mut reader, &mut sink, workers, block_size)
+                .map_err(|e| Error::io_msg(e, format!("Encode entry:{}", entry.name())));
+        let compressed_crc = sink.crc_value();
+        let pushed = encoded.and_then(|(size, crc)| {
+            let options = crate::encoder_options::Lzma2Options::from_level(3);
+            self.record_folder(EncodedFolder {
+                entry,
+                methods: Arc::new(vec![options.into()]),
+                size,
+                more_sizes: Vec::new(),
+                crc,
+                compressed_len,
+                compressed_crc,
+                bcj2: None,
+            })
+            .map(|_| ())
+        });
+        self.pushed_entry(pushed)
+    }
+
     /// The last entry, after a push of one entry that returned `pushed`; or
     /// its error, the writer poisoned if it has to be.
     fn pushed_entry(&mut self, pushed: Result<()>) -> Result<&ArchiveEntry> {

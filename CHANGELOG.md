@@ -498,6 +498,11 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.11 - Unreleased
+
+- Add `ArchiveWriter::push_lzma2_with_history` for opt-in parallel compression
+  of a plain entry with long repeated regions. Other pushes are unchanged.
+
 ## 0.31.10 - 2026-12-27
 
 - WebAssembly builds with `simd128` read and write ASCII file names eight
