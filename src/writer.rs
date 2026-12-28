@@ -1771,6 +1771,10 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let out = &mut temp;
         out.write_u8(0)?;
         for file in self.files.iter() {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            if crate::names::write(file.name(), out) {
+                continue;
+            }
             for c in file.name().encode_utf16() {
                 let buf = c.to_le_bytes();
                 out.write_all(&buf)?;

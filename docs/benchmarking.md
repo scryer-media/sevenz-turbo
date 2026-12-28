@@ -468,6 +468,41 @@ threads cost a little,
 which is the parallel path paying for machinery it cannot use — the reason the
 reader falls back to the single-threaded path when a folder has one chunk.
 
+## WebAssembly file names
+
+On 2026-12-27, Chrome for Testing 151.0.7922.34 on an Apple M5 Max ran
+0.31.9 (`f54b19b`) and the 0.31.10 name changes with the same locked
+dependencies. Both used Rust 1.97.1 in release mode for
+`wasm32-unknown-emscripten` with `+simd128`, default features off and
+`compress,native-crypto,aes256` on.
+
+The input was empty files with six-digit indices. Listing opens the archive
+and copies every name to a UTF-8 buffer. Creation takes newline-delimited
+UTF-8, adds all the entries and finishes the archive in memory. A worker
+compared all names and complete archive bytes before timing. Five fresh
+workers alternated module load order. Each warmed up for five pairs and
+measured eleven interleaved pairs in alternating order. These are median
+milliseconds per operation over 55 pairs, timed in batches of five except
+for compressed-header creation, timed individually.
+
+| Names | List 0.31.9 | List 0.31.10 | Create 0.31.9 | Create 0.31.10 |
+| --- | ---: | ---: | ---: | ---: |
+| Short ASCII | 0.74 | 0.52 | 0.58 | 0.54 |
+| Package paths | 2.18 | 0.78 | 1.42 | 1.08 |
+| Long ASCII | 5.00 | 1.32 | 2.96 | 2.08 |
+| One Unicode prefix in eight | 2.38 | 1.00 | 1.46 | 1.14 |
+| All Unicode | 1.40 | 1.36 | 1.22 | 1.24 |
+| Package paths, compressed header | 0.78 | 0.42 | 8.00 | 8.00 |
+
+The first five rows store a header for 16,384 entries. The last uses the
+default compressed header with 4,096 entries. Package paths follow
+`packages/core/src/graphics/000000/test/manifest.json`. Short paths use
+`r/000000.rs`. Long paths repeat `assets/samples/release/components/`
+three times before `000000/images/thumbnail@2x.png`. Unicode prefixes
+include multibyte characters and a surrogate pair. The all-Unicode writer
+uses the regular encoder and took 0.02 ms longer in this run. These figures
+isolate metadata work and say nothing about file payload throughput.
+
 ## Differential extraction
 
 Throughput is only interesting if the bytes are right. `tests/differential_7zz_tests.rs`

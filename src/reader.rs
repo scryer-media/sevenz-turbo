@@ -1222,7 +1222,7 @@ impl Archive {
         })
     }
 
-    fn read_header<R: Read + Seek>(
+    fn read_header<R: io::BufRead + Seek>(
         header: &mut R,
         archive: &mut Archive,
         bounds: HeaderBounds<'_>,
@@ -1832,7 +1832,7 @@ impl Archive {
         Ok(())
     }
 
-    fn read_files_info<R: Read + Seek>(
+    fn read_files_info<R: io::BufRead + Seek>(
         header: &mut R,
         archive: &mut Archive,
         bounds: HeaderBounds<'_>,
@@ -2845,12 +2845,23 @@ impl<'a, R: Read> NamesReader<'a, R> {
     }
 }
 
-impl<R: Read> Iterator for NamesReader<'_, R> {
+impl<R: io::BufRead> Iterator for NamesReader<'_, R> {
     type Item = Result<String, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         if self.max_bytes <= self.read_bytes {
             return None;
+        }
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if let Ok(bytes) = self.reader.fill_buf() {
+            // Peek only within this property and allow one extra unit for the NUL.
+            let limit = (self.max_name_bytes & !1).saturating_add(2);
+            let len = bytes.len().min(self.max_bytes - self.read_bytes).min(limit);
+            if let Some((name, used)) = crate::names::read(&bytes[..len]) {
+                self.reader.consume(used);
+                self.read_bytes += used;
+                return Some(Ok(name));
+            }
         }
         self.cache.clear();
         let mut buf = [0; 2];
@@ -2875,6 +2886,70 @@ impl<R: Read> Iterator for NamesReader<'_, R> {
         }
 
         Some(String::from_utf16(&self.cache).map_err(|e| Error::corrupted(e.to_string())))
+    }
+}
+
+#[cfg(test)]
+mod name_property_tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    fn utf16(name: &str) -> Vec<u8> {
+        name.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn names_across_vector_boundaries() {
+        for len in 0..=40 {
+            let ascii = "x".repeat(len);
+            let mixed = format!("{ascii}é東京🚀");
+            let data = utf16(&format!("{ascii}\0{mixed}\0\0end\0"));
+            let mut input = Cursor::new(&data);
+            let names = NamesReader::new(&mut input, data.len(), usize::MAX)
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            assert_eq!(names, [ascii, mixed, String::new(), "end".to_owned()]);
+            assert_eq!(input.position(), data.len() as u64);
+        }
+    }
+
+    #[test]
+    fn name_terminator_and_limits() {
+        for len in 1..=32 {
+            let text = "a".repeat(len);
+            let data = utf16(&format!("{text}\0next\0"));
+            let mut input = Cursor::new(&data);
+            let mut names = NamesReader::new(&mut input, len * 2 + 2, len * 2);
+            assert_eq!(names.next().unwrap().unwrap(), text);
+            assert!(names.next().is_none());
+            assert_eq!(input.position(), (len * 2 + 2) as u64);
+
+            let mut input = Cursor::new(&data);
+            let mut names = NamesReader::new(&mut input, data.len(), len * 2 - 2);
+            assert_eq!(
+                names.next().unwrap().unwrap_err().limit_hit(),
+                Some(Limit::NameBytes)
+            );
+
+            // A NUL in the following property must never be consumed.
+            let mut input = Cursor::new(&data);
+            let mut names = NamesReader::new(&mut input, len * 2, usize::MAX);
+            assert_eq!(names.next().unwrap().unwrap(), text);
+            assert_eq!(input.position(), (len * 2) as u64);
+        }
+    }
+
+    #[test]
+    fn malformed_name_after_ascii_prefix() {
+        let mut data = utf16("12345678");
+        data.extend_from_slice(&[0, 0xd8, 0, 0]);
+        let mut input = Cursor::new(&data);
+        let mut names = NamesReader::new(&mut input, data.len(), usize::MAX);
+        assert!(matches!(names.next(), Some(Err(Error::Corrupted(_)))));
+        let mut input = Cursor::new(&data[..17]);
+        let mut names = NamesReader::new(&mut input, data.len(), usize::MAX);
+        assert!(matches!(names.next(), Some(Err(_))));
     }
 }
 

@@ -123,6 +123,8 @@ pub fn lzma_encoder() -> &'static str {
 pub mod hooks;
 
 mod error;
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod names;
 #[cfg(not(target_arch = "wasm32"))]
 mod ordered;
 mod positional;
