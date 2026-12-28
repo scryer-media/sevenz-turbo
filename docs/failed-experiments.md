@@ -12,6 +12,17 @@ A new failed experiment is added here in the same change that records it.
 Failed experiments in the LZMA, LZMA2, filter and checksum code itself are
 catalogued in lzma-turbo's own `docs/failed-experiments.md`.
 
+## WebAssembly file metadata
+
+In the [Chrome file-name benchmark](benchmarking.md#webassembly-file-names)
+against `36ab007`, restarting vector conversion after every non-ASCII
+character increased CJK archive creation time by 42–51% across three
+workers. Rechecking every overlapping eight-byte window cost more than
+it saved. Widening the ASCII prefix once and handing the rest to the
+UTF-16 encoder avoids that repeated work. Counting packed flag bytes with
+a separate SIMD population-count loop also gave no consistent benefit
+over the portable implementation.
+
 ## Parallel LZMA2 reader
 
 The feed rules in `docs/design-rules.md` are what is left of most of these.

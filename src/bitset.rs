@@ -5,8 +5,8 @@ use std::io::Write;
 /// A set of usize values represented as a bit vector.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct BitSet {
-    /// We use a Vec<usize> to store the bits, where each usize represents usize::BITS.
-    bits: Vec<usize>,
+    /// 7z wire order, most significant bit first. Unused low bits are zero.
+    bits: Vec<u8>,
     /// The number of bits in the set (not the number of set bits).
     bit_count: usize,
 }
@@ -25,6 +25,37 @@ impl BitSet {
         let num_blocks = Self::blocks_for_bits(bit_count);
         let bits = vec![0; num_blocks];
         Self { bits, bit_count }
+    }
+
+    pub(crate) fn read<R: std::io::Read>(reader: &mut R, size: usize) -> std::io::Result<Self> {
+        let mut set = Self::with_capacity(size);
+        reader.read_exact(&mut set.bits)?;
+        set.clear_padding();
+        Ok(set)
+    }
+
+    pub(crate) fn full(bit_count: usize) -> Self {
+        let mut set = Self {
+            bits: vec![0xff; Self::blocks_for_bits(bit_count)],
+            bit_count,
+        };
+        set.clear_padding();
+        set
+    }
+
+    fn clear_padding(&mut self) {
+        // Padding in the archive must never count as another empty stream.
+        let used = self.bit_count % 8;
+        if used != 0
+            && let Some(last) = self.bits.last_mut()
+        {
+            *last &= 0xff << (8 - used);
+        }
+    }
+
+    #[cfg(feature = "compress")]
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        &self.bits
     }
 
     /// Returns the number of set bits in this set.
@@ -83,18 +114,12 @@ impl BitSet {
 
     /// Computes how many blocks are needed to store that many bits.
     fn blocks_for_bits(bits: usize) -> usize {
-        if bits == 0 {
-            return 0;
-        }
-        (bits - 1) / usize::BITS as usize + 1
+        bits.div_ceil(8)
     }
 
     /// Computes the block index and bit index for a given bit position.
     fn bit_indices(&self, bit_pos: usize) -> (usize, usize) {
-        (
-            bit_pos / usize::BITS as usize,
-            bit_pos % usize::BITS as usize,
-        )
+        (bit_pos / 8, 7 - bit_pos % 8)
     }
 
     /// Grows the bit vector to accommodate at least `new_len` bits.
@@ -143,24 +168,7 @@ impl fmt::Debug for BitSet {
 
 #[cfg(feature = "compress")]
 pub(crate) fn write_bit_set<W: Write>(mut write: W, bs: &BitSet) -> std::io::Result<()> {
-    use crate::ByteWriter;
-
-    let mut cache = 0;
-    let mut shift = 7;
-    for i in 0..bs.bit_count {
-        let set = if bs.contains(i) { 1 } else { 0 };
-        cache |= set << shift;
-        shift -= 1;
-        if shift < 0 {
-            write.write_u8(cache)?;
-            shift = 7;
-            cache = 0;
-        }
-    }
-    if shift != 7 {
-        write.write_u8(cache)?;
-    }
-    Ok(())
+    write.write_all(&bs.bits)
 }
 
 #[cfg(test)]
@@ -228,7 +236,7 @@ mod tests {
 
         assert_eq!(buffer, vec![0b10010001, 0b10000001]);
 
-        let deserialized = read_bits_test(&mut buffer.as_slice(), 16).unwrap();
+        let deserialized = BitSet::read(&mut buffer.as_slice(), 16).unwrap();
         assert!(deserialized.contains(0));
         assert!(!deserialized.contains(1));
         assert!(!deserialized.contains(2));
@@ -243,26 +251,19 @@ mod tests {
         assert!(deserialized.contains(15));
     }
 
-    #[cfg(feature = "compress")]
-    fn read_bits_test<R: std::io::Read>(
-        reader: &mut R,
-        size: usize,
-    ) -> Result<BitSet, std::io::Error> {
-        let mut bits = BitSet::with_capacity(size);
-        let mut mask = 0u32;
-        let mut cache = 0u32;
-        for i in 0..size {
-            if mask == 0 {
-                mask = 0x80;
-                let mut buf = [0];
-                reader.read_exact(&mut buf)?;
-                cache = buf[0] as u32;
-            }
-            if (cache & mask) != 0 {
-                bits.insert(i);
-            }
-            mask >>= 1;
+    #[test]
+    fn packed_flags_stop_at_the_last_byte_and_ignore_padding() {
+        for size in 0usize..=129 {
+            let data = [0xff; 18];
+            let mut input = data.as_slice();
+            let mut flags = BitSet::read(&mut input, size).unwrap();
+            assert_eq!(input.len(), data.len() - size.div_ceil(8));
+            assert_eq!(flags.len(), size);
+            assert_eq!(flags, BitSet::full(size));
+            flags.reserve_len_exact(size + 8);
+            assert!(!flags.contains(size));
         }
-        Ok(bits)
+        let error = BitSet::read(&mut &[0x80][..], 9).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 }

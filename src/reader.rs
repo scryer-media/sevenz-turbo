@@ -2794,31 +2794,14 @@ fn read_variable_u64<R: Read>(reader: &mut R) -> io::Result<u64> {
 fn read_all_or_bits<R: Read>(header: &mut R, size: usize) -> io::Result<BitSet> {
     let all = header.read_u8()?;
     if all != 0 {
-        let mut bits = BitSet::with_capacity(size);
-        for i in 0..size {
-            bits.insert(i);
-        }
-        Ok(bits)
+        Ok(BitSet::full(size))
     } else {
         read_bits(header, size)
     }
 }
 
 fn read_bits<R: Read>(header: &mut R, size: usize) -> io::Result<BitSet> {
-    let mut bits = BitSet::with_capacity(size);
-    let mut mask = 0u32;
-    let mut cache = 0u32;
-    for i in 0..size {
-        if mask == 0 {
-            mask = 0x80;
-            cache = header.read_u8()? as u32;
-        }
-        if (cache & mask) != 0 {
-            bits.insert(i);
-        }
-        mask >>= 1;
-    }
-    Ok(bits)
+    BitSet::read(header, size)
 }
 
 struct NamesReader<'a, R: Read> {
@@ -2857,7 +2840,7 @@ impl<R: io::BufRead> Iterator for NamesReader<'_, R> {
             // Peek only within this property and allow one extra unit for the NUL.
             let limit = (self.max_name_bytes & !1).saturating_add(2);
             let len = bytes.len().min(self.max_bytes - self.read_bytes).min(limit);
-            if let Some((name, used)) = crate::names::read(&bytes[..len]) {
+            if let Some((name, used)) = crate::names::read(&bytes[..len], &mut self.cache) {
                 self.reader.consume(used);
                 self.read_bytes += used;
                 return Some(Ok(name));

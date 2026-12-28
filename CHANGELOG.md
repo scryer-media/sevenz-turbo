@@ -501,8 +501,12 @@ arm, and this crate can add a variant without a breaking release.
 ## 0.31.10 - 2026-12-27
 
 - WebAssembly builds with `simd128` read and write ASCII file names eight
-  characters at a time. Unicode names use the existing UTF-16 conversion.
+  characters at a time. They also scan Unicode names for their terminator
+  in parallel and widen complete ASCII blocks before a Unicode suffix.
   See [the browser measurements](docs/benchmarking.md#webassembly-file-names).
+- Store entry flags in 7z byte order on every platform. Read and write
+  whole flag arrays and collect empty-stream, empty-file and anti-item
+  flags together.
 
 ## 0.31.9 - 2026-12-26
 

@@ -1673,8 +1673,6 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         header.write_u8(K_FILES_INFO)?;
         write_u64(header, self.files.len() as u64)?;
         self.write_file_empty_streams(header)?;
-        self.write_file_empty_files(header)?;
-        self.write_file_anti_items(header)?;
         self.write_file_names(header)?;
         self.write_file_ctimes(header)?;
         self.write_file_atimes(header)?;
@@ -1685,82 +1683,39 @@ impl<W: Write + Seek> ArchiveWriter<W> {
     }
 
     fn write_file_empty_streams<H: Write>(&self, header: &mut H) -> std::io::Result<()> {
-        let mut has_empty = false;
-        for entry in self.files.iter() {
+        let count = self.files.iter().filter(|entry| !entry.has_stream).count();
+        if count == 0 {
+            return Ok(());
+        }
+        let mut streams = BitSet::with_capacity(self.files.len());
+        // EmptyFile and Anti have one bit per entry without a stream,
+        // including any clear bits after the last set bit.
+        let mut files = BitSet::with_capacity(count);
+        let mut anti = BitSet::with_capacity(count);
+        let mut empty = 0;
+        for (i, entry) in self.files.iter().enumerate() {
             if !entry.has_stream {
-                has_empty = true;
-                break;
-            }
-        }
-        if has_empty {
-            header.write_u8(K_EMPTY_STREAM)?;
-            let mut bitset = BitSet::with_capacity(self.files.len());
-            for (i, entry) in self.files.iter().enumerate() {
-                if !entry.has_stream {
-                    bitset.insert(i);
+                streams.insert(i);
+                if !entry.is_directory() {
+                    files.insert(empty);
                 }
-            }
-            let mut temp: Vec<u8> = Vec::with_capacity(bitset.len() / 8 + 1);
-            write_bit_set(&mut temp, &bitset)?;
-            write_u64(header, temp.len() as u64)?;
-            header.write_all(temp.as_slice())?;
-        }
-        Ok(())
-    }
-
-    fn empty_stream_count(&self) -> usize {
-        self.files.iter().filter(|entry| !entry.has_stream).count()
-    }
-
-    fn write_file_empty_files<H: Write>(&self, header: &mut H) -> std::io::Result<()> {
-        let mut has_empty = false;
-        let mut empty_stream_counter = 0;
-        // Readers take one bit per entry without a stream, so the vector spans all of them
-        // even when the trailing bits are clear.
-        let mut bitset = BitSet::with_capacity(self.empty_stream_count());
-        for entry in self.files.iter() {
-            if !entry.has_stream {
-                let is_dir = entry.is_directory();
-                has_empty |= !is_dir;
-                if !is_dir {
-                    bitset.insert(empty_stream_counter);
+                if entry.is_anti_item() {
+                    anti.insert(empty);
                 }
-                empty_stream_counter += 1;
+                empty += 1;
             }
         }
-        if has_empty {
-            header.write_u8(K_EMPTY_FILE)?;
-
-            let mut temp: Vec<u8> = Vec::with_capacity(bitset.len() / 8 + 1);
-            write_bit_set(&mut temp, &bitset)?;
-            write_u64(header, temp.len() as u64)?;
-            header.write_all(&temp)?;
-        }
-        Ok(())
-    }
-
-    fn write_file_anti_items<H: Write>(&self, header: &mut H) -> std::io::Result<()> {
-        let mut has_anti = false;
-        let mut counter = 0;
-        // One bit per entry without a stream, as for `kEmptyFile`.
-        let mut bitset = BitSet::with_capacity(self.empty_stream_count());
-        for entry in self.files.iter() {
-            if !entry.has_stream {
-                let is_anti = entry.is_anti_item();
-                has_anti |= is_anti;
-                if is_anti {
-                    bitset.insert(counter);
-                }
-                counter += 1;
+        for (property, set) in [
+            (K_EMPTY_STREAM, streams),
+            (K_EMPTY_FILE, files),
+            (K_ANTI, anti),
+        ] {
+            let bytes = set.as_bytes();
+            if bytes.iter().any(|&byte| byte != 0) {
+                header.write_u8(property)?;
+                write_u64(header, bytes.len() as u64)?;
+                header.write_all(bytes)?;
             }
-        }
-        if has_anti {
-            header.write_u8(K_ANTI)?;
-
-            let mut temp: Vec<u8> = Vec::with_capacity(bitset.len() / 8 + 1);
-            write_bit_set(&mut temp, &bitset)?;
-            write_u64(header, temp.len() as u64)?;
-            header.write_all(temp.as_slice())?;
         }
         Ok(())
     }
@@ -1771,11 +1726,10 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let out = &mut temp;
         out.write_u8(0)?;
         for file in self.files.iter() {
+            let name = file.name();
             #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-            if crate::names::write(file.name(), out) {
-                continue;
-            }
-            for c in file.name().encode_utf16() {
+            let name = crate::names::write_prefix(name, out);
+            for c in name.encode_utf16() {
                 let buf = c.to_le_bytes();
                 out.write_all(&buf)?;
             }

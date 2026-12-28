@@ -471,37 +471,47 @@ reader falls back to the single-threaded path when a folder has one chunk.
 ## WebAssembly file names
 
 On 2026-12-27, Chrome for Testing 151.0.7922.34 on an Apple M5 Max ran
-0.31.9 (`f54b19b`) and the 0.31.10 name changes with the same locked
-dependencies. Both used Rust 1.97.1 in release mode for
-`wasm32-unknown-emscripten` with `+simd128`, default features off and
-`compress,native-crypto,aes256` on.
+0.31.9 (`f54b19b`), the initial ASCII acceleration (`36ab007`) and the
+combined 0.31.10 changes with the same locked dependencies. All three used
+Rust 1.97.1 in release mode for `wasm32-unknown-emscripten` with `+simd128`,
+default features off and `compress,native-crypto,aes256` on.
 
 The input was empty files with six-digit indices. Listing opens the archive
 and copies every name to a UTF-8 buffer. Creation takes newline-delimited
-UTF-8, adds all the entries and finishes the archive in memory. A worker
-compared all names and complete archive bytes before timing. Five fresh
-workers alternated module load order. Each warmed up for five pairs and
-measured eleven interleaved pairs in alternating order. These are median
-milliseconds per operation over 55 pairs, timed in batches of five except
-for compressed-header creation, timed individually.
+UTF-8, adds all the entries and finishes the archive in memory. Each worker
+compared all names and complete archive bytes before timing. Six fresh
+workers alternated module load order. After five warmups each worker ran
+the three builds in all six possible orders twice. The table shows median
+milliseconds per operation over 72 samples per build, timed in batches of
+five except for compressed-header creation, timed individually.
 
-| Names | List 0.31.9 | List 0.31.10 | Create 0.31.9 | Create 0.31.10 |
-| --- | ---: | ---: | ---: | ---: |
-| Short ASCII | 0.74 | 0.52 | 0.58 | 0.54 |
-| Package paths | 2.18 | 0.78 | 1.42 | 1.08 |
-| Long ASCII | 5.00 | 1.32 | 2.96 | 2.08 |
-| One Unicode prefix in eight | 2.38 | 1.00 | 1.46 | 1.14 |
-| All Unicode | 1.40 | 1.36 | 1.22 | 1.24 |
-| Package paths, compressed header | 0.78 | 0.42 | 8.00 | 8.00 |
+| Names | List 0.31.9 | List initial | List final | Create 0.31.9 | Create initial | Create final |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short ASCII | 0.80 | 0.58 | 0.50 | 0.64 | 0.58 | 0.50 |
+| Package paths | 2.60 | 0.86 | 0.78 | 1.52 | 1.16 | 1.08 |
+| Long ASCII | 5.91 | 1.49 | 1.40 | 3.26 | 2.26 | 2.22 |
+| One Unicode prefix in eight | 2.88 | 1.10 | 0.94 | 1.72 | 1.32 | 1.24 |
+| Unicode prefix | 1.71 | 1.69 | 1.23 | 1.50 | 1.46 | 1.39 |
+| Unicode suffix | 3.10 | 3.15 | 2.09 | 1.86 | 1.90 | 1.50 |
+| CJK | 2.20 | 2.11 | 1.64 | 2.00 | 1.98 | 1.89 |
+| Accented Latin | 2.33 | 2.20 | 1.55 | 1.75 | 1.77 | 1.69 |
+| Emoji | 1.83 | 1.68 | 1.24 | 1.52 | 1.52 | 1.45 |
+| Package paths, compressed header | 0.94 | 0.48 | 0.46 | 9.20 | 9.20 | 9.15 |
 
-The first five rows store a header for 16,384 entries. The last uses the
+The first nine rows store a header for 16,384 entries. The last uses the
 default compressed header with 4,096 entries. Package paths follow
 `packages/core/src/graphics/000000/test/manifest.json`. Short paths use
 `r/000000.rs`. Long paths repeat `assets/samples/release/components/`
-three times before `000000/images/thumbnail@2x.png`. Unicode prefixes
-include multibyte characters and a surrogate pair. The all-Unicode writer
-uses the regular encoder and took 0.02 ms longer in this run. These figures
-isolate metadata work and say nothing about file payload throughput.
+three times before `000000/images/thumbnail@2x.png`. The Unicode prefix
+case uses `資料/🚀/café/日本語/000000.png`. The suffix case ends a package
+path with `naïve🚀.json`.
+
+The initial Unicode writer took 0.02 ms longer than 0.31.9 in an earlier
+55-pair run. After packing entry flags directly, widening ASCII prefixes
+and removing the per-name reservation, creation with a Unicode prefix
+beat 0.31.9 in 71 of 72 comparisons and the initial change in 69 of 72.
+Compressed-header creation stayed close across all three builds. These
+figures isolate metadata work and say nothing about file payload throughput.
 
 ## Differential extraction
 
