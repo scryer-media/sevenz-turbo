@@ -12,7 +12,7 @@
 //! decode-bench op list   --archive A [--password P]
 //! decode-bench op decode --archive A [--threads N] [--password P]
 //!                        [--memory-limit BYTES] [--no-verify] [--stream]
-//!                        [--adaptive [--poll-ms MS]]
+//!                        [--read] [--adaptive [--poll-ms MS]]
 //!                        [--engine turbo|upstream] [--digest] [--ledger]
 //! decode-bench op decode --unordered [--copy|--coded-only] --archive A
 //!                        [--threads N] [--password P] [--memory-limit BYTES]
@@ -37,6 +37,11 @@
 //! `7zz t` does: the timed rows are run without `--digest`. The harness asks
 //! for the order-sensitive digest of the output in a separate, untimed run,
 //! to hold every engine to the same bytes.
+//!
+//! The decoder's own output is what a decode is handed. `--read` takes each
+//! entry through `Read::read` instead, into one 1 MiB buffer used for all of
+//! them, as a consumer that reads its entries does; the options and the JSON
+//! are otherwise the same.
 //!
 //! An extract writes the archive's files under `--out` with
 //! `ArchiveReader::extract_to`, so unlike a decode it measures the writes too.
@@ -202,6 +207,9 @@ impl Seek for UpstreamInput {
     }
 }
 
+/// The buffer `op decode --read` reads every entry into.
+const READ_LEN: usize = 1 << 20;
+
 const USAGE: &str = "usage: decode-bench op version|list|decode|extract|encode|tree [options]";
 
 #[derive(Default)]
@@ -214,6 +222,8 @@ struct Opts {
     memory_limit: Option<u64>,
     no_verify: bool,
     stream: bool,
+    /// Entries are read into a buffer and not handed over.
+    read: bool,
     adaptive: bool,
     poll_ms: u64,
     digest: bool,
@@ -357,6 +367,7 @@ fn parse(kind: &str, args: &[String]) -> Opts {
             }
             "--no-verify" => opts.no_verify = true,
             "--stream" => opts.stream = true,
+            "--read" => opts.read = true,
             "--adaptive" => opts.adaptive = true,
             "--poll-ms" => {
                 opts.poll_ms = value()
@@ -408,6 +419,9 @@ fn parse(kind: &str, args: &[String]) -> Opts {
         usage(
             "extract takes --memory-limit, --no-verify and --digest with --unordered or --folders only",
         );
+    }
+    if opts.read && (kind != "decode" || opts.walks() || opts.engine == "upstream") {
+        usage("--read goes with the ordered decode of --engine turbo");
     }
     if opts.copy && !opts.unordered {
         usage("--copy goes with --unordered");
@@ -785,6 +799,8 @@ impl Drop for Governor {
 }
 
 fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
+    use std::io::Write as _;
+
     let path = archive_path(opts);
     let file = File::open(path).map_err(|e| e.to_string())?;
     let started = Instant::now();
@@ -824,7 +840,8 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
 
     // The entries are written to the sink from the decoder's own output, as
     // 7-Zip writes from its block buffer: there is no buffer here to read
-    // them into.
+    // them into, except under `--read`.
+    let mut read_buf = vec![0; if opts.read { READ_LEN } else { 0 }];
     let mut sink = DirectSink {
         out: Output::new(opts.digest),
         handle: &handle,
@@ -844,7 +861,19 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
         if !entry.is_directory() {
             entries += 1;
             sink.entry = file_index.map(|_| Sink::default());
-            rd.write_rest(&mut sink)?;
+            if opts.read {
+                loop {
+                    let n = match rd.read(&mut read_buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    sink.write_all(&read_buf[..n])?;
+                }
+            } else {
+                rd.write_rest(&mut sink)?;
+            }
             if let (Some(file_index), Some(bytes)) = (file_index, sink.entry.take()) {
                 digest_entries = digest_entries.wrapping_add(keyed_digest(file_index, bytes));
             }
@@ -928,6 +957,9 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
     if let Some(widest) = widest {
         fields.push(("adaptive", Json::Bool(true)));
         fields.push(("widest_threads", Json::Int(u64::from(widest))));
+    }
+    if opts.read {
+        fields.push(("read", Json::Bool(true)));
     }
     if opts.stream {
         fields.push(("stream", Json::Bool(true)));
@@ -2443,6 +2475,82 @@ mod tests {
     impl Drop for Scratch {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// `--read` gives the bytes the hand-over gives, for entries shorter and
+    /// longer than its buffer and folders with and without a filter.
+    #[test]
+    fn a_decode_that_reads_gives_the_same_bytes() {
+        use sevenz_turbo::{
+            ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod,
+            encoder_options::{DeltaOptions, Lzma2Options},
+        };
+
+        let scratch = Scratch::new("read");
+        let path = scratch.0.join("a.7z");
+        let lzma2 = || EncoderConfiguration::from(Lzma2Options::from_level(1));
+        let mut writer = ArchiveWriter::create(&path).unwrap();
+        let mut total = 0;
+        for (index, methods) in [
+            vec![EncoderConfiguration::new(EncoderMethod::COPY)],
+            vec![lzma2()],
+            vec![
+                EncoderConfiguration::new(EncoderMethod::BCJ_X86_FILTER),
+                lzma2(),
+            ],
+            vec![
+                EncoderConfiguration::new(EncoderMethod::BCJ_ARM64_FILTER),
+                lzma2(),
+            ],
+            vec![DeltaOptions::from_distance(4).into(), lzma2()],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writer.set_content_methods(methods);
+            for len in [70_001, 2_500_003] {
+                let data: Vec<u8> = (0..len)
+                    .map(|i| if i % 5 == 0 { 0xE8 } else { (i / 7) as u8 })
+                    .collect();
+                total += len;
+                writer
+                    .push_archive_entry(
+                        ArchiveEntry::new_file(&format!("{index}/{len}")),
+                        Some(data.as_slice()),
+                    )
+                    .unwrap();
+            }
+        }
+        writer.finish().unwrap();
+
+        let text = |fields: &super::Fields, key: &str| {
+            fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| match value {
+                    super::Json::Str(text) => text.clone(),
+                    super::Json::Int(n) => n.to_string(),
+                    _ => panic!("{key}"),
+                })
+        };
+        for (threads, stream) in [(1, false), (4, false), (1, true)] {
+            let run = |read| {
+                super::decode_turbo(&Opts {
+                    archive: Some(path.clone()),
+                    digest: true,
+                    threads,
+                    stream,
+                    read,
+                    ..Opts::default()
+                })
+                .unwrap()
+            };
+            let (handed, read) = (run(false), run(true));
+            assert_eq!(text(&read, "bytes_out"), Some(total.to_string()));
+            for key in ["entries", "bytes_out", "digest", "digest_entries"] {
+                assert_eq!(text(&read, key), text(&handed, key), "{key}");
+            }
         }
     }
 
