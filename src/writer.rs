@@ -3022,25 +3022,30 @@ mod block_source_tests {
     }
 
     /// Chains that end in each kind of coder a block may be read by, with
-    /// whether a block of `size` bytes is.
-    fn chains(size: u64) -> Vec<(Vec<EncoderConfiguration>, bool)> {
+    /// whether a block of `size` bytes is. `skip` is
+    /// [`Lzma2Options::set_skip_incompressible`].
+    fn chains(size: u64, skip: bool) -> Vec<(Vec<EncoderConfiguration>, bool)> {
+        let lzma2 = |mut options: Lzma2Options| -> EncoderConfiguration {
+            options.set_skip_incompressible(skip);
+            options.into()
+        };
         let fits = Lzma2Options::from_level_mt(3, 4, size);
         let cut = Lzma2Options::from_level_mt(1, 4, size / 4);
         #[cfg_attr(not(feature = "aes256"), allow(unused_mut))]
         let mut chains = vec![
-            (vec![Lzma2Options::from_level(1).into()], true),
-            (vec![Lzma2Options::from_level(3).into()], true),
-            (vec![Lzma2Options::from_level(5).into()], true),
+            (vec![lzma2(Lzma2Options::from_level(1))], true),
+            (vec![lzma2(Lzma2Options::from_level(3))], true),
+            (vec![lzma2(Lzma2Options::from_level(5))], true),
             (vec![LzmaOptions::from_level(3).into()], true),
-            (vec![fits.into()], true),
-            (vec![cut.into()], false),
+            (vec![lzma2(fits)], true),
+            (vec![lzma2(cut)], false),
             (vec![EncoderMethod::COPY.into()], false),
         ];
         #[cfg(feature = "aes256")]
         chains.push((
             vec![
                 crate::encoder_options::AesEncoderOptions::new(Password::new("block")).into(),
-                Lzma2Options::from_level(3).into(),
+                lzma2(Lzma2Options::from_level(3)),
             ],
             true,
         ));
@@ -3343,53 +3348,73 @@ mod block_source_tests {
 
     /// A block whose coder reads its sources is the block the same coder
     /// makes of them when they are written into it, and reads back.
+    ///
+    /// Built unthreaded, an encoder that is written into judges a chunk by
+    /// what its queue holds, and so can skip other incompressible chunks than
+    /// one that reads: there the packed bytes are the same only without the
+    /// skip.
     #[test]
     fn a_block_is_the_same_read_or_written_into_its_chain() {
         let bytes = data((5 << 19) + 77);
+        for skip in [true, false] {
+            let same_packed = !(skip && cfg!(sevenz_turbo_unthreaded));
+            for (chain, (methods, pulls)) in
+                chains(bytes.len() as u64, skip).into_iter().enumerate()
+            {
+                for declared in [false, true] {
+                    let what = format!("chain {chain}, skip {skip}, declared {declared}");
+                    check_read_or_written(&bytes, &methods, pulls, declared, same_packed, &what);
+                }
+            }
+        }
+    }
+
+    fn check_read_or_written(
+        bytes: &[u8],
+        methods: &[EncoderConfiguration],
+        pulls: bool,
+        declared: bool,
+        same_packed: bool,
+        what: &str,
+    ) {
         let parts = [
             &bytes[..100_003],
             &bytes[100_003..100_004],
             &bytes[100_004..],
         ];
-        for (chain, (methods, pulls)) in chains(bytes.len() as u64).into_iter().enumerate() {
-            let encrypted = methods.len() > 1;
-            let methods = Arc::new(methods);
-            for declared in [false, true] {
-                let what = format!("chain {chain}, declared {declared}");
-                if declared {
-                    let sized = sized_methods(&methods, Some(bytes.len() as u64));
-                    let plan = encoder::FolderCoder::plan(sized.last().unwrap()).unwrap();
-                    assert_eq!(plan.is_some(), pulls, "{what}");
-                }
-                let (packed, sizes, crc) = pushed(&methods, &parts, declared);
-                let sources = parts.iter().map(|part| SourceReader::new(*part)).collect();
-                let block = prepare_block_with_iv(
-                    Arc::clone(&methods),
-                    entries(&parts, declared),
-                    sources,
-                    IV,
-                )
+        let encrypted = methods.len() > 1;
+        let methods = Arc::new(methods.to_vec());
+        if declared {
+            let sized = sized_methods(&methods, Some(bytes.len() as u64));
+            let plan = encoder::FolderCoder::plan(sized.last().unwrap()).unwrap();
+            assert_eq!(plan.is_some(), pulls, "{what}");
+        }
+        let (packed, sizes, crc) = pushed(&methods, &parts, declared);
+        let sources = parts.iter().map(|part| SourceReader::new(*part)).collect();
+        let block =
+            prepare_block_with_iv(Arc::clone(&methods), entries(&parts, declared), sources, IV)
                 .unwrap();
-                assert!(block.compressed == packed, "{what}: packed bytes differ");
-                assert_eq!(block.compressed_crc, crc32_of(&packed), "{what}");
-                assert_eq!(block.sizes, sizes, "{what}");
-                assert_eq!(block.crc, crc, "{what}");
-                assert_eq!(block.crc, crc32_of(&bytes), "{what}");
+        if same_packed {
+            assert!(block.compressed == packed, "{what}: packed bytes differ");
+            assert_eq!(block.sizes, sizes, "{what}");
+        }
+        assert_eq!(block.compressed_crc, crc32_of(&block.compressed), "{what}");
+        assert_eq!(block.sizes.last(), sizes.last(), "{what}");
+        assert_eq!(block.crc, crc, "{what}");
+        assert_eq!(block.crc, crc32_of(bytes), "{what}");
 
-                let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
-                writer.push_prepared_block(block).unwrap();
-                let archive = Cursor::new(writer.finish().unwrap().into_inner());
-                let password = if encrypted {
-                    Password::new("block")
-                } else {
-                    Password::empty()
-                };
-                let mut reader = ArchiveReader::new(archive, password).unwrap();
-                for (i, part) in parts.iter().enumerate() {
-                    let read = reader.read_file(&format!("member-{i}")).unwrap();
-                    assert!(read == *part, "{what}: member {i}");
-                }
-            }
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.push_prepared_block(block).unwrap();
+        let archive = Cursor::new(writer.finish().unwrap().into_inner());
+        let password = if encrypted {
+            Password::new("block")
+        } else {
+            Password::empty()
+        };
+        let mut reader = ArchiveReader::new(archive, password).unwrap();
+        for (i, part) in parts.iter().enumerate() {
+            let read = reader.read_file(&format!("member-{i}")).unwrap();
+            assert!(read == *part, "{what}: member {i}");
         }
     }
 

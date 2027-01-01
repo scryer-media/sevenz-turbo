@@ -974,7 +974,10 @@ mod tests {
                     let rings: Vec<bool> = (0..reader.archive.blocks.len())
                         .map(|block| reader.ring_folder(block).is_some())
                         .collect();
-                    assert_eq!(rings, [true, false, true, false, false]);
+                    // Built unthreaded, the writer makes one solid LZMA2
+                    // stream, which has one run and nothing to share.
+                    let runs = !cfg!(sevenz_turbo_unthreaded);
+                    assert_eq!(rings, [runs, false, runs, false, false]);
                 }
                 assert_same(&mut reader, &format!("threads={threads} limit={limit}"));
             }
