@@ -6,6 +6,7 @@ use lz4_flex::frame::FrameDecoder;
 #[cfg(feature = "compress")]
 use lz4_flex::frame::{FrameEncoder, FrameInfo};
 
+use super::{Opening, fill};
 #[cfg(feature = "compress")]
 use crate::ByteWriter;
 use crate::{ByteReader, Error};
@@ -16,17 +17,24 @@ const SKIPPABLE_FRAME_MAGIC: u32 = 0x184D2A50;
 /// Custom decoder to support the custom format first implemented by zstdmt, which allows to have
 /// optional skippable frames.
 pub(crate) struct Lz4Decoder<R: Read> {
-    inner: Option<FrameDecoder<InnerReader<R>>>,
+    inner: Opening<R, FrameDecoder<InnerReader<R>>>,
 }
 
 impl<R: Read> Lz4Decoder<R> {
-    pub(crate) fn new(mut input: R) -> Result<Self, Error> {
+    /// Reads nothing: the frame header is read, and an invalid one reported,
+    /// by the first read.
+    pub(crate) fn new(input: R) -> Result<Self, Error> {
+        Ok(Lz4Decoder {
+            inner: Opening::Input(input),
+        })
+    }
+
+    fn open(mut input: R) -> Result<FrameDecoder<InnerReader<R>>, Error> {
         let mut header = [0u8; 12];
-        let header_read = match Read::read(&mut input, &mut header) {
-            Ok(n) if n >= 4 => n,
-            Ok(_) => return Err(Error::corrupted("Input too short")),
-            Err(e) => return Err(e.into()),
-        };
+        let header_read = fill(&mut input, &mut header)?;
+        if header_read < 4 {
+            return Err(Error::corrupted("Input too short"));
+        }
 
         let magic_value = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
 
@@ -44,17 +52,16 @@ impl<R: Read> Lz4Decoder<R> {
             InnerReader::new_standard(input, header[..header_read].to_vec())
         };
 
-        let decoder = FrameDecoder::new(inner_reader);
-
-        Ok(Lz4Decoder {
-            inner: Some(decoder),
-        })
+        Ok(FrameDecoder::new(inner_reader))
     }
 }
 
 impl<R: Read> Read for Lz4Decoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(inner) = &mut self.inner {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(inner) = self.inner.decoder(Self::open)? {
             match inner.read(buf) {
                 Ok(0) => {
                     let inner_reader = inner.get_mut();
@@ -63,10 +70,10 @@ impl<R: Read> Read for Lz4Decoder<R> {
                         let reader = std::mem::replace(inner_reader, InnerReader::empty());
                         let mut deencoder = FrameDecoder::new(reader);
                         let result = deencoder.read(buf);
-                        self.inner = Some(deencoder);
+                        self.inner = Opening::Decoding(deencoder);
                         result
                     } else {
-                        self.inner = None;
+                        self.inner = Opening::Ended;
                         Ok(0)
                     }
                 }

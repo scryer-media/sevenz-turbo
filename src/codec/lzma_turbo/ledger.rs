@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use super::{Lzma2Handle, Lzma2MtReader};
+use super::{Lzma2Handle, Lzma2MtReader, Piece};
 
 /// Waves recorded one by one. A decode with more of them counts the rest in
 /// [`Lzma2Ledger::wave_count`] only.
@@ -388,7 +388,7 @@ impl<R: Read> Lzma2MtReader<R> {
             workers: self.decoder.spawned_threads() as u64,
             held: self.decoder.held_bytes(),
             queue: self.held as u64,
-            queue_capacity: self.segs.iter().map(Vec::capacity).sum::<usize>() as u64,
+            queue_capacity: self.segs.iter().map(Piece::capacity).sum::<usize>() as u64,
             spill: spill as u64,
             claimed: self.decoder.runs_claimed(),
             delivered: self.runs_delivered,

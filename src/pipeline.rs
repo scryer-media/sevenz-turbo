@@ -29,7 +29,7 @@ use std::io::{self, Read};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
-use std::thread::JoinHandle;
+use std::thread::{JoinHandle, ThreadId};
 
 use crate::archive::EncoderMethod;
 use crate::block::Block;
@@ -439,6 +439,8 @@ struct State {
 struct Shared {
     state: Mutex<State>,
     changed: Condvar,
+    /// The thread that assembles the chain and feeds its pack streams.
+    caller: ThreadId,
 }
 
 impl Shared {
@@ -545,6 +547,15 @@ impl Read for StageInput {
                         return Ok(0);
                     }
                     break;
+                }
+                // The caller's thread is the one that fills the pipes, so it
+                // would wait here for itself. A coder that reads its input
+                // while it is being built does that; no coder may.
+                if std::thread::current().id() == self.shared.caller {
+                    return Err(Error::internal(
+                        "a coder stage was read on the thread that feeds it",
+                    )
+                    .into_io());
                 }
                 state = self.shared.wait(state);
             }
@@ -698,6 +709,7 @@ impl<'r> Pipeline<'r> {
                         generation: 0,
                     }),
                     changed: Condvar::new(),
+                    caller: std::thread::current().id(),
                 }),
                 feeds: RefCell::new(Vec::new()),
                 workers: RefCell::new(Vec::new()),
@@ -842,6 +854,98 @@ impl<'r> Pipeline<'r> {
     fn spawn(&mut self, coder: Box<dyn Read + Send>) -> io::Result<Stage<'r>> {
         let thread = self.reserve()?;
         Ok(self.start(thread, coder))
+    }
+}
+
+/// A coder another coder reads, held to the output size its header declares.
+///
+/// A coder's own output is counted by whoever reads the block, but what one
+/// coder makes for the next is seen by nobody: unchecked, a coder that
+/// decodes far past its declared size under one that discards its input (a
+/// zstd skippable frame) does work no limit knows of. Output past the
+/// declared size fails the read that finds it.
+///
+/// The cost is a comparison and a subtraction a call, none per byte, and the
+/// one read past the end that a reader looking for the end makes anyway.
+pub(crate) struct DeclaredOutput<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> DeclaredOutput<R> {
+    pub(crate) fn new(inner: R, declared: u64) -> Self {
+        Self {
+            inner,
+            left: declared,
+        }
+    }
+
+    /// The end of the stream, if that is where the declared size leaves it.
+    fn end(&mut self) -> io::Result<usize> {
+        match self.inner.read(&mut [0u8; 1])? {
+            0 => Ok(0),
+            _ => Err(Error::corrupted("a coder's output runs past its declared size").into_io()),
+        }
+    }
+
+    /// `max` held to what is left.
+    fn within(&self, max: usize) -> usize {
+        usize::try_from(self.left).map_or(max, |left| max.min(left))
+    }
+}
+
+impl<R: Read> Read for DeclaredOutput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let max = self.within(buf.len());
+        if max == 0 {
+            return self.end();
+        }
+        let size = self.inner.read(&mut buf[..max])?;
+        self.left = self.left.saturating_sub(size as u64);
+        Ok(size)
+    }
+}
+
+impl<R: DecodeRead> DecodeRead for DeclaredOutput<R> {
+    fn supports_borrowed(&self) -> bool {
+        self.inner.supports_borrowed()
+    }
+
+    fn read_borrowed(
+        &mut self,
+        max: usize,
+        sink: &mut dyn FnMut(&[u8]) -> io::Result<()>,
+    ) -> Option<io::Result<usize>> {
+        if max == 0 {
+            return Some(Ok(0));
+        }
+        let max = self.within(max);
+        if max == 0 {
+            return self.inner.supports_borrowed().then(|| self.end());
+        }
+        let left = &mut self.left;
+        self.inner.read_borrowed(max, &mut |bytes| {
+            *left = left.saturating_sub(bytes.len() as u64);
+            sink(bytes)
+        })
+    }
+
+    fn push(&mut self, max: usize, sink: &mut dyn FnMut(&[u8])) -> Option<io::Result<usize>> {
+        if max == 0 {
+            return Some(Ok(0));
+        }
+        let max = self.within(max);
+        if max == 0 {
+            return Some(self.end());
+        }
+        let size = self.inner.push(max, sink)?;
+        if let Ok(size) = size {
+            self.left = self.left.saturating_sub(size as u64);
+        }
+        Some(size)
     }
 }
 
@@ -997,6 +1101,12 @@ impl<'r> Chain<'r> {
     ) -> Result<Stage<'r>, Error> {
         let coder = &block.coders[index];
         let len = block.get_unpack_size_at_index(index);
+        // The block's own output is held to its size by the block's reader;
+        // every other coder's is held here.
+        let feeds_a_coder = block
+            .bind_pairs()
+            .iter()
+            .any(|pair| pair.out_index == index as u64);
         if coder.encoder_method_id() == EncoderMethod::ID_COPY
             && opts.limits.memory_limit_bytes != u64::MAX
         {
@@ -1006,13 +1116,21 @@ impl<'r> Chain<'r> {
             // behind a second COPY buffer. A leaf uses the same charged
             // pack buffer as the ordinary construction below. Declared
             // lengths and CRCs remain checked by the enclosing readers.
-            return Ok(match input {
+            let stage = match input {
                 Stage::Leaf(source) => Stage::Here(Box::new(BufferedInput(
                     io::BufReader::with_capacity(INPUT_BUF_SIZE, source),
                 ))),
                 Stage::OwnedLeaf(source) => Stage::Here(Box::new(BufferedInput(
                     io::BufReader::with_capacity(INPUT_BUF_SIZE, source),
                 ))),
+                stage => stage,
+            };
+            return Ok(match stage {
+                Stage::Here(source) if feeds_a_coder => {
+                    Stage::Here(Box::new(DeclaredOutput::new(source, len)))
+                }
+                // A stage on a thread of its own was held to its own size
+                // before it started.
                 stage => stage,
             });
         }
@@ -1042,7 +1160,12 @@ impl<'r> Chain<'r> {
                 Ok(thread) => {
                     let input = self.pipeline.there(input)?;
                     let decoder = add_decoder(input, len, coder, password, opts)?;
-                    return Ok(self.pipeline.start(thread, Box::new(decoder)));
+                    let decoder: Box<dyn Read + Send> = if feeds_a_coder {
+                        Box::new(DeclaredOutput::new(decoder, len))
+                    } else {
+                        Box::new(decoder)
+                    };
+                    return Ok(self.pipeline.start(thread, decoder));
                 }
                 // No thread to be had. This coder and every one after it is
                 // built on the caller's thread, reading the stages already
@@ -1059,9 +1182,12 @@ impl<'r> Chain<'r> {
             }
             stage => self.pipeline.here(stage),
         };
-        Ok(Stage::Here(Box::new(add_decoder(
-            input, len, coder, password, opts,
-        )?)))
+        let decoder = add_decoder(input, len, coder, password, opts)?;
+        Ok(Stage::Here(if feeds_a_coder {
+            Box::new(DeclaredOutput::new(decoder, len))
+        } else {
+            Box::new(decoder)
+        }))
     }
 }
 
@@ -1522,6 +1648,267 @@ mod tests {
             offload_plan(&bcj2(EncoderMethod::ID_LZMA2, 64 * MIB, MIB / 4), 8),
             0
         );
+    }
+
+    /// A source that counts the bytes read from it and the reads made.
+    struct Counting<R> {
+        inner: R,
+        bytes: Arc<std::sync::atomic::AtomicUsize>,
+        reads: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl<R> Counting<R> {
+        fn new(inner: R) -> Self {
+            Self {
+                inner,
+                bytes: Arc::default(),
+                reads: Arc::default(),
+            }
+        }
+    }
+
+    impl<R: Read> Read for Counting<R> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            use std::sync::atomic::Ordering;
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let n = self.inner.read(out)?;
+            self.bytes.fetch_add(n, Ordering::SeqCst);
+            Ok(n)
+        }
+    }
+
+    /// Reads a two-coder chain over `packed`, the lower coder on a thread of
+    /// its own if `offload`.
+    fn read_chain(
+        block: &Block,
+        packed: Box<dyn Read>,
+        offload: bool,
+        limits: &crate::ArchiveLimits,
+    ) -> (Vec<u8>, io::Result<()>) {
+        let opts = DecodeOptions::header(limits);
+        let mut chain = Chain {
+            pipeline: Pipeline::default(),
+            offload: if offload { 0b10 } else { 0 },
+            parallel_lzma2: None,
+            parallel_bzip2: None,
+        };
+        let password = Password::empty();
+        let mut out = Vec::new();
+        let build = || {
+            let lower = chain.add(block, Stage::Leaf(packed), 1, &password, &opts)?;
+            let top = chain.add(block, lower, 0, &password, &opts)?;
+            Ok::<_, Error>(chain.pipeline.top(top))
+        };
+        let read = match build() {
+            Ok(mut top) => top.read_to_end(&mut out).map(|_| ()),
+            Err(error) => Err(error.into_io()),
+        };
+        (out, read)
+    }
+
+    /// `data` as an LZMA2 stream of stored chunks.
+    fn stored_lzma2(data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (i, chunk) in data.chunks(1 << 16).enumerate() {
+            out.push(if i == 0 { 1 } else { 2 });
+            out.extend_from_slice(&u16::try_from(chunk.len() - 1).unwrap().to_be_bytes());
+            out.extend_from_slice(chunk);
+        }
+        out.push(0);
+        out
+    }
+
+    /// LZMA2 (coder 1) declaring `middle` bytes, under `top` (coder 0)
+    /// declaring `len`.
+    fn over_lzma2(top: &[u8], len: u64, middle: u64) -> Block {
+        let mut block = aes_under(top, len, middle);
+        let mut lzma2 = coder(EncoderMethod::ID_LZMA2, 1);
+        lzma2.set_properties(vec![16].into());
+        block.coders[1] = lzma2;
+        block
+    }
+
+    /// An LZMA2 coder whose output runs past its declared size fails the
+    /// coder above it at once, instead of decoding on into a zstd frame that
+    /// is skipped and never seen.
+    #[cfg(any(feature = "zstd", feature = "mzstd"))]
+    #[test]
+    fn a_coder_may_not_make_more_than_it_declares_for_the_next() {
+        use std::sync::atomic::Ordering;
+        let skipped = 8usize << 20;
+        let mut middle = 0x184D_2A50u32.to_le_bytes().to_vec();
+        middle.extend_from_slice(&u32::try_from(skipped).unwrap().to_le_bytes());
+        middle.resize(middle.len() + skipped, 0);
+        // One raw block of two bytes.
+        middle.extend_from_slice(&[
+            0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x02, 0x11, 0x00, 0x00, 0x01, 0x00,
+        ]);
+        let packed = stored_lzma2(&middle);
+        for limits in [
+            crate::ArchiveLimits::default(),
+            crate::ArchiveLimits::memory(1 << 30),
+        ] {
+            for offload in [false, true] {
+                let honest = over_lzma2(EncoderMethod::ID_ZSTD, 2, middle.len() as u64);
+                let source = Box::new(io::Cursor::new(packed.clone()));
+                let (out, read) = read_chain(&honest, source, offload, &limits);
+                read.unwrap();
+                assert_eq!(out, [1, 0]);
+
+                let hostile = over_lzma2(EncoderMethod::ID_ZSTD, 2, 1);
+                let source = Counting::new(io::Cursor::new(packed.clone()));
+                let taken = Arc::clone(&source.bytes);
+                let (out, read) = read_chain(&hostile, Box::new(source), offload, &limits);
+                let error = read.unwrap_err();
+                assert!(out.is_empty());
+                assert!(
+                    format!("{error:?}").contains("past its declared size"),
+                    "{error:?}"
+                );
+                // What the pipes and buffers read ahead, and no more.
+                assert!(taken.load(Ordering::SeqCst) <= 2 * PIPE_BYTES);
+            }
+        }
+    }
+
+    /// The same under a COPY coder, which a finite limit passes its input
+    /// straight through.
+    #[test]
+    fn a_coder_under_copy_is_held_to_its_declared_size() {
+        let plain = data(100_000);
+        let packed = stored_lzma2(&plain);
+        for limits in [
+            crate::ArchiveLimits::default(),
+            crate::ArchiveLimits::memory(1 << 30),
+        ] {
+            for offload in [false, true] {
+                for (middle, whole) in [(plain.len(), true), (plain.len() - 1, false)] {
+                    let block =
+                        over_lzma2(EncoderMethod::ID_COPY, plain.len() as u64, middle as u64);
+                    let source = Box::new(io::Cursor::new(packed.clone()));
+                    let (out, read) = read_chain(&block, source, offload, &limits);
+                    assert!(out == plain[..middle]);
+                    assert_eq!(read.is_ok(), whole, "{read:?}");
+                }
+            }
+        }
+    }
+
+    /// Building a coder reads none of its input, whatever the coder: the
+    /// thread that builds it may be the one that has to feed it.
+    #[test]
+    fn no_coder_reads_its_input_while_it_is_built() {
+        use std::sync::atomic::Ordering;
+        let limits = crate::ArchiveLimits::default();
+        let coders: Vec<(&[u8], Vec<u8>)> = vec![
+            (EncoderMethod::ID_COPY, vec![]),
+            (EncoderMethod::ID_LZMA, vec![0x5d, 0, 0, 0x10, 0]),
+            (EncoderMethod::ID_LZMA2, vec![16]),
+            (EncoderMethod::ID_DELTA, vec![3]),
+            (EncoderMethod::ID_BCJ_X86, vec![]),
+            (EncoderMethod::ID_BCJ_ARM64, vec![]),
+            #[cfg(feature = "ppmd")]
+            (EncoderMethod::ID_PPMD, vec![6, 0, 0, 0x10, 0]),
+            #[cfg(any(feature = "brotli", feature = "mbrotli"))]
+            (EncoderMethod::ID_BROTLI, vec![]),
+            #[cfg(any(feature = "bzip2", feature = "bzip2-permissive"))]
+            (EncoderMethod::ID_BZIP2, vec![]),
+            #[cfg(feature = "deflate")]
+            (EncoderMethod::ID_DEFLATE, vec![]),
+            #[cfg(feature = "lz4")]
+            (EncoderMethod::ID_LZ4, vec![]),
+            #[cfg(any(feature = "zstd", feature = "mzstd"))]
+            (EncoderMethod::ID_ZSTD, vec![]),
+            #[cfg(feature = "aes256")]
+            (EncoderMethod::ID_AES256_SHA256, vec![0x41, 0x00, 0xaa]),
+        ];
+        for threads in [1, 2] {
+            for (method, properties) in &coders {
+                let mut opts = DecodeOptions::header(&limits);
+                opts.threads = threads;
+                let mut coder = coder(method, 1);
+                coder.set_properties(properties.clone().into());
+                let source = Counting::new(io::Cursor::new(data(1 << 16)));
+                let reads = Arc::clone(&source.reads);
+                let built = add_decoder(source, 1 << 20, &coder, &"pw".into(), &opts);
+                assert!(built.is_ok(), "{method:02x?}: {:?}", built.err());
+                assert_eq!(reads.load(Ordering::SeqCst), 0, "{method:02x?}");
+            }
+        }
+    }
+
+    /// A stage's input read on the thread that has to feed it fails; it does
+    /// not wait for a piece nobody can send.
+    #[test]
+    fn a_stage_read_while_it_is_built_fails_and_does_not_hang() {
+        let mut pipeline = Pipeline::default();
+        let leaf = Stage::Leaf(Box::new(io::Cursor::new(data(100))));
+        let mut input = pipeline.there(leaf).unwrap();
+        let error = input.read(&mut [0u8; 8]).unwrap_err();
+        assert!(format!("{error:?}").contains("Internal"), "{error:?}");
+    }
+
+    /// Brotli and LZ4, whose decoders open with a frame header, on a thread
+    /// of their own under a filter: they decode, and refuse what they refuse
+    /// on the caller's thread. A constructor reading its input would fail
+    /// here, by [`StageInput`]'s own check, and not hang.
+    #[cfg(feature = "compress")]
+    #[test]
+    fn coders_with_a_frame_header_decode_on_threads_of_their_own() {
+        #[allow(unused_mut)]
+        let mut streams: Vec<(&[u8], Vec<u8>)> = Vec::new();
+        // A Delta filter's input whose every byte repeats the last decodes
+        // to running sums; what matters is that both ways agree.
+        let plain = data(700 << 10);
+        #[cfg(feature = "lz4")]
+        for frame_size in [0, 1 << 17] {
+            use std::io::Write;
+            let mut encoder = crate::codec::lz4::Lz4Encoder::new(Vec::new(), frame_size).unwrap();
+            encoder.write_all(&plain).unwrap();
+            streams.push((EncoderMethod::ID_LZ4, encoder.finish().unwrap()));
+        }
+        #[cfg(any(feature = "brotli", feature = "mbrotli"))]
+        for frame_size in [0, 1 << 17] {
+            use std::io::Write;
+            let mut encoder =
+                crate::codec::brotli::BrotliEncoder::new(Vec::new(), 1, 18, frame_size).unwrap();
+            encoder.write_all(&plain).unwrap();
+            streams.push((EncoderMethod::ID_BROTLI, encoder.finish().unwrap()));
+        }
+        let limits = crate::ArchiveLimits::default();
+        for (method, stream) in &streams {
+            let mut block = aes_under(
+                EncoderMethod::ID_DELTA,
+                plain.len() as u64,
+                plain.len() as u64,
+            );
+            block.coders[1] = coder(method, 1);
+            let read = |bytes: &[u8], offload: bool| {
+                let source = Box::new(io::Cursor::new(bytes.to_vec()));
+                let (out, read) = read_chain(&block, source, offload, &limits);
+                (out, read.map_err(|error| format!("{error:?}")))
+            };
+            let (out, ok) = read(stream, false);
+            ok.unwrap();
+            assert_eq!(out.len(), plain.len());
+            assert!(read(stream, true) == (out.clone(), Ok(())));
+            // No thread to be had: built on the caller's.
+            assert!(with_stage_threads(0, || read(stream, true)) == (out, Ok(())));
+
+            // A skippable frame of a size neither codec writes, and a stream
+            // that ends inside its first header.
+            let mut wrong = 0x184D_2A50u32.to_le_bytes().to_vec();
+            wrong.extend_from_slice(&9u32.to_le_bytes());
+            wrong.extend_from_slice(&[0; 16]);
+            for bad in [wrong.as_slice(), &stream[..2]] {
+                let (_, refused) = read(bad, false);
+                let error = refused.clone().unwrap_err();
+                assert!(!error.contains("Internal"), "{error}");
+                assert_eq!(read(bad, true).1, refused);
+            }
+            let (_, refused) = read(&wrong, true);
+            assert!(refused.unwrap_err().contains("skippable frame size"));
+        }
     }
 
     /// The pipes of a plan are charged to the memory limit with the coders,

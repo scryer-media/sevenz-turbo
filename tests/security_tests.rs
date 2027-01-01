@@ -1196,6 +1196,57 @@ fn header_coders_over_the_memory_limit_together_are_refused() {
     }
 }
 
+/// An encoded header through zstd over LZMA2, with an LZMA2 coder that makes
+/// more than it declares: a skippable frame the header's own size says
+/// nothing about. Declared for what it is, the header reads; declared as one
+/// byte, it is refused where the second byte comes out.
+#[cfg(any(feature = "zstd", feature = "mzstd"))]
+#[test]
+fn a_header_coder_may_not_make_more_than_it_declares() {
+    let mut middle = 0x184D_2A50u32.to_le_bytes().to_vec();
+    middle.extend_from_slice(&1000u32.to_le_bytes());
+    middle.resize(middle.len() + 1000, 0);
+    // A zstd frame of one raw block: an empty header.
+    middle.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, 0x02, 0x11, 0x00, 0x00]);
+    middle.extend_from_slice(&[K_HEADER, K_END]);
+    let packed = lzma2_stored(&middle);
+    let read = |declared: u64| {
+        let mut nh = vec![0x17, K_PACK_INFO, 0x00, 0x01, K_SIZE];
+        write_number(&mut nh, packed.len() as u64);
+        nh.extend_from_slice(&[
+            K_END,
+            K_UNPACK_INFO,
+            K_FOLDER,
+            0x01, // one block
+            0x00, // not external
+            0x02, // two coders
+            0x04,
+            0x04,
+            0xf7,
+            0x11,
+            0x01, // zstd
+            0x21,
+            0x21,
+            0x01,
+            0x10, // LZMA2, one property byte
+            0x00,
+            0x01, // zstd reads what LZMA2 makes
+            K_CODERS_UNPACK_SIZE,
+            0x02, // the header
+        ]);
+        write_number(&mut nh, declared);
+        nh.extend_from_slice(&[K_END, K_END]);
+        let bytes = raw_7z_with_packed(&packed, &nh);
+        sevenz_turbo::Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty())
+    };
+    read(middle.len() as u64).expect("an honest declaration reads");
+    let error = read(1).expect_err("output past the declared size is refused");
+    assert!(
+        format!("{error:?}").contains("past its declared size"),
+        "{error:?}"
+    );
+}
+
 /// The same chain reads when the limit covers the coders together, and when
 /// there is no limit at all.
 #[test]
@@ -2092,4 +2143,241 @@ fn an_lzma2_dictionary_over_512_mib_is_sevenz_turbos_to_refuse() {
         "{error:?}"
     );
     assert_eq!(allocator.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+// A coder chain is admitted as a whole, the coders no property sizes included.
+
+/// A pack info and an unpack info whose one block chains the coder `id`
+/// `coders` times, with no properties, every stream `len` bytes long.
+fn chained_streams_info(id: &[u8], coders: usize, len: u64) -> Vec<u8> {
+    let mut info = pack_info(&[len]);
+    info.extend_from_slice(&[K_UNPACK_INFO, K_FOLDER, 1, 0]);
+    write_number(&mut info, coders as u64);
+    for _ in 0..coders {
+        info.push(id.len() as u8);
+        info.extend_from_slice(id);
+    }
+    for k in 1..coders as u64 {
+        write_number(&mut info, k);
+        write_number(&mut info, k - 1);
+    }
+    info.push(K_CODERS_UNPACK_SIZE);
+    for _ in 0..coders {
+        write_number(&mut info, len);
+    }
+    info.push(K_END);
+    info
+}
+
+const ID_BCJ_X86: &[u8] = &[3, 3, 1, 3];
+
+/// An encoded header's filters and fixed-size codecs count against the memory
+/// limit, before any of them is built.
+#[test]
+fn a_header_coder_of_fixed_size_over_the_memory_limit_is_refused() {
+    let plain = [K_HEADER, K_END];
+    let header_of = |id: &[u8]| {
+        let mut nh = vec![K_ENCODED_HEADER];
+        nh.extend(chained_streams_info(id, 1, plain.len() as u64));
+        nh.push(K_END);
+        raw_7z_with_packed(&plain, &nh)
+    };
+    for (id, limit, needs_kb) in [
+        (ID_BCJ_X86, 4 << 10, 1 << 10),
+        (&[4, 2, 2][..], 128 << 10, 8 << 10),          // BZip2
+        (&[4, 0xF7, 0x11, 2][..], 16 * MIB, 32 << 10), // Brotli
+    ] {
+        match read_header_with_memory_limit(&header_of(id), limit) {
+            Err(Error::MaxMemLimited { max_kb, actaul_kb }) => {
+                assert_eq!(
+                    (max_kb as u64, actaul_kb),
+                    (limit >> 10, needs_kb),
+                    "{id:x?}"
+                );
+            }
+            other => panic!("{id:x?} under {limit} bytes: {other:?}"),
+        }
+    }
+    read_header_with_memory_limit(&header_of(ID_BCJ_X86), MIB).expect("the filter fits");
+}
+
+/// So do a block's, for the decoders that take limits of their own.
+#[test]
+fn block_filters_over_the_memory_limit_together_are_refused() {
+    use std::sync::Arc;
+
+    let plain = b"no branch opcodes here";
+    let mut nh = vec![K_HEADER, K_MAIN_STREAMS_INFO];
+    nh.extend(chained_streams_info(ID_BCJ_X86, 8, plain.len() as u64));
+    nh.extend_from_slice(&[K_SUB_STREAMS_INFO, K_END, K_END, K_FILES_INFO, 1]);
+    nh.extend(names_property(&["file"]));
+    nh.extend_from_slice(&[K_END, K_END]);
+    let bytes = raw_7z_with_packed(plain, &nh);
+    let archive = Arc::new(
+        sevenz_turbo::Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty())
+            .unwrap(),
+    );
+    let password = Arc::new(Password::empty());
+
+    let sequential = |limit: u64| {
+        let mut out = Vec::new();
+        sevenz_turbo::BlockDecoder::with_limits(
+            1,
+            0,
+            &archive,
+            &password,
+            &mut Cursor::new(bytes.as_slice()),
+            ArchiveLimits::memory(limit),
+        )
+        .for_each_entries(&mut |_e: &ArchiveEntry, rd: &mut dyn std::io::Read| {
+            rd.read_to_end(&mut out)?;
+            Ok(true)
+        })
+        .map(|_| out)
+    };
+    let positional = |limit: u64| {
+        let mut out = Vec::new();
+        sevenz_turbo::PositionalBlockDecoder::with_limits(
+            archive.clone(),
+            password.clone(),
+            Arc::new(bytes.clone()),
+            0,
+            ArchiveLimits::memory(limit),
+        )?
+        .for_each_entries(&mut |_e: &ArchiveEntry, rd: &mut dyn std::io::Read| {
+            rd.read_to_end(&mut out)?;
+            Ok(true)
+        })
+        .map(|_| out)
+    };
+
+    // Eight filters and the pack stream's buffer.
+    for decode in [
+        &sequential as &dyn Fn(u64) -> Result<Vec<u8>, Error>,
+        &positional,
+    ] {
+        assert_eq!(decode(9 * MIB).unwrap(), plain);
+        for limit in [128 << 10, 2 * MIB, 8 * MIB] {
+            match decode(limit) {
+                Err(Error::BlockDecode { ref cause, .. })
+                    if matches!(**cause, Error::MaxMemLimited { .. }) => {}
+                other => panic!("under {limit} bytes: {other:?}"),
+            }
+        }
+    }
+}
+
+/// A block of several sub-streams gives the size of each but the last.
+/// 7-Zip refuses a header without them; these used to open, and the sizes
+/// that were missing overflowed the sum of the block's files.
+#[test]
+fn several_substreams_without_their_sizes_are_rejected() {
+    for (sizes, counts, files) in [
+        (&[u64::MAX, 1][..], &[2u8, 1][..], &["a", "b", "c"][..]),
+        (&[2, 1], &[2, 1], &["a", "b", "c"]),
+        (&[2], &[3], &["a", "b", "c"]),
+    ] {
+        let packed = vec![b'x'; sizes.len()];
+        let mut h = vec![K_HEADER, K_MAIN_STREAMS_INFO];
+        h.extend(pack_info(&vec![1; sizes.len()]));
+        h.extend(copy_unpack_info(sizes, None));
+        h.extend_from_slice(&[K_SUB_STREAMS_INFO, K_NUM_UNPACK_STREAM]);
+        h.extend_from_slice(counts);
+        h.extend_from_slice(&[K_END, K_END, K_FILES_INFO]);
+        write_number(&mut h, files.len() as u64);
+        h.extend(names_property(files));
+        h.extend_from_slice(&[K_END, K_END]);
+        let error = open_err(&raw_7z_with_packed(&packed, &h)).expect_err("sizes are missing");
+        assert!(error.contains("no sub-stream sizes"), "{error}");
+    }
+}
+
+// The search for a lost end header spends one budget over all its candidates.
+
+/// Opens `packed` and then `tail` behind a zeroed start header.
+fn recover(packed: &[u8], tail: &[u8]) -> Error {
+    let mut bytes = raw_7z_with_packed(packed, tail);
+    bytes[8..32].fill(0);
+    sevenz_turbo::Archive::read(&mut Cursor::new(bytes), &Password::empty())
+        .map(|_| ())
+        .expect_err("no candidate holds an entry")
+}
+
+/// Asserts the budget ran out, and was overrun by no more than `candidate`.
+fn assert_recovery_work(error: Error, candidate: u64) {
+    match error {
+        Error::LimitExceeded {
+            what: Limit::RecoveryWork,
+            limit,
+            requested,
+        } => assert!(
+            requested > limit && requested <= limit + candidate,
+            "{requested} of {limit}, at most {candidate} at a time"
+        ),
+        other => panic!("expected the recovery budget, got {other:?}"),
+    }
+}
+
+/// Plain candidates that each parse every one after them.
+#[test]
+fn nested_plain_recovery_candidates_share_one_budget() {
+    // Header, archive properties, then properties of no bytes and of two.
+    let tail = |count: usize| {
+        let mut tail = [1, 2, 1, 0].repeat(count);
+        tail.extend_from_slice(&[0, 0]);
+        tail
+    };
+    let many = tail(16 << 10);
+    // At most the header and as much again in tables.
+    assert_recovery_work(recover(&[], &many), 2 * many.len() as u64);
+    // A few of them are passed over as before.
+    let error = recover(&[], &tail(16));
+    assert_eq!(error.limit_hit(), None, "{error:?}");
+}
+
+/// Encoded candidates that each decode the same packed stream.
+#[test]
+fn encoded_recovery_candidates_share_one_budget() {
+    // An empty header, padded: every candidate decodes all of it.
+    const SIZE: u64 = 256 << 10;
+    let mut packed = Vec::new();
+    for chunk in 0..SIZE >> 16 {
+        let mut data = vec![0; 1 << 16];
+        if chunk == 0 {
+            data[0] = K_HEADER;
+        }
+        let stored = lzma2_stored(&data);
+        packed.extend_from_slice(&stored[..stored.len() - 1]);
+    }
+    packed.push(0);
+
+    // Every number in its longest form, so that no byte inside a candidate
+    // begins another that fails to parse, which would end the search.
+    let number = |value: u64| {
+        let mut out = vec![0xFF];
+        out.extend_from_slice(&value.to_le_bytes());
+        out
+    };
+    let candidate = [
+        vec![K_ENCODED_HEADER, K_PACK_INFO, 0],
+        number(1),
+        vec![K_SIZE],
+        number(packed.len() as u64),
+        vec![K_END, K_UNPACK_INFO, K_FOLDER],
+        number(1),
+        vec![0],
+        number(1),
+        vec![0x21, ID_LZMA2],
+        number(1),
+        vec![0, K_CODERS_UNPACK_SIZE],
+        number(SIZE),
+        vec![K_END, K_END],
+    ]
+    .concat();
+    let error = recover(&packed, &candidate.repeat(200));
+    // The packed stream, the coder's output and the buffer that takes it, and
+    // the descriptor and its tables.
+    assert_recovery_work(error, packed.len() as u64 + 2 * SIZE + 4096);
+    let error = recover(&packed, &candidate.repeat(2));
+    assert_eq!(error.limit_hit(), None, "{error:?}");
 }

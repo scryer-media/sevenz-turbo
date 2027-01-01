@@ -124,11 +124,10 @@ impl PositionalLzma2Folder {
             .ok_or_else(|| Error::corrupted("missing block file mapping"))?;
         let file_count = block.num_unpack_sub_streams;
         // Recheck finite aggregate limits against the caller's public metadata.
-        // An unlimited caller needs no archive-wide scan on each folder admission.
+        // The archive's blocks are counted once, not on each folder admission,
+        // and again only if the caller has changed them.
         if limits.max_total_coders != u64::MAX {
-            let total_coders = archive.blocks.iter().fold(0u64, |total, block| {
-                total.saturating_add(block.coders.len() as u64)
-            });
+            let total_coders = archive.total_coders();
             if total_coders > limits.max_total_coders {
                 return Err(Error::LimitExceeded {
                     what: Limit::TotalCoders,
@@ -807,6 +806,67 @@ mod tests {
                 Ok(_) => panic!("out-of-range public fallback CRC was accepted"),
             }
         }
+    }
+
+    /// Admitting every folder of an archive counts its coders once, and a
+    /// caller that changes the blocks between admissions has them counted
+    /// again, however it got to them.
+    #[test]
+    fn admissions_count_the_archives_coders_once_until_it_changes() {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_content_methods(vec![Lzma2Options::from_level(1).into()]);
+        for name in ["a", "b", "c", "d"] {
+            // One folder each.
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(name.as_bytes()))
+                .unwrap();
+        }
+        let bytes = Arc::new(writer.finish().unwrap().into_inner());
+        let mut archive = Arc::new(
+            Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty()).unwrap(),
+        );
+        assert_eq!(archive.blocks.len(), 4);
+        let limits = ArchiveLimits {
+            max_total_coders: 4,
+            ..ArchiveLimits::default()
+        };
+        let counts = || crate::archive::CODER_COUNTS.with(std::cell::Cell::get);
+        let admit = |archive: &Arc<Archive>, block| {
+            PositionalLzma2Folder::new(archive.clone(), bytes.clone(), block, limits.clone())
+        };
+        let refused = |archive: &Arc<Archive>| {
+            matches!(
+                admit(archive, 0),
+                Err(Error::LimitExceeded {
+                    what: Limit::TotalCoders,
+                    requested: 5,
+                    limit: 4,
+                })
+            )
+        };
+
+        let before = counts();
+        for block in (0..4).cycle().take(64) {
+            assert!(admit(&archive, block).unwrap().is_some());
+        }
+        assert_eq!(counts() - before, 1);
+
+        // Nothing else holds the archive now, so each of these changes it
+        // without a copy of its blocks.
+        let extra = archive.blocks[0].clone();
+        Arc::make_mut(&mut archive).blocks.push(extra.clone());
+        assert!(refused(&archive));
+        Arc::make_mut(&mut archive).blocks.pop();
+        assert!(admit(&archive, 0).unwrap().is_some());
+        let mut taken = Arc::try_unwrap(archive).unwrap();
+        taken.blocks.push(extra);
+        let archive = Arc::new(taken);
+        assert!(refused(&archive));
+        assert!(refused(&archive));
+        assert_eq!(counts() - before, 4);
+        // A clone carries no count of the archive it came from.
+        assert!(refused(&Arc::new((*archive).clone())));
+        assert_eq!(counts() - before, 5);
     }
 
     /// A source woken by the cancellation while a run waits on it returns

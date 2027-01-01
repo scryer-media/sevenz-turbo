@@ -107,10 +107,15 @@ pub(crate) struct DecodeOptions<'a> {
     /// Kilobytes the memory model holds for the coders of this chain that
     /// [`check_chain_memory`] does not size, the filters and the fixed-size
     /// codecs, at [`unsized_coders_memory_kb`]'s figures. Not in
-    /// `reserved_kb`, and never a reason to refuse a chain; what the chain
-    /// may hold beyond its coders, the parallel LZMA2 plan's buffers and the
-    /// pipeline's pipes, is sized against the limit less these as well.
+    /// `reserved_kb`; [`admit_chain`] has checked both against the limit.
+    /// What the chain may hold beyond its coders, the parallel LZMA2 plan's
+    /// buffers and the pipeline's pipes, is sized against the limit less
+    /// these as well.
     pub(crate) unsized_kb: usize,
+    /// How many Zstandard coders the chain has: they share what the other
+    /// coders leave of the limit, see [`zstd_window_budget_kb`].
+    #[cfg_attr(not(any(feature = "zstd", feature = "mzstd")), allow(dead_code))]
+    pub(crate) zstd_coders: usize,
     /// Whether the chain being built decrypts (`Block::is_encrypted`): a
     /// coder that cannot make sense of its input then reports a possible
     /// wrong password, and otherwise damage, whatever password was supplied.
@@ -135,17 +140,18 @@ impl<'a> DecodeOptions<'a> {
             files_verified: false,
             reserved_kb: 0,
             unsized_kb: 0,
+            zstd_coders: 0,
             // Set from the header's own block once it has been read.
             encrypted: false,
         }
     }
 
-    /// The same options, with `reserved_kb` already granted to the chain's
-    /// sized coders and `unsized_kb` held by the model for the rest of them.
-    pub(crate) fn reserving(self, reserved_kb: usize, unsized_kb: usize) -> Self {
+    /// The same options, for a chain [`admit_chain`] has admitted.
+    pub(crate) fn reserving(self, chain: ChainMemory) -> Self {
         Self {
-            reserved_kb,
-            unsized_kb,
+            reserved_kb: chain.reserved_kb,
+            unsized_kb: chain.unsized_kb,
+            zstd_coders: chain.zstd_coders,
             ..self
         }
     }
@@ -748,9 +754,8 @@ pub(crate) fn check_chain_memory<'c>(
 /// under a limit. A coder with no figure there counts for nothing here, and
 /// is refused when [`add_decoder`] reaches it.
 ///
-/// No chain is refused on these: they are margins over what such a coder
-/// allocates, and a decode-time refusal on a margin would turn away blocks
-/// that fit. They decide only how much room a chain has beyond its coders:
+/// [`admit_chain`] refuses a chain on these, a Zstandard coder's at its floor.
+/// They also decide how much room a chain has beyond its coders:
 /// `pipeline::Chain::new` asks before it opens its pipes, and
 /// [`lzma2_plan_budget`] takes them off what the parallel LZMA2 plan may
 /// hold in run buffers. They reach both as [`DecodeOptions::unsized_kb`].
@@ -765,6 +770,88 @@ pub(crate) fn unsized_coders_memory_kb<'c>(
         .filter_map(|(coder, _)| coder_memory_estimate(coder).ok())
         .map(|bytes| usize::try_from(bytes.div_ceil(1024)).unwrap_or(usize::MAX))
         .fold(0, usize::saturating_add)
+}
+
+/// What one Zstandard decoder holds beside its window: its context and its
+/// block and stream buffers, rounded up. A chain is admitted with this for
+/// each such coder rather than the model's [`crate::container::ZSTD_BYTES`],
+/// which is for the widest window: the window is fitted to what is left.
+const ZSTD_STATE_KB: usize = 1024;
+
+/// What [`admit_chain`] found a chain to hold, for
+/// [`DecodeOptions::reserving`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChainMemory {
+    /// [`check_chain_memory`]'s figure.
+    pub(crate) reserved_kb: usize,
+    /// [`unsized_coders_memory_kb`]'s figure.
+    pub(crate) unsized_kb: usize,
+    /// The chain's Zstandard coders.
+    pub(crate) zstd_coders: usize,
+}
+
+/// Admits a whole coder chain to `limits.memory_limit_bytes`, or refuses it
+/// with [`Error::MaxMemLimited`], before any coder of it is built.
+///
+/// Every decode goes through this, an encoded header's and a block's alike.
+/// [`check_chain_memory`] refuses on the coders sized from their properties;
+/// this adds the filters and fixed-size codecs, which [`add_decoder`] builds
+/// without asking, at [`coder_memory_estimate`]'s figures. Those are what
+/// `Archive::decoder_memory` charges, so a limit that estimate fits is not
+/// refused here. A Zstandard coder is charged [`ZSTD_STATE_KB`]: its window
+/// takes its share of the rest.
+///
+/// `coders` gives each coder the decode will build, as [`check_chain_memory`]
+/// takes them, and `base_kb` is the same as there.
+pub(crate) fn admit_chain<'c, I>(
+    coders: impl Fn() -> I,
+    limits: &ArchiveLimits,
+    base_kb: usize,
+) -> Result<ChainMemory, Error>
+where
+    I: Iterator<Item = (&'c Coder, u64)>,
+{
+    let memory = ChainMemory {
+        reserved_kb: check_chain_memory(coders(), limits, base_kb)?,
+        unsized_kb: unsized_coders_memory_kb(coders()),
+        zstd_coders: coders()
+            .filter(|(coder, _)| coder.encoder_method_id() == EncoderMethod::ID_ZSTD)
+            .count(),
+    };
+    let max_kb = limits.memory_limit_kb();
+    let least_kb = memory
+        .reserved_kb
+        .saturating_add(fixed_coders_kb(memory.unsized_kb, memory.zstd_coders));
+    if least_kb > max_kb {
+        return Err(Error::MaxMemLimited {
+            max_kb,
+            actaul_kb: least_kb,
+        });
+    }
+    Ok(memory)
+}
+
+/// `unsized_kb` with each of its `zstd_coders` Zstandard coders at
+/// [`ZSTD_STATE_KB`] in place of the model's widest window.
+fn fixed_coders_kb(unsized_kb: usize, zstd_coders: usize) -> usize {
+    const MODEL_KB: usize = (crate::container::ZSTD_BYTES / 1024) as usize;
+    unsized_kb
+        .saturating_sub(zstd_coders.saturating_mul(MODEL_KB))
+        .saturating_add(zstd_coders.saturating_mul(ZSTD_STATE_KB))
+}
+
+/// The most one Zstandard coder of a chain may take for its window, in
+/// kilobytes: an equal share, among the chain's Zstandard coders, of what
+/// every other coder and their own state leave of `max_kb`.
+#[cfg_attr(not(any(feature = "zstd", feature = "mzstd")), allow(dead_code))]
+fn zstd_window_budget_kb(
+    max_kb: usize,
+    reserved_kb: usize,
+    unsized_kb: usize,
+    zstd_coders: usize,
+) -> usize {
+    let held_kb = reserved_kb.saturating_add(fixed_coders_kb(unsized_kb, zstd_coders));
+    max_kb.saturating_sub(held_kb) / zstd_coders.max(1)
 }
 
 pub fn add_decoder<I: Read>(
@@ -1003,13 +1090,19 @@ pub fn add_decoder<I: Read>(
             // any 7z encoder writes, so the window is bounded here: by the
             // caller's memory limit when there is one, and otherwise by the
             // 128 MiB the reference decoder itself refuses to exceed. The
-            // budget is what the chain's sized coders have left of the limit,
-            // so a window beside an LZMA dictionary does not double it.
+            // budget is this coder's share of what the rest of the chain has
+            // left of the limit, so neither a window beside an LZMA
+            // dictionary nor a second Zstandard coder doubles it.
             const ZSTD_DEFAULT_WINDOW_LOG: u32 = 27;
             let window_log = if max_mem_limit_kb == usize::MAX {
                 ZSTD_DEFAULT_WINDOW_LOG
             } else {
-                let budget_kb = max_mem_limit_kb.saturating_sub(opts.reserved_kb);
+                let budget_kb = zstd_window_budget_kb(
+                    max_mem_limit_kb,
+                    opts.reserved_kb,
+                    opts.unsized_kb,
+                    opts.zstd_coders,
+                );
                 let bytes = (budget_kb as u64).saturating_mul(1024).max(1024);
                 // The largest power of two that fits in the budget, never above
                 // the default and never below the 1 KiB floor the format has.
@@ -1114,7 +1207,47 @@ fn get_ppmd_params(coder: &Coder, limits: &ArchiveLimits) -> Result<PpmdParams, 
 
 #[cfg(test)]
 mod budget_tests {
-    use super::lzma2_plan_budget;
+    use super::*;
+
+    fn zstd() -> Coder {
+        let mut coder = Coder::default();
+        coder.set_id_size(EncoderMethod::ID_ZSTD.len() as u8);
+        coder
+            .decompression_method_id_mut()
+            .copy_from_slice(EncoderMethod::ID_ZSTD);
+        coder.set_stream_counts(1, 1);
+        coder
+    }
+
+    /// Zstandard coders are admitted at their state alone, and their windows
+    /// share what the chain leaves rather than each taking all of it.
+    #[test]
+    fn chained_zstd_coders_share_one_window_budget() {
+        let coder = &zstd();
+        let model_kb = (crate::container::ZSTD_BYTES / 1024) as usize;
+        for count in 1..=4usize {
+            let coders = || std::iter::repeat_n((coder, 1u64 << 40), count);
+            for limit_kb in [count * ZSTD_STATE_KB, 9 << 10, 64 << 10, count * model_kb] {
+                let limits = ArchiveLimits::memory((limit_kb as u64) << 10);
+                let chain = admit_chain(coders, &limits, 0).unwrap();
+                assert_eq!(chain.zstd_coders, count);
+                let share = zstd_window_budget_kb(
+                    limit_kb,
+                    chain.reserved_kb,
+                    chain.unsized_kb,
+                    chain.zstd_coders,
+                );
+                assert!(count * (share + ZSTD_STATE_KB) <= limit_kb);
+                // A limit the estimate fits still takes the widest window.
+                assert!(limit_kb < count * model_kb || share >= 128 << 10);
+            }
+            let under = ArchiveLimits::memory(((count * ZSTD_STATE_KB - 1) as u64) << 10);
+            assert!(matches!(
+                admit_chain(coders, &under, 0),
+                Err(Error::MaxMemLimited { .. })
+            ));
+        }
+    }
 
     /// What the chain's other coders hold comes off the LZMA2 plan's limit,
     /// the sized ones out of the reservation and the rest at the model's

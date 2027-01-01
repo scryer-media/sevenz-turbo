@@ -2,6 +2,7 @@
 use std::io::Write;
 use std::io::{self, Cursor, Read};
 
+use super::{Opening, fill};
 use crate::{ByteReader, Error};
 
 /// Magic bytes of a skippable frame format as used in brotli by zstdmt.
@@ -14,12 +15,21 @@ const HINT_UNIT_SIZE: usize = 65536;
 /// Custom decoder to support the custom format first implemented by zstdmt, which allows to have
 /// optional skippable frames.
 pub(crate) struct BrotliDecoder<R: Read> {
-    inner: Option<RawDecoder<InnerReader<R>>>,
+    inner: Opening<R, RawDecoder<InnerReader<R>>>,
     buffer_size: usize,
 }
 
 impl<R: Read> BrotliDecoder<R> {
-    pub(crate) fn new(mut input: R, buffer_size: usize) -> Result<Self, Error> {
+    /// Reads nothing: the frame header is read, and an invalid one reported,
+    /// by the first read.
+    pub(crate) fn new(input: R, buffer_size: usize) -> Result<Self, Error> {
+        Ok(BrotliDecoder {
+            inner: Opening::Input(input),
+            buffer_size,
+        })
+    }
+
+    fn open(mut input: R, buffer_size: usize) -> Result<RawDecoder<InnerReader<R>>, Error> {
         let mut header = [0u8; 16];
         let header_read = fill(&mut input, &mut header)?;
 
@@ -50,30 +60,8 @@ impl<R: Read> BrotliDecoder<R> {
             InnerReader::new_standard(input, header[..header_read].to_vec())
         };
 
-        let decompressor = decoder(inner_reader, buffer_size)?;
-
-        Ok(BrotliDecoder {
-            inner: Some(decompressor),
-            buffer_size,
-        })
+        Ok(decoder(inner_reader, buffer_size)?)
     }
-}
-
-/// Reads into `buf` until it is full or `input` ends, retrying an
-/// interrupted read, and returns how many bytes it holds. A source may hand
-/// out fewer bytes per read than asked, so one read can stop short of a
-/// header that is there.
-fn fill<R: Read>(input: &mut R, buf: &mut [u8]) -> io::Result<usize> {
-    let mut filled = 0;
-    while filled < buf.len() {
-        match input.read(&mut buf[filled..]) {
-            Ok(0) => break,
-            Ok(n) => filled += n.min(buf.len() - filled),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
 }
 
 impl<R: Read> Read for BrotliDecoder<R> {
@@ -81,19 +69,20 @@ impl<R: Read> Read for BrotliDecoder<R> {
         if buf.is_empty() {
             return Ok(0);
         }
-        if let Some(inner) = &mut self.inner {
+        let buffer_size = self.buffer_size;
+        if let Some(inner) = self.inner.decoder(|input| Self::open(input, buffer_size))? {
             match inner.read(buf) {
                 Ok(0) => {
                     let inner_reader = inner.get_mut();
 
                     if inner_reader.read_next_frame_header()? {
                         let reader = std::mem::replace(inner_reader, InnerReader::empty());
-                        let mut decompressor = decoder(reader, self.buffer_size)?;
+                        let mut decompressor = decoder(reader, buffer_size)?;
                         let result = decompressor.read(buf);
-                        self.inner = Some(decompressor);
+                        self.inner = Opening::Decoding(decompressor);
                         result
                     } else {
-                        self.inner = None;
+                        self.inner = Opening::Ended;
                         Ok(0)
                     }
                 }

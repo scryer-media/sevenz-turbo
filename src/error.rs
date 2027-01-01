@@ -228,6 +228,10 @@ pub enum Limit {
     /// `limit` is what the archive could support and `requested` what it
     /// claimed.
     ArchiveBytes,
+    /// Work spent, in bytes parsed and decoded, looking for the end header of
+    /// an archive whose start header is zeroed. Fixed, not a caller's limit:
+    /// the candidates that turn out to hold no entries share one budget.
+    RecoveryWork,
 }
 
 impl Limit {
@@ -253,6 +257,7 @@ impl Limit {
             Self::AesKdfRounds => "max_aes_kdf_rounds",
             Self::LentWindowBytes => "max_lent_window_bytes",
             Self::ArchiveBytes => "the bytes the archive has",
+            Self::RecoveryWork => "the end-header recovery work",
         }
     }
 }

@@ -498,6 +498,33 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.31.11 - 2026-12-31
+
+- Hold every coder that feeds another, in blocks and encoded headers, to its
+  declared unpacked size. Output past it is a corruption error.
+- `memory_limit_bytes` now covers a whole coder chain, filters and fixed-size
+  codecs included, before any coder is built, for encoded headers and for
+  `BlockDecoder` and `PositionalBlockDecoder`. Chained Zstandard coders share
+  the remaining memory for their windows. A finite limit can now refuse a
+  header or block it used to open.
+- Recovery of a zeroed start header has a fixed 16 MiB work budget shared by
+  all empty candidates, reported as `Limit::RecoveryWork`.
+- A block with several sub-streams and no sub-stream sizes is rejected, as
+  7-Zip does, and file sizes that overflow return an error.
+- Read Brotli and LZ4 frame headers at the first read, so building a coder on
+  a thread of its own never waits for input. A header error now comes from
+  the first read instead of from construction.
+- Join LZMA2 run checksums between file boundaries, count queued run
+  positions against the memory limit, and keep LZMA2 queue copying
+  proportional to the input for streams of very small runs.
+- Bound what unordered folder decoding queues across all jobs, including jobs
+  that have ended.
+- Admitting many folders through `PositionalLzma2Folder` counts an archive's
+  coders once.
+- The `decompress_progress`, `mt_decompress` and `advance` examples use
+  confined extraction, the library's thread scheduling and a private
+  temporary directory.
+
 ## 0.31.10 - 2026-12-27
 
 - WebAssembly builds with `simd128` read and write ASCII file names eight

@@ -261,6 +261,19 @@ share straight off the run and holds a stored run to one thread.
 
 ## Outstanding
 
+### Per-run checksum records counted against the limit
+
+`Lzma2AdaptiveDecoder` keeps a `BlockChecks`, with a `Vec<Segment>` of its
+own, for every run that has landed since the last `take_checks`. Each is a
+hundred-odd bytes, a run can be four packed bytes, and `in_flight_bytes`
+counts none of it. What is wanted is either that the records are counted, or
+that the checksums of adjacent runs are combined as they land except at the
+split points, which `crc32_combine` already allows.
+
+**Work-around until then.** `Lzma2MtReader` hands over at most 4,096 runs a
+feed and takes the checks after every drain, then combines them itself
+(`FoldedChecks` in `src/codec/lzma_turbo.rs`).
+
 ### A limit the decoder holds to, or an account of what it does not — outstanding
 
 A caller limit is enforced against `in_flight_bytes`, and two things sit

@@ -9,13 +9,13 @@
 //! else. What is still asked of that crate is in `docs/lzma-turbo-requests.md`;
 //! the seam is [`Lzma2Plan`] below.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use lzma_turbo::Error as LzmaError;
-use lzma_turbo::crc::CrcFolder;
+use lzma_turbo::crc::crc32_combine;
 use lzma_turbo::run::Lzma2RunDecoder;
 use lzma_turbo::{
     Checksum, ChecksumPlan, DrainStatus, Lzma2AdaptiveDecoder, Lzma2MtOptions, Lzma2Reader,
@@ -654,6 +654,82 @@ const MT_LISTEN_RUN_BYTES: u64 = 16 << 20;
 /// seconds.
 const MT_LISTEN_SLICE: std::time::Duration = std::time::Duration::from_millis(5);
 
+/// Complete runs one feed hands the decoder at most.
+///
+/// A run can be four bytes, and then one read holds tens of thousands of
+/// them. The decoder keeps a record of each run's checksum until the next
+/// drain hands it over, outside what it counts against its limit, so the runs
+/// it is given between drains are bounded here. No stream an encoder writes
+/// has this many runs in one read.
+const MT_FEED_RUNS: usize = 4096;
+
+/// Checksums computed off the calling thread, by where in the block's decoded
+/// stream their bytes are.
+///
+/// An LZMA2 coder reports one piece per run, and a run can decode to one
+/// byte, so the pieces are joined as they come: two that touch become one,
+/// unless a range somebody will ask for begins or ends where they meet. What
+/// is held is then a piece per file of the block and the few that arrived
+/// ahead of their neighbours, however many runs the stream has.
+#[derive(Debug, Default)]
+struct FoldedChecks {
+    pieces: BTreeMap<u64, (u64, u32)>,
+    /// Where pieces are not joined, sorted. `None` joins nothing, for a
+    /// producer that has not said where its ranges end.
+    apart: Option<Vec<u64>>,
+}
+
+impl FoldedChecks {
+    fn push(&mut self, mut offset: u64, mut len: u64, mut crc32: u32) {
+        if len == 0 {
+            return;
+        }
+        if let Some(apart) = &self.apart {
+            let joins = |at: u64| apart.binary_search(&at).is_err();
+            if let Some((&before, &(before_len, before_crc))) =
+                self.pieces.range(..offset).next_back()
+                && before.checked_add(before_len) == Some(offset)
+                && joins(offset)
+            {
+                crc32 = crc32_combine(before_crc, crc32, len);
+                offset = before;
+                len = len.saturating_add(before_len);
+            }
+            if let Some(end) = offset.checked_add(len)
+                && let Some(&(after_len, after_crc)) = self.pieces.get(&end)
+                && joins(end)
+            {
+                crc32 = crc32_combine(crc32, after_crc, after_len);
+                len = len.saturating_add(after_len);
+                self.pieces.remove(&end);
+            }
+        }
+        self.pieces.insert(offset, (len, crc32));
+    }
+
+    /// The CRC-32 of `len` bytes at `offset`, or `None` if the pieces held do
+    /// not tile that range exactly.
+    fn range(&self, offset: u64, len: u64) -> Option<u32> {
+        if len == 0 {
+            return Some(0);
+        }
+        let end = offset.checked_add(len)?;
+        let mut at = offset;
+        let mut folded = None;
+        for (&start, &(piece_len, crc32)) in self.pieces.range(offset..end) {
+            if start != at {
+                return None;
+            }
+            folded = Some(match folded {
+                None => crc32,
+                Some(before) => crc32_combine(before, crc32, piece_len),
+            });
+            at = start.checked_add(piece_len)?;
+        }
+        if at == end { folded } else { None }
+    }
+}
+
 /// The live link between an [`ArchiveReader`] and the LZMA2 coder that is
 /// decoding one of its blocks right now.
 ///
@@ -683,7 +759,7 @@ pub(crate) struct Lzma2Control {
     /// Checksums the workers computed, keyed by where in the block's decoded
     /// stream they came from. Empty unless the coder was built with split
     /// points; see [`Lzma2Control::folded`].
-    folder: Mutex<CrcFolder<u32>>,
+    folder: Mutex<FoldedChecks>,
     /// Set while a stored folder or BZip2 decoder produces bytes on a worker, which
     /// checksums what it reads into `folder` as the LZMA2 workers would: see
     /// `reader::store_overlap`. Cleared as each block starts.
@@ -706,7 +782,7 @@ impl Lzma2Control {
             runs_claimed: AtomicU64::new(0),
             in_flight_bytes: AtomicU64::new(0),
             spawned_threads: AtomicU32::new(0),
-            folder: Mutex::new(CrcFolder::new()),
+            folder: Mutex::new(FoldedChecks::default()),
             folded_elsewhere: AtomicBool::new(false),
             changes: Mutex::new(0),
             changed: Condvar::new(),
@@ -728,6 +804,16 @@ impl Lzma2Control {
             if let Some(crc32) = segment.check.crc32() {
                 folder.push(segment.offset, segment.len, crc32);
             }
+        }
+    }
+
+    /// Says which offsets of this block's decoded stream a range asked of
+    /// [`Lzma2Control::folded`] can begin or end at, so that pieces meeting
+    /// anywhere else are joined as they arrive.
+    fn fold_between(&self, mut boundaries: Vec<u64>) {
+        boundaries.sort_unstable();
+        if let Ok(mut folder) = self.folder.lock() {
+            folder.apart = Some(boundaries);
         }
     }
 
@@ -766,7 +852,7 @@ impl Lzma2Control {
     /// answer for a new range.
     pub(crate) fn clear_folded(&self) {
         if let Ok(mut folder) = self.folder.lock() {
-            folder.clear();
+            *folder = FoldedChecks::default();
         }
     }
 
@@ -1149,6 +1235,98 @@ impl<R: Read> crate::decoder::DecodeRead for Lzma2Coder<R> {
     }
 }
 
+/// One read of packed bytes waiting for the decoder, and how much of it has
+/// gone over already.
+///
+/// A piece is handed over by value where that is possible. Where only its
+/// front goes, the front is copied and `at` moves past it: moving the rest
+/// down instead would cost the whole rest for every run cut off, and a run
+/// can be four bytes.
+struct Piece {
+    bytes: Vec<u8>,
+    at: usize,
+    /// Whether the rest has been moved to the front of its allocation once.
+    /// See [`Piece::settle`].
+    moved_down: bool,
+}
+
+impl Piece {
+    fn new(bytes: Vec<u8>) -> Self {
+        Self {
+            bytes,
+            at: 0,
+            moved_down: false,
+        }
+    }
+
+    /// Bytes that have not gone over.
+    fn len(&self) -> usize {
+        self.bytes.len() - self.at
+    }
+
+    fn rest(&self) -> &[u8] {
+        &self.bytes[self.at..]
+    }
+
+    fn capacity(&self) -> usize {
+        self.bytes.capacity()
+    }
+
+    /// What the piece counts for in the queue: its allocation, less what has
+    /// gone over and is counted where it went. Only the front piece is ever
+    /// part gone, so what this leaves out is less than one read.
+    fn charge(&self) -> usize {
+        self.capacity() - self.at
+    }
+
+    /// Cuts the first `take` bytes off as a piece of their own, and says how
+    /// many bytes were copied to do it. `take` is less than
+    /// [`Piece::len`].
+    fn cut(&mut self, take: usize) -> (Self, usize) {
+        if self.at == 0 && take > self.bytes.len() / 2 {
+            // The larger part keeps the allocation.
+            let rest = self.bytes.split_off(take);
+            let copied = rest.len();
+            let head = std::mem::replace(self, Self::new(rest));
+            return (head, copied);
+        }
+        // A head no bigger than what is left goes over as a copy the size of
+        // itself. Given the allocation instead, a head of a few kilobytes
+        // would be charged as the whole read, and the rest would be copied
+        // into a fresh one that faults in every page.
+        let head = self.rest()[..take].to_vec();
+        self.at += take;
+        (Self::new(head), take)
+    }
+
+    /// Readies what is left to be handed over whole, which by value means
+    /// starting at the front of its allocation, and says how many bytes were
+    /// moved.
+    ///
+    /// Less than half an allocation is copied out, so that it is charged as
+    /// what it is; each such copy is at most half the last. More is moved
+    /// down in place, and that once: a piece the decoder refuses, takes a
+    /// few bytes of and is offered again would otherwise be moved whole for
+    /// every few bytes. After that it is left where it is, and
+    /// [`Lzma2MtReader::offer`] lends it instead.
+    fn settle(&mut self) -> usize {
+        let rest = self.len();
+        if self.at == 0 {
+            return 0;
+        }
+        if rest <= self.capacity() / 2 {
+            self.bytes = self.rest().to_vec();
+        } else if !self.moved_down {
+            self.bytes.drain(..self.at);
+            self.moved_down = true;
+        } else {
+            return 0;
+        }
+        self.at = 0;
+        rest
+    }
+}
+
 /// A `Read` over [`Lzma2AdaptiveDecoder`], pulling from the coder below.
 ///
 /// The adaptive decoder is a feed/drain machine: this is the thin loop that
@@ -1165,9 +1343,12 @@ pub(crate) struct Lzma2MtReader<R: Read> {
     applied_threads: u32,
     /// Packed bytes read but not yet handed to the decoder, in the pieces they
     /// were read in and in stream order. Feeding gives a whole piece away by
-    /// value, so nothing is copied out of here and nothing is copied down over
-    /// itself: the queue is the buffer, and its bytes leave it for good.
-    segs: VecDeque<Vec<u8>>,
+    /// value; where a run ends inside a piece, the run is copied out and the
+    /// rest stays where it is. See [`Piece`].
+    segs: VecDeque<Piece>,
+    /// Bytes copied or moved to hand over parts of pieces. Never more than a
+    /// few times the input, whatever its runs are.
+    moved: u64,
     /// Bytes across [`Self::segs`], which is what the read-ahead allowance is
     /// measured against.
     held: usize,
@@ -1325,10 +1506,9 @@ pub(crate) struct MtTrace {
     sink: std::time::Duration,
     blocks: u64,
     small_bytes: u64,
-    /// Bytes copied to cut a queued piece at a run boundary, and the number of
-    /// cuts. A piece is cut at most once and holds a chunk, so this is the
-    /// whole cost of the input path beyond the read itself.
-    moved: u64,
+    /// Times a queued piece was cut at a run boundary. What the cuts copied is
+    /// [`Lzma2MtReader::moved`], the whole cost of the input path beyond the
+    /// read itself.
     resizes: u64,
     /// Reads that refilled a buffer the decoder handed back instead of
     /// allocating one. In the steady state this is every read but the first
@@ -1435,6 +1615,7 @@ impl<R: Read> Lzma2MtReader<R> {
             control,
             applied_threads: threads,
             segs: VecDeque::new(),
+            moved: 0,
             held: 0,
             fed_to: 0,
             carry: Vec::new(),
@@ -2031,9 +2212,12 @@ impl<R: Read> Lzma2MtReader<R> {
         // this run's input: it is part of the budget and of no run pair.
         // Charged to the pairs, it was the second of two runs that found no
         // room, and two threads decoded the stream on little more than one.
-        let ahead = self.ahead_bytes();
-        let input = packed.max(self.queue_bytes() - ahead);
-        let budget = self.budget().saturating_sub(ahead);
+        // Where the queued runs end is likewise of the budget and no pair: for
+        // runs of a few bytes it is more than the runs are, and charged to
+        // the pairs it held the first feed back altogether.
+        let aside = self.ahead_bytes() + self.boundary_bytes();
+        let input = packed.max(self.queue_bytes() - aside);
+        let budget = self.budget().saturating_sub(aside);
         if self.decoder_has_scanned() {
             return self
                 .decoder
@@ -2096,11 +2280,17 @@ impl<R: Read> Lzma2MtReader<R> {
     }
 
     /// What this reader is holding for the decoder: the capacity of every
-    /// piece queued, and of the header tail carried to the next read, and what
-    /// its input threads hold.
+    /// piece queued, and of the header tail carried to the next read, what
+    /// its input threads hold, and where the runs in hand end.
     fn queue_bytes(&self) -> u64 {
-        let pieces: usize = self.segs.iter().map(Vec::capacity).sum();
-        (pieces + self.carry.capacity()) as u64 + self.ahead_bytes()
+        let pieces: usize = self.segs.iter().map(Piece::charge).sum();
+        (pieces + self.carry.capacity()) as u64 + self.ahead_bytes() + self.boundary_bytes()
+    }
+
+    /// What the run ends kept here take up: a few hundred bytes for the runs
+    /// an encoder writes, and four times the input for runs of four bytes.
+    fn boundary_bytes(&self) -> u64 {
+        ((self.run_ends.capacity() + self.unpacked_ends.capacity()) * size_of::<u64>()) as u64
     }
 
     /// What the input threads were asked for and has not been taken.
@@ -2288,38 +2478,31 @@ impl<R: Read> Lzma2MtReader<R> {
         }
         if !self.scan_broken && !self.scanner.finished() {
             let was_dense = self.dense;
-            match self.scanner.feed(&seg) {
-                // A stream this reader cannot walk is still a stream the
-                // decoder may be able to decode, and it is the decoder's job
-                // to say so. Stop steering and feed it everything.
-                Err(_) => self.scan_broken = true,
-                Ok(n) => {
-                    while let Some(run) = self.scanner.next_run() {
-                        self.runs_seen += 1;
-                        self.run_ends.push_back(run.in_offset + run.packed_len);
-                        self.unpacked_seen += run.unpacked_len;
-                        self.unpacked_ends.push_back(self.unpacked_seen);
-                        let shape = RunShape::of(&run);
-                        self.recent_runs[self.recent_at] = shape;
-                        self.recent_at = (self.recent_at + 1) % MT_RUN_WINDOW;
-                        // What shape this run is, and whether enough of them
-                        // in a row have been that shape to change the decode.
-                        let dense = shape.is_stored();
-                        if dense == self.dense {
-                            self.shape_streak = 0;
-                        } else {
-                            self.shape_streak += 1;
-                            if self.shape_streak >= MT_SHAPE_RUNS {
-                                self.dense = dense;
-                                self.shape_streak = 0;
-                            }
-                        }
+            // The scanner stops once it has a few thousand runs to hand over
+            // and goes on once they are taken, so a piece of tiny runs is
+            // walked in several steps. Carrying the rest to the next read
+            // instead would grow the carry, and copy it, with every read.
+            let mut walked = 0;
+            while walked < seg.len() {
+                match self.scanner.feed(&seg[walked..]) {
+                    // A stream this reader cannot walk is still a stream the
+                    // decoder may be able to decode, and it is the decoder's
+                    // job to say so. Stop steering and feed it everything.
+                    Err(_) => {
+                        self.scan_broken = true;
+                        break;
                     }
-                    if n < seg.len() {
-                        self.carry.extend_from_slice(&seg[n..]);
-                        seg.truncate(n);
+                    // The end marker is behind it.
+                    Ok(0) => break,
+                    Ok(n) => {
+                        walked += n;
+                        self.take_scanned_runs();
                     }
                 }
+            }
+            if !self.scan_broken && walked < seg.len() {
+                self.carry.extend_from_slice(&seg[walked..]);
+                seg.truncate(walked);
             }
             if self.dense != was_dense {
                 // What these bytes said about the shape of the stream has to
@@ -2333,6 +2516,32 @@ impl<R: Read> Lzma2MtReader<R> {
         }
         self.queue(seg);
         Ok(())
+    }
+
+    /// Notes the runs the scanner has closed: where they end and what shape
+    /// they are.
+    fn take_scanned_runs(&mut self) {
+        while let Some(run) = self.scanner.next_run() {
+            self.runs_seen += 1;
+            self.run_ends.push_back(run.in_offset + run.packed_len);
+            self.unpacked_seen += run.unpacked_len;
+            self.unpacked_ends.push_back(self.unpacked_seen);
+            let shape = RunShape::of(&run);
+            self.recent_runs[self.recent_at] = shape;
+            self.recent_at = (self.recent_at + 1) % MT_RUN_WINDOW;
+            // What shape this run is, and whether enough of them in a row
+            // have been that shape to change the decode.
+            let dense = shape.is_stored();
+            if dense == self.dense {
+                self.shape_streak = 0;
+            } else {
+                self.shape_streak += 1;
+                if self.shape_streak >= MT_SHAPE_RUNS {
+                    self.dense = dense;
+                    self.shape_streak = 0;
+                }
+            }
+        }
     }
 
     /// The carried header tail and the read after it, in `spare` if there is
@@ -2422,7 +2631,7 @@ impl<R: Read> Lzma2MtReader<R> {
             return;
         }
         self.held += seg.len();
-        self.segs.push_back(seg);
+        self.segs.push_back(Piece::new(seg));
         self.charge_queue();
         self.ledger_look();
     }
@@ -2439,8 +2648,8 @@ impl<R: Read> Lzma2MtReader<R> {
     /// A piece is given away by value: the bytes are the decoder's from here,
     /// and the only copy on this path is the one that cuts a piece when the
     /// point to stop at — a run boundary, or the end of the chase's ration —
-    /// falls inside it. That cut moves at most a chunk, and a stream of long
-    /// runs pays it about once per run.
+    /// falls inside it. That cut copies what goes over, or what is left if
+    /// that is less, and a stream of long runs pays it about once per run.
     ///
     /// A decoder whose budget is spent hands the piece back unchanged, and the
     /// piece goes to the front of the queue, where it is the first thing
@@ -2461,34 +2670,20 @@ impl<R: Read> Lzma2MtReader<R> {
     fn hand_over(&mut self, want: usize, last_resort: bool) -> std::io::Result<usize> {
         let mut given = 0;
         while given < want {
-            let front_len = self.segs.front().map_or(0, Vec::len);
+            let front_len = self.segs.front().map_or(0, Piece::len);
             let take = (want - given).min(front_len);
             if take == 0 {
                 break;
             }
-            let seg = if take == front_len {
-                self.segs.pop_front().expect("not empty, it has a length")
-            } else if take <= front_len / 2 {
-                // A head no bigger than what is left goes over as a copy the
-                // size of itself, and the rest moves down inside the piece's
-                // own allocation. Given the allocation instead, a head of a
-                // few kilobytes would be charged as the whole read, and the
-                // rest would be copied into a fresh one that faults in every
-                // page.
-                let front = self.segs.front_mut().expect("not empty, it has a length");
-                let head = front[..take].to_vec();
-                front.drain(..take);
-                if let Some(t) = self.trace.as_mut() {
-                    t.moved += front_len as u64;
-                    t.resizes += 1;
-                }
-                head
+            let piece = if take == front_len {
+                let mut piece = self.segs.pop_front().expect("not empty, it has a length");
+                self.moved += piece.settle() as u64;
+                piece
             } else {
                 let front = self.segs.front_mut().expect("not empty, it has a length");
-                let rest = front.split_off(take);
-                let head = std::mem::replace(front, rest);
+                let (head, copied) = front.cut(take);
+                self.moved += copied as u64;
                 if let Some(t) = self.trace.as_mut() {
-                    t.moved += (front_len - take) as u64;
                     t.resizes += 1;
                 }
                 head
@@ -2498,18 +2693,15 @@ impl<R: Read> Lzma2MtReader<R> {
             // it its capacity, so a piece cut from a larger read is offered
             // against a limit drawn in by the difference: the room it is
             // taken into is the room it is charged for.
-            self.charge_queue_and(seg.capacity().saturating_sub(seg.len()) as u64);
-            match self
-                .decoder
-                .feed_owned(seg)
-                .map_err(|e| self.lzma_error(e))?
-            {
+            self.charge_queue_and((piece.capacity() - piece.len()) as u64);
+            match self.offer(piece)? {
                 None => {
                     self.decoder_refusing = false;
                     self.fed_to += take as u64;
                     given += take;
                 }
                 Some(rest) => {
+                    debug_assert_eq!(rest.len(), take);
                     self.ledger_refused(rest.len());
                     self.held += rest.len();
                     self.segs.push_front(rest);
@@ -2532,6 +2724,44 @@ impl<R: Read> Lzma2MtReader<R> {
         self.settle_end();
         self.ledger_look();
         Ok(given)
+    }
+
+    /// Offers the decoder a whole piece, and returns it if it was refused.
+    ///
+    /// A piece that starts at the front of its allocation goes by value. One
+    /// [`Piece::settle`] left where it is is lent, which copies nothing; its
+    /// allocation does not come back to be read into, and the decoder counts
+    /// only the bytes lent, so what has gone over before them, less than half
+    /// the allocation, is counted by nobody until the piece is let go.
+    fn offer(&mut self, piece: Piece) -> std::io::Result<Option<Piece>> {
+        let Piece {
+            bytes,
+            at,
+            moved_down,
+        } = piece;
+        if at == 0 {
+            let refused = self
+                .decoder
+                .feed_owned(bytes)
+                .map_err(|e| self.lzma_error(e))?;
+            return Ok(refused.map(|bytes| Piece {
+                bytes,
+                at,
+                moved_down,
+            }));
+        }
+        let end = bytes.len();
+        let lent = Arc::new(bytes);
+        let refused = self
+            .decoder
+            .feed_shared(&lent, at..end)
+            .map_err(|e| self.lzma_error(e))?;
+        Ok(refused.map(|_| Piece {
+            // Refused, the decoder kept no reference to it.
+            bytes: Arc::try_unwrap(lent).unwrap_or_else(|lent| lent.as_ref().clone()),
+            at,
+            moved_down,
+        }))
     }
 
     /// Gets a decode moving again that has nothing left to move it.
@@ -2575,11 +2805,10 @@ impl<R: Read> Lzma2MtReader<R> {
 
     /// Feeds as much of the front piece as the decoder will take, copying it.
     fn offer_part_of_the_front(&mut self, want: usize) -> std::io::Result<usize> {
-        let (took, tail) = self.feed_front_by_copy(want)?;
+        let took = self.feed_front_by_copy(want)?;
         if took > 0
             && let Some(t) = self.trace.as_mut()
         {
-            t.moved += tail as u64;
             t.resizes += 1;
             t.copied_feeds += 1;
         }
@@ -2640,22 +2869,20 @@ impl<R: Read> Lzma2MtReader<R> {
         if page == 0 {
             return Ok(0);
         }
-        let (took, tail) = self.feed_front_by_copy(page)?;
+        let took = self.feed_front_by_copy(page)?;
         if took > 0
             && let Some(t) = self.trace.as_mut()
         {
-            t.moved += tail as u64;
             t.declared += 1;
         }
         Ok(took)
     }
 
-    /// Feeds up to `want` bytes of the front piece by reference and cuts them
-    /// off it. Returns how many went over and how many bytes of the piece were
-    /// moved to cut them off.
-    fn feed_front_by_copy(&mut self, want: usize) -> std::io::Result<(usize, usize)> {
-        let Some(front_len) = self.segs.front().map(Vec::len) else {
-            return Ok((0, 0));
+    /// Feeds up to `want` bytes of the front piece by reference and returns
+    /// how many went over. The rest of the piece stays where it is.
+    fn feed_front_by_copy(&mut self, want: usize) -> std::io::Result<usize> {
+        let Some(front_len) = self.segs.front().map(Piece::len) else {
+            return Ok(0);
         };
         let offer = want.min(front_len);
         let limit = if self.nothing_left_to_decode() {
@@ -2673,23 +2900,22 @@ impl<R: Read> Lzma2MtReader<R> {
         let front = self.segs.front_mut().expect("it has a length");
         let took = self
             .decoder
-            .feed(&front[..offer])
+            .feed(&front.rest()[..offer])
             .map_err(|e| Self::decoder_error(&mut self.decoder, e))?
             .min(offer);
         if took == 0 {
             self.charge_queue();
-            return Ok((0, 0));
+            return Ok(0);
         }
-        let tail = front.len() - took;
-        let kept = front.split_off(took);
-        drop(std::mem::replace(front, kept));
+        front.at += took;
+        self.moved += took as u64;
         self.held -= took;
         self.fed_to += took as u64;
-        if self.segs.front().is_some_and(Vec::is_empty) {
+        if took == front_len {
             self.segs.pop_front();
         }
         self.charge_queue();
-        Ok((took, tail))
+        Ok(took)
     }
 
     /// Feeds the packed stream until every worker has something to do, the
@@ -2887,7 +3113,7 @@ impl<R: Read> Lzma2MtReader<R> {
                     // run the ration stands, because a piece there can run on
                     // past the end of the run being chased.
                     let ration = if self.runs_seen == 0 {
-                        self.segs.front().map_or(0, Vec::len).max(MT_INPUT_CHUNK)
+                        self.segs.front().map_or(0, Piece::len).max(MT_INPUT_CHUNK)
                     } else {
                         MT_INPUT_CHUNK
                     };
@@ -2929,6 +3155,12 @@ impl<R: Read> Lzma2MtReader<R> {
                     if let Some(&next) = self.run_ends.get(reached) {
                         end = end.min(next);
                     }
+                }
+            }
+            if self.run_ends.len() >= MT_FEED_RUNS {
+                let reached = self.run_ends.partition_point(|&e| e <= self.fed_to);
+                if let Some(&last) = self.run_ends.get(reached + MT_FEED_RUNS - 1) {
+                    end = end.min(last);
                 }
             }
             let offered = usize::try_from(end - self.fed_to).unwrap_or(usize::MAX);
@@ -2978,7 +3210,7 @@ impl<R: Read> Drop for Lzma2MtReader<R> {
                 self.decoder.chase_decoded_bytes() >> 20,
                 t.out_bytes >> 20,
                 self.decoder.runs_claimed(),
-                t.moved >> 20,
+                self.moved >> 20,
                 t.resizes,
                 t.refusals,
                 t.copied_feeds,
@@ -3282,6 +3514,7 @@ pub(crate) fn lzma2_decoder<R: Read>(
             unpacked_len,
             widen_to,
         } => {
+            let folds = (!splits.is_empty()).then(|| Arc::clone(&control));
             let mut rd = Lzma2MtReader::new(
                 input,
                 dict_prop,
@@ -3291,6 +3524,12 @@ pub(crate) fn lzma2_decoder<R: Read>(
                 &splits,
                 window,
             )?;
+            if let Some(control) = folds {
+                // The ranges asked for are the files and the whole block.
+                let mut boundaries = splits;
+                boundaries.push(unpacked_len);
+                control.fold_between(boundaries);
+            }
             rd.input_left = lzma2_packed_bound(unpacked_len);
             rd.widen_to = widen_to;
             Ok(Lzma2Coder::Adaptive(Box::new(rd)))
@@ -4775,7 +5014,11 @@ mod stall_tests {
             if rd.run_size().1 > 0 {
                 target = rd.backlog_target() / rd.affordable_threads();
             }
-            widest = rd.segs.iter().map(Vec::capacity).fold(widest, usize::max);
+            widest = rd
+                .segs
+                .iter()
+                .map(super::Piece::capacity)
+                .fold(widest, usize::max);
             match rd.read(&mut buf).expect("decode") {
                 0 => break,
                 n => got.extend_from_slice(&buf[..n]),
@@ -4977,7 +5220,7 @@ mod stall_tests {
         assert_eq!(rd.runs_fed(), 2);
 
         // The piece that closes it goes over whole: no refusal, no page.
-        let queued = rd.segs.front().map_or(0, Vec::len);
+        let queued = rd.segs.front().map_or(0, super::Piece::len);
         let given = rd.hand_over(queued, false).expect("feed");
         assert_eq!(given, queued, "the whole piece should be taken");
         let t = rd.trace.as_ref().expect("the trace this test turned on");
@@ -5338,6 +5581,180 @@ mod stall_tests {
             out.push(0x5D);
         }
         out.resize(out.len() + packed as usize, 0xAA);
+    }
+
+    /// `runs` runs of one stored byte each, four packed bytes a run, and the
+    /// bytes they decode to.
+    fn tiny_runs(runs: usize) -> (Vec<u8>, Vec<u8>) {
+        let mut packed = Vec::with_capacity(runs * 4 + 1);
+        let mut plain = Vec::with_capacity(runs);
+        for run in 0..runs {
+            let byte = (run * 31 + run / 251) as u8;
+            packed.extend_from_slice(&[0x01, 0x00, 0x00, byte]);
+            plain.push(byte);
+        }
+        packed.push(0x00);
+        (packed, plain)
+    }
+
+    /// Cutting a read into runs copies each byte a bounded number of times,
+    /// however many runs the read holds. At one thread every run goes over
+    /// on its own.
+    #[test]
+    fn handing_over_tiny_runs_copies_in_proportion_to_the_input() {
+        // A little over one read, all of it runs of four bytes.
+        let (packed, plain) = tiny_runs(super::MT_INPUT_READ_BYTES / 4 + 3000);
+        for threads in [1, 2, 4] {
+            let (mut rd, _control) = reader_limited(Cursor::new(packed.clone()), threads, 64 << 20);
+            let mut out = Vec::new();
+            rd.read_to_end(&mut out).expect("decode");
+            assert!(out == plain, "threads={threads}: the decode differs");
+            assert!(
+                rd.moved <= 4 * packed.len() as u64,
+                "threads={threads}: {} bytes moved for {} of input",
+                rd.moved,
+                packed.len()
+            );
+        }
+    }
+
+    /// A read of tiny runs is walked to its end, not cut where the scanner
+    /// pauses and carried over, and what is kept about its runs is charged
+    /// with the queue.
+    #[test]
+    fn a_read_of_tiny_runs_is_walked_whole_and_its_run_ends_are_charged() {
+        let (packed, _plain) = tiny_runs(super::MT_INPUT_READ_BYTES / 2);
+        let (mut rd, _control) = reader_limited(Cursor::new(packed), 4, 64 << 20);
+        rd.refill().expect("read");
+        assert_eq!(rd.held, super::MT_INPUT_READ_BYTES);
+        assert!(rd.carry.is_empty());
+        let runs = super::MT_INPUT_READ_BYTES / 4 - 1;
+        assert_eq!(rd.runs_seen, runs as u64);
+        let pieces: usize = rd.segs.iter().map(super::Piece::capacity).sum();
+        assert!(rd.queue_bytes() >= (pieces + 2 * 8 * runs) as u64);
+    }
+
+    /// One feed gives the decoder a bounded number of runs, so what it
+    /// records of them between drains is bounded too.
+    #[test]
+    fn one_feed_hands_over_a_bounded_number_of_runs() {
+        let (packed, plain) = tiny_runs(20_000);
+        let (mut rd, _control) = reader_limited(Cursor::new(packed), 4, 64 << 20);
+        assert!(rd.pump_input(1, false).expect("feed"));
+        assert!(rd.runs_fed() > 0);
+        assert!(
+            rd.runs_fed() <= super::MT_FEED_RUNS as u64,
+            "{} runs in one feed",
+            rd.runs_fed()
+        );
+        let mut out = Vec::new();
+        rd.read_to_end(&mut out).expect("decode");
+        assert!(out == plain, "the decode differs");
+    }
+
+    /// A piece offered, refused and offered again is moved down once; after
+    /// that it is lent from where it is, and decodes to the same bytes.
+    #[test]
+    fn a_piece_offered_again_and_again_is_moved_once() {
+        let mut piece = super::Piece::new((0..100u8).collect());
+        assert_eq!(piece.settle(), 0);
+        piece.at = 10;
+        assert_eq!(piece.settle(), 90);
+        assert_eq!(piece.rest(), (10..100u8).collect::<Vec<_>>());
+        piece.at = 10;
+        assert_eq!(piece.settle(), 0);
+        assert_eq!(piece.rest(), (20..100u8).collect::<Vec<_>>());
+        // Less than half the allocation is copied out to its own size.
+        piece.at = 60;
+        assert_eq!(piece.settle(), 30);
+        assert_eq!(piece.capacity(), 30);
+        assert_eq!(piece.rest(), (70..100u8).collect::<Vec<_>>());
+
+        let (packed, plain) = stream(12, 4);
+        let (mut rd, _control) = reader(Cursor::new(packed), 2);
+        rd.refill().expect("read");
+        assert_eq!(rd.feed_front_by_copy(7).expect("feed"), 7);
+        rd.segs.front_mut().expect("queued").moved_down = true;
+        let moved = rd.moved;
+        let rest = rd.segs.front().expect("queued").len();
+        assert_eq!(rd.hand_over(rest, false).expect("feed"), rest);
+        assert_eq!(rd.moved, moved, "a lent piece is not copied");
+        let mut out = Vec::new();
+        rd.read_to_end(&mut out).expect("decode");
+        assert!(out == plain, "the decode differs");
+    }
+
+    /// The checksums of a stream of tiny runs are held as one piece per
+    /// file, and still answer for every file and for the whole block.
+    #[test]
+    fn the_checksums_of_tiny_runs_are_joined_between_file_boundaries() {
+        let (packed, plain) = tiny_runs(20_000);
+        let splits = vec![100u64, 101, 9_000];
+        let control = Arc::new(Lzma2Control::new(2));
+        let plan = super::Lzma2Plan::Adaptive {
+            threads: 2,
+            memory_limit: 64 << 20,
+            control: Arc::clone(&control),
+            splits: splits.clone(),
+            unpacked_len: plain.len() as u64,
+            widen_to: 2,
+        };
+        let mut rd =
+            super::lzma2_decoder(Cursor::new(packed), DICT_PROP, plan, None).expect("build");
+        let mut buf = [0u8; 1000];
+        let mut out = Vec::new();
+        loop {
+            match rd.read(&mut buf).expect("decode") {
+                0 => break,
+                n => out.extend_from_slice(&buf[..n]),
+            }
+        }
+        assert!(out == plain, "the decode differs");
+        // A piece per file, and nothing for the 20,000 runs behind them.
+        assert_eq!(
+            control.folder.lock().expect("folder").pieces.len(),
+            splits.len() + 1
+        );
+        let mut start = 0;
+        for end in splits.into_iter().chain([plain.len() as u64]) {
+            assert_eq!(
+                control.folded(start, end - start),
+                Some(lzma_turbo::crc::crc32(&plain[start as usize..end as usize])),
+                "{start}..{end}"
+            );
+            start = end;
+        }
+        assert_eq!(
+            control.folded(0, plain.len() as u64),
+            Some(lzma_turbo::crc::crc32(&plain))
+        );
+    }
+
+    /// Pieces that arrive out of order are joined once what is between them
+    /// arrives, and never across a boundary.
+    #[test]
+    fn pieces_out_of_order_are_joined_up_to_the_boundaries() {
+        let data = payload(64, 5);
+        let mut folded = super::FoldedChecks {
+            apart: Some(vec![32]),
+            ..Default::default()
+        };
+        let push = |folded: &mut super::FoldedChecks, at: usize, len: usize| {
+            let crc = lzma_turbo::crc::crc32(&data[at..at + len]);
+            folded.push(at as u64, len as u64, crc);
+        };
+        for at in [8, 24, 40, 0, 56, 16, 48, 32] {
+            push(&mut folded, at, 8);
+        }
+        assert_eq!(folded.pieces.len(), 2);
+        for (at, len) in [(0, 32), (32, 32), (0, 64)] {
+            assert_eq!(
+                folded.range(at as u64, len as u64),
+                Some(lzma_turbo::crc::crc32(&data[at..at + len]))
+            );
+        }
+        assert_eq!(folded.range(0, 8), None, "joined away");
+        assert_eq!(folded.range(0, 65), None, "past the end");
     }
 
     fn copy_chunks(out: &mut Vec<u8>, first: u8, len: usize) {

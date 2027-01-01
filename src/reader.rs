@@ -25,9 +25,7 @@ use crate::{
     codec::filter::bcj2::Bcj2Reader,
     codec::lzma_turbo::{Lzma2Control, Lzma2Handle, Lzma2Progress, PackedInput},
     container::{ArchiveLimits, BlockCompletion, SubStreamCompletion},
-    decoder::{
-        DecodeOptions, DecodeRead, add_decoder, check_chain_memory, unsized_coders_memory_kb,
-    },
+    decoder::{DecodeOptions, DecodeRead, add_decoder, admit_chain},
     error::{Error, Limit},
     pipeline::{Chain, Stage},
     positional::{ReadAt, ReadAtCursor},
@@ -1189,6 +1187,7 @@ impl Archive {
                 password,
                 true,
                 &DecodeOptions::header(limits),
+                &std::cell::Cell::new(0),
             )
         } else {
             Self::try_to_locale_end_header(
@@ -1280,6 +1279,11 @@ impl Archive {
     /// The buffer is scratch of at most a megabyte and never over the memory
     /// limit. A candidate is charged for its own bytes, not for the bytes
     /// searched before it.
+    ///
+    /// A candidate that parses to no entries is passed over, and what it cost
+    /// counts against [`RECOVERY_WORK_BYTES`], shared by the whole search:
+    /// every candidate runs to the end of the file, so that a megabyte of them
+    /// could otherwise parse, or decode, the same bytes over and over.
     fn try_to_locale_end_header<R: Read + Seek>(
         reader: &mut R,
         reader_len: u64,
@@ -1308,6 +1312,7 @@ impl Archive {
         reader.seek(SeekFrom::Start(window_start))?;
         reader.read_exact(&mut window)?;
 
+        let work = std::cell::Cell::new(0);
         for pos in (window_start..reader_len - 1).rev() {
             let nid = window[(pos - window_start) as usize];
             if nid != K_ENCODED_HEADER && nid != K_HEADER {
@@ -1332,7 +1337,7 @@ impl Archive {
             let result = match header {
                 // Only the candidate is charged, as `init_archive` charges it.
                 Some(header) => {
-                    Self::parse_next_header(header, reader, password, opts, header.len())
+                    Self::parse_next_header(header, reader, password, opts, header.len(), &work)
                         .and_then(|archive| Self::finish_archive(archive, reader_len, opts))?
                 }
                 // Not inside the window: only when the start header is not at
@@ -1347,10 +1352,20 @@ impl Archive {
                     password,
                     false,
                     opts,
+                    &work,
                 )?,
             };
             if !result.files.is_empty() {
                 return Ok(result);
+            }
+            // Only candidates passed over are refused on, so an end header
+            // that is found costs what opening it in place would.
+            if work.get() > RECOVERY_WORK_BYTES {
+                return Err(Error::limit(
+                    Limit::RecoveryWork,
+                    RECOVERY_WORK_BYTES,
+                    work.get(),
+                ));
             }
         }
 
@@ -1417,7 +1432,14 @@ impl Archive {
                     next_header_size: reader_len - pos,
                     next_header_crc: 0,
                 };
-                let result = Self::init_archive(reader, start_header, password, false, opts)?;
+                let result = Self::init_archive(
+                    reader,
+                    start_header,
+                    password,
+                    false,
+                    opts,
+                    &std::cell::Cell::new(0),
+                )?;
 
                 if !result.files.is_empty() {
                     return Ok(result);
@@ -1435,6 +1457,7 @@ impl Archive {
         password: &Password,
         verify_crc: bool,
         opts: &DecodeOptions<'_>,
+        work: &std::cell::Cell<u64>,
     ) -> Result<Self, Error> {
         // The caller's own bound comes first: this number is read out of the
         // archive's first 32 bytes and the header below is buffered in full.
@@ -1497,7 +1520,7 @@ impl Archive {
             return Ok(Archive::default());
         }
 
-        let archive = Self::parse_next_header(&buf, reader, password, opts, buf.len())?;
+        let archive = Self::parse_next_header(&buf, reader, password, opts, buf.len(), work)?;
         // Like CDbEx::FillLinks, stream maps depend only on parsed metadata.
         // Release the plain header before allocating those final maps, rather
         // than keeping both complete representations live (a decoded header
@@ -1508,13 +1531,20 @@ impl Archive {
 
     /// Parses a next header of `next_header.len()` bytes, decoding it first if
     /// it is a compressed one, whose packed stream is read from `reader`.
+    ///
+    /// Adds to `work` the bytes this took: those parsed, the tables and
+    /// buffers they asked for, and, for a compressed header, its packed stream
+    /// and what every coder of its chain declares it produces. The last
+    /// coder's output counts as decoded and again as the buffer it fills.
     fn parse_next_header<R: Read + Seek>(
         next_header: &[u8],
         reader: &mut R,
         password: &Password,
         opts: &DecodeOptions<'_>,
         buffered: usize,
+        work: &std::cell::Cell<u64>,
     ) -> Result<Self, Error> {
+        let spend = |bytes: u64| work.set(work.get().saturating_add(bytes));
         let used = std::cell::Cell::new(buffered as u64);
         let bounds = HeaderBounds::new(next_header.len(), opts.limits, &used);
         let decoded;
@@ -1543,6 +1573,15 @@ impl Archive {
             // does: a damaged plain header is damage under any password.
             let encrypted = archive.blocks.first().is_some_and(Block::is_encrypted);
             decoded = read_decoded_header(&mut out_reader, buf_size, encrypted)?;
+            spend((next_header.len() - buf_reader.len()) as u64);
+            spend(archive.pack_sizes.first().copied().unwrap_or(0));
+            // Every coder's output, not only the last one's: a chain can
+            // expand a few bytes and reduce them again.
+            if let Some(block) = archive.blocks.first() {
+                for index in 0..block.coders.len() {
+                    spend(block.get_unpack_size_at_index(index));
+                }
+            }
             archive = Archive::default();
             buf_reader = decoded.as_slice();
             nid = buf_reader.read_u8()?;
@@ -1583,6 +1622,8 @@ impl Archive {
                 .iter()
                 .map(|block| block.num_unpack_sub_streams),
         )?;
+        spend(header.position());
+        spend(used.get() - buffered as u64);
         Ok(archive)
     }
 
@@ -1714,38 +1755,38 @@ impl Archive {
         }
         let unpack_size = usize::try_from(declared_unpack)
             .map_err(|_| Error::corrupted("encoded header unpack size out of range"))?;
-        // Each coder is checked against the memory limit as it is built, which
-        // alone lets a chain of them hold the limit several times over; the
-        // chain is refused here, as a whole, before any of them allocates.
+        // At most the sized coders are checked against the memory limit as
+        // they are built, each alone; the chain is admitted here as a whole,
+        // filters and fixed-size codecs included, before any of it allocates.
         bounds.charge::<u8>(unpack_size)?;
         let coder_sizes = || {
             block
                 .ordered_coder_iter()
                 .map(|(index, coder)| (coder, block.get_unpack_size_at_index(index)))
         };
-        let reserved_kb = check_chain_memory(coder_sizes(), opts.limits, 0)?;
-        let unsized_kb = unsized_coders_memory_kb(coder_sizes());
         let opts = &opts
-            .reserving(reserved_kb, unsized_kb)
+            .reserving(admit_chain(coder_sizes, opts.limits, 0)?)
             .decrypting(block.is_encrypted());
         let pack_size = archive.pack_sizes[first_pack_stream_index];
         let input_reader = BoundedReader::new(reader, pack_size);
         let mut decoder: Box<dyn Read> = Box::new(input_reader);
         let mut decoder = if coder_len > 0 {
-            for (index, coder) in block.ordered_coder_iter() {
+            let mut coders = block.ordered_coder_iter().peekable();
+            while let Some((index, coder)) = coders.next() {
                 if coder.num_in_streams() != 1 || coder.num_out_streams() != 1 {
                     return Err(Error::unsupported(
                         "Multi input/output stream coders are not yet supported",
                     ));
                 }
-                let next = add_decoder(
-                    decoder,
-                    block.get_unpack_size_at_index(index),
-                    coder,
-                    password,
-                    opts,
-                )?;
-                decoder = Box::new(next);
+                let len = block.get_unpack_size_at_index(index);
+                let next = add_decoder(decoder, len, coder, password, opts)?;
+                // The header itself is read to its size and no further; what
+                // one coder makes for the next is held to its size here.
+                decoder = if coders.peek().is_some() {
+                    Box::new(crate::pipeline::DeclaredOutput::new(next, len))
+                } else {
+                    Box::new(next)
+                };
             }
             decoder
         } else {
@@ -2324,6 +2365,13 @@ impl Archive {
             if block.num_unpack_sub_streams == 0 {
                 continue;
             }
+            // Only the last size of a block is implied. 7-Zip refuses a header
+            // that leaves out the others too.
+            if block.num_unpack_sub_streams > 1 && nid != K_SIZE {
+                return Err(Error::corrupted(
+                    "block has several sub-streams and no sub-stream sizes",
+                ));
+            }
             let mut sum: u64 = 0;
             if nid == K_SIZE {
                 for _i in 0..block.num_unpack_sub_streams - 1 {
@@ -2677,6 +2725,11 @@ impl Archive {
         Ok(())
     }
 }
+
+/// The most work, in bytes as `Archive::parse_next_header` counts them, that
+/// the search for a lost end header spends on candidates that hold no entries:
+/// sixteen times the megabyte it searches.
+const RECOVERY_WORK_BYTES: u64 = 16 << 20;
 
 /// What the header is allowed to claim, and what it is being read out of.
 ///
@@ -3474,14 +3527,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
         crate::container::check_aes_coders(block.coders.iter(), opts.limits)?;
         // The chain as a whole against the memory limit, before any coder is
         // built; see `read_encoded_header`. Under `ArchiveReader::with_limits`
-        // this never refuses anything: the up-front check charges each sized
-        // coder the same figure this does, rounded to the same whole KiB (see
-        // `container::coder_memory_split`), and every other coder and the
-        // pack-stream buffer at no less. It is what bounds a `BlockDecoder`
-        // built with limits of its own.
-        let (reserved_kb, unsized_kb) = if block.total_input_streams()
-            > block.total_output_streams()
-        {
+        // this never refuses anything: the up-front check charges each coder
+        // at no less than this does, rounded to the same whole KiB (see
+        // `container::coder_memory_split`), and the pack-stream buffer as
+        // well. It is what bounds a `BlockDecoder` built with limits of its
+        // own.
+        let memory = if block.total_input_streams() > block.total_output_streams() {
             // Every coder of a multi-stream graph is built.
             let graph = || {
                 block
@@ -3490,10 +3541,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     .enumerate()
                     .map(|(index, coder)| (coder, block.get_unpack_size_at_index(index)))
             };
-            (
-                check_chain_memory(graph(), opts.limits, 0)?,
-                unsized_coders_memory_kb(graph()),
-            )
+            admit_chain(graph, opts.limits, 0)?
         } else {
             // Under the chain, the pack stream's read buffer (below).
             let chain = || {
@@ -3501,12 +3549,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     .ordered_coder_iter()
                     .map(|(index, coder)| (coder, block.get_unpack_size_at_index(index)))
             };
-            (
-                check_chain_memory(chain(), opts.limits, crate::decoder::INPUT_BUF_SIZE / 1024)?,
-                unsized_coders_memory_kb(chain()),
-            )
+            admit_chain(chain, opts.limits, crate::decoder::INPUT_BUF_SIZE / 1024)?
         };
-        let mut opts = opts.reserving(reserved_kb, unsized_kb);
+        let mut opts = opts.reserving(memory);
         if block.total_input_streams() > block.total_output_streams() {
             return Self::build_decode_stack2(source, archive, block_index, password, &opts);
         }
@@ -4770,6 +4815,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     files_verified: true,
                     reserved_kb: 0,
                     unsized_kb: 0,
+                    zstd_coders: 0,
                     encrypted: self.archive.blocks[block_index].is_encrypted(),
                 };
                 self.lzma2.set_block_index(block_index);
@@ -5230,8 +5276,9 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
     ///
     /// The header has already been parsed by the time a caller holds a
     /// [`BlockDecoder`], so only the decoder-memory half of [`ArchiveLimits`]
-    /// applies here; it bounds the block's coder chain, summed, before any of
-    /// it is built ([`Error::MaxMemLimited`], located in the block).
+    /// applies here; it bounds the block's whole coder chain, summed, filters
+    /// and fixed-size codecs included, before any of it is built
+    /// ([`Error::MaxMemLimited`], located in the block).
     pub fn with_limits(
         thread_count: u32,
         block_index: usize,
@@ -5374,7 +5421,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
         // checksums the pieces of its own output between those points, and no
         // CRC-32 is ever computed on the thread delivering the bytes.
         let splits = if verify_checksums {
-            Self::file_boundaries(archive, block_index)
+            Self::file_boundaries(archive, block_index)?
         } else {
             Vec::new()
         };
@@ -5393,6 +5440,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             // this thread or folded from the workers'.
             files_verified: verify_checksums,
             unsized_kb: 0,
+            zstd_coders: 0,
             reserved_kb: 0,
             encrypted: archive.blocks[block_index].is_encrypted(),
         };
@@ -5559,7 +5607,9 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
                 if matched.is_some() && file.has_crc {
                     each.checked(file_index)?;
                 }
-                unpacked_offset += file.size;
+                // A caller's own archive can claim any size for its last file,
+                // which the callback need not have read.
+                unpacked_offset = unpacked_offset.saturating_add(file.size);
                 sub_stream += 1;
                 if !owed.queue.is_empty() && consumed == unpack_size {
                     // The last byte of the stream is out. The coder publishes
@@ -5657,7 +5707,11 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
     /// Empty when there is nothing to gain — a block whose only checksum is
     /// its own needs no interior boundary, and one with no checksums at all
     /// needs none either.
-    fn file_boundaries(archive: &Archive, block_index: usize) -> Vec<u64> {
+    ///
+    /// # Errors
+    /// Sizes that sum past `u64::MAX`, which a caller's own [`Archive`] can
+    /// hold whatever the parser refuses.
+    fn file_boundaries(archive: &Archive, block_index: usize) -> Result<Vec<u64>, Error> {
         let block = &archive.blocks[block_index];
         // The workers checksum what the LZMA2 coder produces. That is the
         // block's output only when LZMA2 *is* the block's coder: a filter
@@ -5687,7 +5741,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
                         .any(|pair| pair.out_index == index as u64)
             });
         if block.coders.len() != 1 && stored_chain(block).is_none() && !bzip2_output {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let files = &archive.files[block_file_range(archive, block_index)];
         let mut offsets = Vec::new();
@@ -5699,22 +5753,24 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
                 if at != 0 {
                     offsets.push(at);
                 }
-                at += file.size;
+                at = at
+                    .checked_add(file.size)
+                    .ok_or_else(|| Error::corrupted("block's file sizes overflow"))?;
             }
         }
         if !wanted {
             // Nothing in this block is checked, so there is nothing to compute
             // and no reason to make the workers do it.
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if offsets.is_empty() {
             // One stream: its range is the whole block, which a worker
             // checksums without being given any interior point. The plan still
             // has to be asked for, and an offset past the end of the stream is
             // how it is asked for with no point inside it.
-            return vec![u64::MAX];
+            return Ok(vec![u64::MAX]);
         }
-        offsets
+        Ok(offsets)
     }
 }
 
@@ -7313,6 +7369,25 @@ mod block_checksum_tests {
         assert!(Error::from(err).is_checksum_failure());
     }
 
+    /// Sizes that sum past `u64::MAX`, which only a caller's own archive can
+    /// hold, are an error and not an overflow.
+    #[test]
+    fn file_sizes_that_overflow_are_a_typed_error() {
+        let (mut source, mut archive) = one_file_with_a_wrong_borrowed_crc();
+        archive.files.push(archive.files[0].clone());
+        archive.files[0].size = u64::MAX;
+        archive.stream_map.file_block_index.push(Some(0));
+        archive.blocks[0].num_unpack_sub_streams = 2;
+        assert!(matches!(
+            BlockDecoder::<Cursor<Vec<u8>>>::file_boundaries(&archive, 0),
+            Err(Error::Corrupted(_))
+        ));
+        let password = Password::empty();
+        BlockDecoder::new(1, 0, &archive, &password, &mut source)
+            .for_each_entries(&mut |_, _| panic!("no file is announced"))
+            .expect_err("sizes overflow");
+    }
+
     #[test]
     fn public_file_and_block_crc_values_are_not_narrowed() {
         let (mut source, mut archive) = one_file_with_a_wrong_borrowed_crc();
@@ -7563,7 +7638,11 @@ mod chain_plan_tests {
             .unwrap()
             .1;
         assert_eq!(output.encoder_method_id(), EncoderMethod::ID_BZIP2);
-        assert!(BlockDecoder::<Cursor<Vec<u8>>>::file_boundaries(&archive, 0).is_empty());
+        assert!(
+            BlockDecoder::<Cursor<Vec<u8>>>::file_boundaries(&archive, 0)
+                .unwrap()
+                .is_empty()
+        );
         crate::decoder::PARALLEL_LZMA2_PLANS.with(|plans| plans.set(0));
         let mut actual = Vec::new();
         BlockDecoder::new(4, 0, &archive, &password, &mut source)
