@@ -2005,64 +2005,36 @@ impl Archive {
                     }
                 }
                 K_C_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kCTime Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_creation_date = times_defined.contains(i);
-                        if file.has_creation_date {
-                            file.creation_date = header.read_u64()?.into();
+                    read_values(header, &mut files, "kCTime", |file, value| {
+                        file.has_creation_date = value.is_some();
+                        if let Some(value) = value {
+                            file.creation_date = u64::from_le_bytes(value).into();
                         }
-                    }
+                    })?;
                 }
                 K_A_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kATime Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_access_date = times_defined.contains(i);
-                        if file.has_access_date {
-                            file.access_date = header.read_u64()?.into();
+                    read_values(header, &mut files, "kATime", |file, value| {
+                        file.has_access_date = value.is_some();
+                        if let Some(value) = value {
+                            file.access_date = u64::from_le_bytes(value).into();
                         }
-                    }
+                    })?;
                 }
                 K_M_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kMTime Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_last_modified_date = times_defined.contains(i);
-                        if file.has_last_modified_date {
-                            file.last_modified_date = header.read_u64()?.into();
+                    read_values(header, &mut files, "kMTime", |file, value| {
+                        file.has_last_modified_date = value.is_some();
+                        if let Some(value) = value {
+                            file.last_modified_date = u64::from_le_bytes(value).into();
                         }
-                    }
+                    })?;
                 }
                 K_WIN_ATTRIBUTES => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kWinAttributes Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_windows_attributes = times_defined.contains(i);
-                        if file.has_windows_attributes {
-                            file.windows_attributes = header.read_u32()?;
+                    read_values(header, &mut files, "kWinAttributes", |file, value| {
+                        file.has_windows_attributes = value.is_some();
+                        if let Some(value) = value {
+                            file.windows_attributes = u32::from_le_bytes(value);
                         }
-                    }
+                    })?;
                 }
                 K_START_POS => {
                     return Err(Error::unsupported(
@@ -2899,6 +2871,49 @@ fn read_variable_u64<R: Read>(reader: &mut R) -> io::Result<u64> {
     Ok(value)
 }
 
+/// Reads a property that holds one `N`-byte value for each entry that defines
+/// it, and hands every entry its value, or `None`.
+fn read_values<R: io::BufRead, const N: usize>(
+    header: &mut R,
+    files: &mut [ArchiveEntry],
+    property: &str,
+    set: impl Fn(&mut ArchiveEntry, Option<[u8; N]>),
+) -> Result<(), Error> {
+    let defined = match header.read_u8()? {
+        0 => Some(read_bits(header, files.len())?),
+        _ => None,
+    };
+    let external = header.read_u8()?;
+    if external != 0 {
+        return Err(Error::unsupported(format!(
+            "{property} Unimplemented:external={external}"
+        )));
+    }
+    if defined.is_none()
+        && let Ok(bytes) = header.fill_buf()
+        && let Some(values) = bytes.as_chunks::<N>().0.get(..files.len())
+    {
+        for (file, value) in files.iter_mut().zip(values) {
+            set(file, Some(*value));
+        }
+        header.consume(files.len() * N);
+        return Ok(());
+    }
+    // Some entries have no value, or the buffer does not hold them all: read
+    // a value at a time, which decides the error if the header ends early.
+    for (i, file) in files.iter_mut().enumerate() {
+        let value = if defined.as_ref().is_none_or(|defined| defined.contains(i)) {
+            let mut value = [0; N];
+            header.read_exact(&mut value)?;
+            Some(value)
+        } else {
+            None
+        };
+        set(file, value);
+    }
+    Ok(())
+}
+
 fn read_all_or_bits<R: Read>(header: &mut R, size: usize) -> io::Result<BitSet> {
     let all = header.read_u8()?;
     if all != 0 {
@@ -2943,17 +2958,22 @@ impl<R: io::BufRead> Iterator for NamesReader<'_, R> {
         if self.max_bytes <= self.read_bytes {
             return None;
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if let Ok(bytes) = self.reader.fill_buf() {
             // Peek only within this property and allow one extra unit for the NUL.
             let limit = (self.max_name_bytes & !1).saturating_add(2);
             let len = bytes.len().min(self.max_bytes - self.read_bytes).min(limit);
-            if let Some((name, used)) = crate::names::read(&bytes[..len], &mut self.cache) {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let name = crate::names::read(&bytes[..len], &mut self.cache);
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let name = read_buffered_name(&bytes[..len], &mut self.cache);
+            if let Some((name, used)) = name {
                 self.reader.consume(used);
                 self.read_bytes += used;
                 return Some(Ok(name));
             }
         }
+        // A name that is unterminated, over the limit, split across buffers or
+        // not valid UTF-16 is read a unit at a time, which decides its error.
         self.cache.clear();
         let mut buf = [0; 2];
         while self.read_bytes < self.max_bytes {
@@ -2977,6 +2997,186 @@ impl<R: io::BufRead> Iterator for NamesReader<'_, R> {
         }
 
         Some(String::from_utf16(&self.cache).map_err(|e| Error::corrupted(e.to_string())))
+    }
+}
+
+/// Decodes the NUL-terminated UTF-16LE name `bytes` starts with, and returns
+/// it with the bytes it took, its terminator included. `None`, with nothing
+/// consumed, if there is no terminator in `bytes` or the name is not valid.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn read_buffered_name(bytes: &[u8], cache: &mut Vec<u16>) -> Option<(String, usize)> {
+    let (units, _) = bytes.as_chunks::<2>();
+    let end = units.iter().position(|unit| *unit == [0, 0])?;
+    let used = (end + 1) * 2;
+    let units = &units[..end];
+    let seen = units
+        .iter()
+        .fold(0, |seen, unit| seen | u16::from_le_bytes(*unit));
+    let name = if seen < 0x80 {
+        let ascii = units.iter().map(|unit| unit[0]).collect();
+        String::from_utf8(ascii).ok()?
+    } else {
+        cache.clear();
+        cache.extend(units.iter().map(|unit| u16::from_le_bytes(*unit)));
+        String::from_utf16(cache).ok()?
+    };
+    Some((name, used))
+}
+
+#[cfg(test)]
+mod value_property_tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    const PROPERTIES: [(u8, usize, &str); 4] = [
+        (K_C_TIME, 8, "kCTime"),
+        (K_A_TIME, 8, "kATime"),
+        (K_M_TIME, 8, "kMTime"),
+        (K_WIN_ATTRIBUTES, 4, "kWinAttributes"),
+    ];
+
+    /// The entries and what is left of the input, or the error.
+    fn read(mut input: impl io::BufRead + Seek) -> Result<(String, Vec<u8>), String> {
+        let limits = ArchiveLimits::default();
+        let used = Cell::new(0);
+        let mut archive = Archive::default();
+        // As if the section ended a longer header, so that the count is never
+        // what a short input is refused for.
+        let bounds = HeaderBounds::new(1024, &limits, &used);
+        Archive::read_files_info(&mut input, &mut archive, bounds).map_err(|e| format!("{e:?}"))?;
+        let mut rest = Vec::new();
+        input.read_to_end(&mut rest).unwrap();
+        Ok((format!("{:?}", archive.files), rest))
+    }
+
+    /// Reads `data` as the header is read, and again through one-byte
+    /// buffers, which never hold a value and so take the value-at-a-time path.
+    fn read_both(data: &[u8]) -> Result<(String, Vec<u8>), String> {
+        let buffered = read(Cursor::new(data));
+        let single = io::BufReader::with_capacity(1, Cursor::new(data));
+        assert_eq!(buffered, read(single), "{data:?}");
+        buffered
+    }
+
+    /// The `i`th entry's value, with no two bytes of a property alike.
+    fn value(i: usize, width: usize) -> Vec<u8> {
+        (0..width).map(|b| (i * width + b + 1) as u8).collect()
+    }
+
+    fn is_defined(mask: Option<u16>, i: usize) -> bool {
+        mask.is_none_or(|mask| mask & (0x8000 >> i) != 0)
+    }
+
+    /// A files-info section of `count` entries without streams, up to and
+    /// including the values of one property. `mask` is its defined bits, most
+    /// significant first, or `None` for the all-defined form.
+    fn section(id: u8, width: usize, count: usize, mask: Option<u16>, external: u8) -> Vec<u8> {
+        let bits = count.div_ceil(8);
+        let mut body = vec![u8::from(mask.is_none())];
+        if let Some(mask) = mask {
+            body.extend(&mask.to_be_bytes()[..bits]);
+        }
+        body.push(external);
+        for i in (0..count).filter(|i| is_defined(mask, *i)) {
+            body.extend(value(i, width));
+        }
+        let mut data = vec![count as u8, K_EMPTY_STREAM, bits as u8];
+        data.extend(std::iter::repeat_n(0xff, bits));
+        data.extend([id, body.len() as u8]);
+        data.extend(body);
+        data
+    }
+
+    #[test]
+    fn values_reach_their_entries_on_both_paths() {
+        for (id, width, _) in PROPERTIES {
+            for count in [0, 1, 7, 8, 9, 15] {
+                for mask in [None, Some(0), Some(0xffff), Some(0xa5c3), Some(0x8001)] {
+                    let mut data = section(id, width, count, mask, 0);
+                    data.extend([K_END, 0xaa, 0xbb]);
+                    let expected: Vec<_> = (0..count)
+                        .map(|i| {
+                            let mut file = ArchiveEntry {
+                                is_directory: true,
+                                ..Default::default()
+                            };
+                            if is_defined(mask, i) {
+                                let mut raw = [0; 8];
+                                raw[..width].copy_from_slice(&value(i, width));
+                                let raw = u64::from_le_bytes(raw);
+                                match id {
+                                    K_C_TIME => {
+                                        file.has_creation_date = true;
+                                        file.creation_date = raw.into();
+                                    }
+                                    K_A_TIME => {
+                                        file.has_access_date = true;
+                                        file.access_date = raw.into();
+                                    }
+                                    K_M_TIME => {
+                                        file.has_last_modified_date = true;
+                                        file.last_modified_date = raw.into();
+                                    }
+                                    _ => {
+                                        file.has_windows_attributes = true;
+                                        file.windows_attributes = raw as u32;
+                                    }
+                                }
+                            }
+                            file
+                        })
+                        .collect();
+                    let expected = (format!("{expected:?}"), vec![0xaa, 0xbb]);
+                    assert_eq!(read_both(&data), Ok(expected), "{id:#x} {count} {mask:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_values_fail_alike_on_both_paths() {
+        for (id, width, name) in PROPERTIES {
+            for mask in [None, Some(0xa5c3)] {
+                let data = section(id, width, 9, mask, 0);
+                for len in 0..=data.len() {
+                    // Without the end marker even the whole of it is short.
+                    read_both(&data[..len]).unwrap_err();
+                }
+
+                // The values win over the declared size, and bytes past them
+                // are read as the next property.
+                let size_at = 1 + 2 + 2 + 1;
+                for size in [0, 1, 0x7f] {
+                    let mut wrong = data.clone();
+                    wrong[size_at] = size;
+                    wrong.push(K_END);
+                    read_both(&wrong).unwrap();
+                }
+                let mut long = data.clone();
+                long[size_at] += 3;
+                long.extend([0x7e, 1, 0xff, K_END, 0xaa]);
+                assert_eq!(read_both(&long).unwrap().1, [0xaa]);
+
+                let external = section(id, width, 9, mask, 2);
+                let error = read_both(&external).unwrap_err();
+                assert!(
+                    error.contains(&format!("{name} Unimplemented:external=2")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    /// A second, partly defined, property clears the flags of the first.
+    #[test]
+    fn a_repeated_property_keeps_undefined_values() {
+        for (id, width, _) in PROPERTIES {
+            let mut data = section(id, width, 9, None, 0);
+            data.extend(&section(id, width, 9, Some(0xa5c3), 0)[5..]);
+            data.push(K_END);
+            read_both(&data).unwrap();
+        }
     }
 }
 
@@ -3028,6 +3228,67 @@ mod name_property_tests {
             let mut names = NamesReader::new(&mut input, len * 2, usize::MAX);
             assert_eq!(names.next().unwrap().unwrap(), text);
             assert_eq!(input.position(), (len * 2) as u64);
+        }
+    }
+
+    /// Every name up to the first error, that error, and what is left of the
+    /// input if there was none.
+    fn read_names(
+        mut input: impl io::BufRead,
+        max_bytes: usize,
+        max_name_bytes: usize,
+    ) -> (Vec<String>, Result<Vec<u8>, String>) {
+        let mut names = Vec::new();
+        for name in NamesReader::new(&mut input, max_bytes, max_name_bytes) {
+            match name {
+                Ok(name) => names.push(name),
+                Err(e) => return (names, Err(format!("{e:?}"))),
+            }
+        }
+        let mut rest = Vec::new();
+        input.read_to_end(&mut rest).unwrap();
+        (names, Ok(rest))
+    }
+
+    #[test]
+    fn buffered_names_match_unit_at_a_time() {
+        let mut inputs: Vec<Vec<u8>> = [
+            "",
+            "\0",
+            "\0\0a\0",
+            "dir/file.txt\0b\0",
+            "\u{7f}\0\u{80}\0\u{ff}\0\u{100}\0",
+            "abcdefgh東京\0é\0🚀x\0",
+            "unterminated",
+            "a\0unterminated 東",
+        ]
+        .map(utf16)
+        .into();
+        // Lone surrogates: high before a unit, high before the NUL, low alone.
+        for units in [
+            &[0x61, 0xd800, 0x62, 0, 0x63, 0][..],
+            &[0x61, 0, 0xd83d, 0, 0x63, 0][..],
+            &[0xde80, 0, 0x63, 0][..],
+        ] {
+            inputs.push(
+                units
+                    .iter()
+                    .flat_map(|unit: &u16| unit.to_le_bytes())
+                    .collect(),
+            );
+        }
+        for data in &inputs {
+            // Properties that end early, on half a unit, and past the input.
+            for max_bytes in 0..=data.len() + 3 {
+                for limit in (0..=data.len() + 3).chain([usize::MAX - 1, usize::MAX]) {
+                    let buffered = read_names(Cursor::new(data), max_bytes, limit);
+                    // One byte never holds a unit, so every name here takes
+                    // the unit-at-a-time path.
+                    let single = io::BufReader::with_capacity(1, Cursor::new(data));
+                    let expected = read_names(single, max_bytes, limit);
+                    assert_eq!(buffered, expected, "{data:?} {max_bytes} {limit}");
+                }
+            }
         }
     }
 
