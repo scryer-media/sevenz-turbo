@@ -18,7 +18,12 @@
 #
 # FUZZ_WITHHOLD=1 keeps a failing run's output, and with it the input and the
 # trace, out of the log: a failure on a crafted archive is a security report
-# (SECURITY.md), and a CI log is public.
+# (SECURITY.md), and a CI log is public. With FUZZ_RETAIN_DIR and
+# FUZZ_AGE_RECIPIENT (an age public key) also set, the output and the failing
+# inputs are written to that directory as fuzz-failure-<target>.tar.age,
+# encrypted to that key, so only the holder of its private half reads them:
+#
+#   age -d -i <key file> fuzz-failure-<target>.tar.age | tar -x
 set -euo pipefail
 
 root="$(cd "$(dirname -- "$0")/../.." && pwd)"
@@ -84,6 +89,19 @@ if written == 0:
 PY
 }
 
+# Encrypts the output in "$2" and the failing inputs of target "$1" into
+# FUZZ_RETAIN_DIR, and says whether it did.
+retain_failure() {
+  if [ -z "${FUZZ_RETAIN_DIR:-}" ] || [ -z "${FUZZ_AGE_RECIPIENT:-}" ] || ! command -v age >/dev/null; then
+    echo "The failing input was not kept." >&2
+    return
+  fi
+  mkdir -p "$FUZZ_RETAIN_DIR" "fuzz/artifacts/$1"
+  tar -c -C "$(dirname -- "$2")" "$(basename -- "$2")" -C "$root/fuzz/artifacts" "$1" \
+    | age -r "$FUZZ_AGE_RECIPIENT" -o "$FUZZ_RETAIN_DIR/fuzz-failure-$1.tar.age"
+  echo "The output and the failing input are kept, encrypted, as fuzz-failure-$1.tar.age." >&2
+}
+
 # Fills "$2" with the fixed inputs of target "$1".
 fixed_inputs() {
   mkdir -p "$2"
@@ -139,7 +157,7 @@ case "$cmd" in
       grep '^stat::' "$work/log" || true
     else
       echo "fuzz target '$target' failed; its output is withheld from this log." >&2
-      echo "Run '.github/scripts/fuzz.sh run $target $seconds' locally to find the input." >&2
+      retain_failure "$target" "$work/log"
       exit 1
     fi
     ;;

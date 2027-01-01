@@ -233,7 +233,9 @@ callback can hand the name to a Windows host.
   sources, the targets or the fixtures, and 1800 seconds every day on `main`,
   where each target's corpus is then minimised and kept for the next run. A
   failing run there names the target and nothing else, because its log is
-  public; the input is found by running the same command locally.
+  public. Its output and input are uploaded as the artifact
+  `fuzz-failure-<target>`, encrypted with `age` to a key whose private half
+  the maintainer holds.
 
 - **The differential matrix** (`tests/differential_7zz_tests.rs`) is what says
   the defaults changed nothing: every case is decoded by `7zz` and by this
