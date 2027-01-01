@@ -462,9 +462,12 @@ fn write_pushed<R: DecodeRead + ?Sized>(reader: &mut R, sink: &mut dyn Write) ->
         if let Some(e) = failed {
             return Err(e);
         }
-        match pushed? {
-            0 => return Ok(total),
-            n => total += n as u64,
+        match pushed {
+            Ok(0) => return Ok(total),
+            Ok(n) => total += n as u64,
+            // Retried, as `io::copy` retries a read.
+            Err(e) if interrupted(&e) => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -850,6 +853,57 @@ mod borrowed_delivery_tests {
         }
         assert_eq!(write_pushed(&mut Eof, &mut RejectEmptyWrite).unwrap(), 0);
         assert_eq!(copy_rest(&mut Eof, &mut RejectEmptyWrite).unwrap(), 0);
+    }
+
+    /// An interrupted push is tried again, and a sink that failed in it is
+    /// still what the walk reports.
+    #[test]
+    fn an_interrupted_push_is_retried_unless_the_sink_failed() {
+        /// Interrupted before each piece; the second time with bytes handed
+        /// over first when `bytes_first`.
+        struct Interrupts {
+            pieces: std::vec::IntoIter<&'static [u8]>,
+            interrupt: bool,
+            bytes_first: bool,
+        }
+        impl Read for Interrupts {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("a reader that pushes is not read")
+            }
+        }
+        impl DecodeRead for Interrupts {
+            fn push(&mut self, _: usize, sink: &mut dyn FnMut(&[u8])) -> Option<io::Result<usize>> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    if self.bytes_first {
+                        sink(b"lost");
+                    }
+                    return Some(Err(io::ErrorKind::Interrupted.into()));
+                }
+                let piece = self.pieces.next().unwrap_or_default();
+                if !piece.is_empty() {
+                    sink(piece);
+                }
+                Some(Ok(piece.len()))
+            }
+        }
+        let pieces: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let reader = |bytes_first| Interrupts {
+            pieces: Vec::from(pieces).into_iter(),
+            interrupt: false,
+            bytes_first,
+        };
+
+        let mut out = Vec::new();
+        assert_eq!(write_pushed(&mut reader(false), &mut out).unwrap(), 11);
+        assert_eq!(out, b"onetwothree");
+
+        let mut full = Sink {
+            fail_after: Some(0),
+            ..Sink::default()
+        };
+        let error = write_pushed(&mut reader(true), &mut full).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]

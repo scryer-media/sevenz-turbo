@@ -320,7 +320,7 @@ const MT_INPUT_CHUNK: usize = 1 << 20;
 /// pair per thread is one piece, as 7-Zip's is one read's overrun: at 1 MiB
 /// a piece cost a mebibyte of overrun and parked a whole mebibyte when it
 /// was refused. One read size serves every stream.
-const MT_INPUT_READ_BYTES: usize = 256 << 10;
+pub(crate) const MT_INPUT_READ_BYTES: usize = 256 << 10;
 
 /// Threads that read the input of a parallel decode whose source is
 /// positional, or as many as decode it if that is fewer. See
@@ -2573,9 +2573,13 @@ impl<R: Read> Lzma2MtReader<R> {
         seg.resize(carried + want, 0);
         let mut filled = carried;
         while filled < seg.len() {
-            match self.input.read(&mut seg[filled..])? {
-                0 => break,
-                n => filled += n,
+            match self.input.read(&mut seg[filled..]) {
+                Ok(0) => break,
+                Ok(n) => filled += n,
+                // Retried here: handed on, it would lose what the piece
+                // already holds, the carried tail included.
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
             }
         }
         seg.truncate(filled);
