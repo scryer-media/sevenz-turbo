@@ -1352,7 +1352,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                 &pulled,
                 &mut encoder::FolderCoder::default(),
                 &mut input,
-                &head,
+                head,
                 &mut out,
                 &mut more_sizes,
                 &mut bcj2,
@@ -1631,7 +1631,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
                 &pulled,
                 &mut encoder::FolderCoder::default(),
                 &mut FolderInput::Local(&mut raw_header.as_slice()),
-                &[],
+                Vec::new(),
                 &mut compressed,
                 &mut more_sizes,
                 &mut None,
@@ -1930,7 +1930,7 @@ impl FolderInput<'_> {
 
     fn encode<const CHECKSUM: bool>(
         &mut self,
-        prefix: &[u8],
+        prefix: Vec<u8>,
         coder: &mut encoder::FolderCoder,
         plan: &encoder::PulledCoder,
         out: &mut dyn Write,
@@ -1939,7 +1939,7 @@ impl FolderInput<'_> {
         let crc = match self {
             Self::Local(reader) => {
                 let mut input = CrcReader {
-                    inner: prefix.chain(&mut **reader),
+                    inner: ReadAhead::new(prefix, &mut **reader),
                     crc: CHECKSUM.then(Crc32::new),
                     read: &mut read_len,
                 };
@@ -1948,7 +1948,7 @@ impl FolderInput<'_> {
             }
             Self::Send(reader) => {
                 let mut input = CrcReader {
-                    inner: prefix.chain(&mut **reader),
+                    inner: ReadAhead::new(prefix, &mut **reader),
                     crc: CHECKSUM.then(Crc32::new),
                     read: &mut read_len,
                 };
@@ -1958,6 +1958,51 @@ impl FolderInput<'_> {
             }
         };
         Ok((crc.map_or(0, Crc32::finalize), read_len))
+    }
+}
+
+/// What was read ahead of a coder, then the rest of its source. The bytes read
+/// ahead are freed once they are read, not held until the folder ends.
+///
+/// The read that takes the last of them goes on into the source, so that it is
+/// no shorter than it would be had nothing been read ahead: LZMA2's
+/// incompressible skip passes over a chunk only if all of it has been read.
+struct ReadAhead<R> {
+    head: Cursor<Vec<u8>>,
+    inner: R,
+    /// What the source failed with in a read that had bytes to return.
+    failed: Option<std::io::Error>,
+}
+
+impl<R> ReadAhead<R> {
+    fn new(head: Vec<u8>, inner: R) -> Self {
+        Self {
+            head: Cursor::new(head),
+            inner,
+            failed: None,
+        }
+    }
+}
+
+impl<R: Read> Read for ReadAhead<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(error) = self.failed.take() {
+            return Err(error);
+        }
+        if self.head.get_ref().is_empty() {
+            return self.inner.read(buf);
+        }
+        let mut n = self.head.read(buf)?;
+        if self.head.position() == self.head.get_ref().len() as u64 {
+            self.head = Cursor::default();
+            if n < buf.len() {
+                match self.inner.read(&mut buf[n..]) {
+                    Ok(more) => n += more,
+                    Err(error) => self.failed = Some(error),
+                }
+            }
+        }
+        Ok(n)
     }
 }
 
@@ -1984,7 +2029,7 @@ fn encode_pulled<const CHECKSUM: bool, W: Write>(
     pulled: &encoder::PulledCoder,
     coder: &mut encoder::FolderCoder,
     input: &mut FolderInput<'_>,
-    prefix: &[u8],
+    prefix: Vec<u8>,
     out: &mut W,
     more_sizes: &mut Vec<Rc<Cell<u64>>>,
     bcj2: &mut Option<encoder::Bcj2Slot>,
@@ -2050,12 +2095,24 @@ fn encode_entry_input<O: Write>(
     sides: encoder::Bcj2Sides,
     coder: &mut encoder::FolderCoder,
 ) -> Result<EncodedFolder> {
-    let (head, folder, exact) = if sizes_exactly(content_methods, &r)? {
+    let read_error = |e| Error::io_msg(e, format!("Encode entry:{}", entry.name()));
+    let (mut head, folder, exact) = if sizes_exactly(content_methods, &r)? {
         exact_folder_size([&entry], &mut r)
     } else {
         folder_size([&entry], &mut r).map(|(head, folder)| (head, folder, false))
     }
-    .map_err(|e| Error::io_msg(e, format!("Encode entry:{}", entry.name())))?;
+    .map_err(read_error)?;
+    let stored = stored_methods(content_methods).map(Arc::new);
+    // A file of undeclared size, or a small one, has been read ahead already.
+    // A longer declared one is read now, once, however long it turns out.
+    if stored.is_some() && head.is_empty() && !exact {
+        head = store_sample::read_sample(&mut r, folder).map_err(read_error)?;
+    }
+    let sample = &head[..head.len().min(store_sample::STORE_SAMPLE_LEN)];
+    let content_methods = match &stored {
+        Some(stored) if store_sample::looks_incompressible(sample) => stored,
+        _ => content_methods,
+    };
     // The coder is sized as a folder that does not read ahead is: by the entry's declaration
     // when it makes one, a hint, so that a misdeclared folder codes to the same bytes whether or
     // not its coder reads ahead. The length read to the end is the coder's limit alone.
@@ -2143,7 +2200,7 @@ fn encode_entry_coded<const PACK_CRC: bool, O: Write>(
             &pulled,
             coder,
             &mut r,
-            &head,
+            head,
             &mut out,
             &mut more_sizes,
             &mut bcj2,
@@ -2635,7 +2692,8 @@ fn encode_block<R: Read, O: Write>(
     };
     let (mut head, folder) = folder_size(&entries, &mut r).map_err(read_error)?;
     let mut methods = methods;
-    if let Some(stored) = stored_chain(&methods, &entries) {
+    let one_file = entries.iter().filter(|entry| entry.has_stream).count() == 1;
+    if one_file && let Some(stored) = stored_methods(&methods) {
         // A file of undeclared size has been read ahead already, as far. A
         // declared size is not gone by: the file may have changed since.
         if head.is_empty() {
@@ -2660,15 +2718,12 @@ fn encode_block<R: Read, O: Write>(
 }
 
 /// The chain that stores what `methods` would code, if they ask for that (see
-/// [`Lzma2Options::set_store_incompressible`]) and the block may be stored on
-/// the strength of its start: it holds one file with data, which LZMA2 meets
-/// as it is, and nothing but AES comes after.
+/// [`Lzma2Options::set_store_incompressible`]) and a folder of one file may be
+/// stored on the strength of its start: LZMA2 meets the file as it is, and
+/// nothing but AES comes after.
 ///
 /// [`Lzma2Options::set_store_incompressible`]: crate::encoder_options::Lzma2Options::set_store_incompressible
-fn stored_chain(
-    methods: &[EncoderConfiguration],
-    entries: &[ArchiveEntry],
-) -> Option<Vec<EncoderConfiguration>> {
+fn stored_methods(methods: &[EncoderConfiguration]) -> Option<Vec<EncoderConfiguration>> {
     let (first, rest) = methods.split_last()?;
     let asked = first.method.id() == EncoderMethod::ID_LZMA2
         && matches!(
@@ -2676,11 +2731,10 @@ fn stored_chain(
             Some(crate::encoder_options::EncoderOptions::Lzma2(options))
                 if options.store_incompressible
         );
-    let one_file = entries.iter().filter(|entry| entry.has_stream).count() == 1;
     let only_aes = rest
         .iter()
         .all(|mc| mc.method.id() == EncoderMethod::ID_AES256_SHA256);
-    (asked && one_file && only_aes).then(|| {
+    (asked && only_aes).then(|| {
         rest.iter()
             .cloned()
             .chain([EncoderMethod::COPY.into()])
@@ -2776,23 +2830,13 @@ struct BlockCoding<'a> {
 /// so a source that checks for cancellation as it is read still does so as
 /// often. A failed read is kept, to be returned as the source's own error,
 /// and hidden from the coder, which would retry an `Interrupted` one.
-///
-/// What was read ahead of the coder comes first, and is freed once it is read.
 struct BlockSource<'a, R> {
-    head: Cursor<Vec<u8>>,
     inner: &'a mut R,
     error: Option<std::io::Error>,
 }
 
 impl<R: Read> Read for BlockSource<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if !self.head.get_ref().is_empty() {
-            let n = self.head.read(buf)?;
-            if self.head.position() == self.head.get_ref().len() as u64 {
-                self.head = Cursor::default();
-            }
-            return Ok(n);
-        }
         let len = buf.len().min(SOURCE_READ_LEN);
         self.inner.read(&mut buf[..len]).map_err(|error| {
             self.error = Some(error);
@@ -2835,7 +2879,6 @@ impl BlockCoding<'_> {
         let caller = self.caller;
         let entries = self.entries;
         let mut source = BlockSource {
-            head: Cursor::new(head),
             inner: r,
             error: None,
         };
@@ -2845,7 +2888,7 @@ impl BlockCoding<'_> {
             pulled,
             &mut encoder::FolderCoder::default(),
             &mut FolderInput::Local(&mut source),
-            &[],
+            head,
             &mut out,
             self.more_sizes,
             self.bcj2,
@@ -3995,7 +4038,7 @@ mod header_coder_tests {
                     &pulled,
                     &mut encoder::FolderCoder::default(),
                     &mut FolderInput::Local(&mut raw.as_slice()),
-                    &[],
+                    Vec::new(),
                     &mut new,
                     &mut new_sizes,
                     &mut None,

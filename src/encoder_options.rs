@@ -170,20 +170,25 @@ impl Lzma2Options {
     /// whole, as the COPY method stores it, with no encoder built for it. Off
     /// by default. A file that does not look so is coded as with this off.
     ///
-    /// [`stream_block`](crate::stream_block),
+    /// It holds for a folder of one file, coded with LZMA2 alone or with
+    /// AES-256 after it: from [`stream_block`](crate::stream_block),
     /// [`prepare_block`](crate::prepare_block) and
-    /// [`prepare_block_with_iv`](crate::prepare_block_with_iv) go by it, for a
-    /// block that holds one file with data and is coded with LZMA2 alone or
-    /// with AES-256 after it. Blocks of several files, other chains, and the
-    /// `push_*` methods of [`ArchiveWriter`](crate::ArchiveWriter) that code
-    /// what they are given do not.
+    /// [`prepare_block_with_iv`](crate::prepare_block_with_iv) given one file
+    /// with data, and from the methods of
+    /// [`ArchiveWriter`](crate::ArchiveWriter) that make each file a folder:
+    /// `push_archive_entry`, `push_archive_entry_send`,
+    /// `push_archive_entries_non_solid` and `push_source_path_non_solid`.
+    /// Blocks of several files, other chains, and everything pushed with
+    /// `push_archive_entries` or `push_archive_entries_send` are coded.
+    /// `push_source_path` makes solid blocks, and so stores only a file of
+    /// 4 GiB or more, which it gives a folder to itself.
     ///
     /// The choice is made from the file's first 1 MiB, or all of a shorter
-    /// one, whatever size its entry declares, before anything is written; the bytes are read once. The file is
-    /// stored if its byte values are spread evenly in all but one in sixteen
-    /// of the sample's 64 KiB chunks, and no more than about a sixteenth of
-    /// the sample repeats earlier parts of it. A file shorter than 64 KiB is
-    /// always coded.
+    /// one, whatever size its entry declares, before anything of it is written;
+    /// the bytes are read once. The file is stored if its byte values are
+    /// spread evenly in all but one in sixteen of the sample's 64 KiB chunks,
+    /// and no more than about a sixteenth of the sample repeats earlier parts
+    /// of it. A file shorter than 64 KiB is always coded.
     ///
     /// What follows the sample is not looked at: a file that starts
     /// incompressible and turns compressible later, or repeats itself further

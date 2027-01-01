@@ -31,6 +31,7 @@
 //! decode-bench op encode --input DIR --out FILE [--level L] [--threads N]
 //!                        [--non-solid] [--password P] [--filter bcj2]
 //!                        [--engine turbo|upstream] [--encode-memory-limit BYTES]
+//!                        [--store-incompressible]
 //! decode-bench op tree   --input PATH --out FILE [--route ROUTE] [--level L] [--store]
 //!                        [--threads N] [--password P]
 //!                        [--store-incompressible] [--encode-memory-limit BYTES]
@@ -454,6 +455,17 @@ fn parse(kind: &str, args: &[String]) -> Opts {
         && (!["encode", "tree"].contains(&kind) || opts.engine == "upstream")
     {
         usage("--encode-memory-limit goes with encode and tree of --engine turbo");
+    }
+    if opts.store_incompressible
+        && !(kind == "tree"
+            || kind == "encode"
+                && opts.non_solid
+                && opts.filter.is_empty()
+                && opts.engine != "upstream")
+    {
+        usage(
+            "--store-incompressible goes with tree, and with encode --non-solid of --engine turbo without --filter",
+        );
     }
     if opts.copy && !opts.unordered {
         usage("--copy goes with --unordered");
@@ -2024,6 +2036,7 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
         Lzma2Options::from_level(opts.level)
     };
     lzma2.set_memory_limit(opts.encode_memory_limit.unwrap_or(u64::MAX));
+    lzma2.set_store_incompressible(opts.store_incompressible);
     let mut methods = Vec::new();
     if let Some(password) = opts.password.as_deref() {
         methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
@@ -2115,6 +2128,10 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
         ("block_size", Json::Int(if threads > 1 { block } else { 0 })),
         ("solid", Json::Bool(!opts.non_solid)),
         ("filter", str(if bcj2 { "bcj2" } else { "none" })),
+        (
+            "store_incompressible",
+            Json::Bool(opts.store_incompressible),
+        ),
         ("encrypted", Json::Bool(opts.password.is_some())),
         ("files", Json::Int(files)),
         ("bytes_in", Json::Int(bytes_in)),
@@ -2153,8 +2170,12 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
         "" => "solid",
         route => route,
     };
-    if opts.store_incompressible && !matches!(route, "streamed" | "mixed") {
-        usage("--store-incompressible goes with --route streamed or mixed");
+    if opts.store_incompressible
+        && (opts.store || !matches!(route, "streamed" | "mixed" | "non-solid"))
+    {
+        usage(
+            "--store-incompressible goes with --route streamed, mixed or non-solid, without --store",
+        );
     }
     if opts.encode_memory_limit.is_some() && !matches!(route, "streamed" | "mixed") {
         // The other routes store, or code on one thread.
@@ -2179,7 +2200,9 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
         methods.push(if opts.store || route == "stored" {
             sevenz_turbo::EncoderMethod::COPY.into()
         } else {
-            Lzma2Options::from_level(opts.level).into()
+            let mut options = Lzma2Options::from_level(opts.level);
+            options.set_store_incompressible(opts.store_incompressible);
+            options.into()
         });
         writer.set_content_methods(methods);
         match route {
@@ -2877,32 +2900,46 @@ mod tests {
             .collect();
         std::fs::write(input.join("noise.bin"), &noise).unwrap();
         std::fs::write(input.join("zeros.bin"), vec![0; 300_000]).unwrap();
-        for threads in [1, 4] {
-            let out = scratch.0.join(format!("{threads}.7z"));
-            let opts = Opts {
+        for (route, threads) in [
+            ("streamed", 1),
+            ("streamed", 4),
+            ("non-solid", 1),
+            ("encode", 1),
+            ("encode", 4),
+        ] {
+            let out = scratch.0.join(format!("{route}-{threads}.7z"));
+            let mut opts = Opts {
                 input: Some(input.clone()),
                 out: Some(out.clone()),
-                route: "streamed".into(),
                 level: 3,
                 threads,
                 store_incompressible: true,
                 ..Opts::default()
             };
-            super::tree(&opts).unwrap();
+            if route == "encode" {
+                opts.non_solid = true;
+                encode(&opts).unwrap();
+            } else {
+                opts.route = route.into();
+                super::tree(&opts).unwrap();
+            }
             let mut reader =
                 sevenz_turbo::ArchiveReader::open(&out, sevenz_turbo::Password::empty()).unwrap();
-            let coders: Vec<_> = reader
+            let mut coders: Vec<_> = reader
                 .archive()
                 .blocks
                 .iter()
                 .map(|block| block.coders[0].encoder_method_id().to_vec())
                 .collect();
+            // The crate's own walk takes the files as the directory lists them.
+            coders.sort();
             assert_eq!(
                 coders,
                 [
                     sevenz_turbo::EncoderMethod::ID_COPY,
                     sevenz_turbo::EncoderMethod::ID_LZMA2
-                ]
+                ],
+                "{route}"
             );
             assert_eq!(reader.read_file("noise.bin").unwrap(), noise);
         }
