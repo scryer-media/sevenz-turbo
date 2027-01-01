@@ -1,3 +1,5 @@
+#[cfg(any(unix, windows))]
+use super::by_offset::{RUN_BYTES, ring_workers, scan_runs};
 use super::*;
 use std::path::Path;
 
@@ -107,60 +109,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
         else {
             return Ok(None);
         };
-        // Bound planning metadata as well as decoder buffers. A stream with
-        // pathological reset density falls back before creating any file.
-        const MAX_RUNS: usize = 4096;
-        let packed = folder.packed_range();
-        if source.size()? < packed.end() {
-            return Err(Error::from(io::Error::from(io::ErrorKind::UnexpectedEof))
-                .in_block(0, packed.offset));
-        }
-        let mut scanner = folder.scanner();
-        let mut input = [0u8; 64];
-        let mut position = 0;
-        let mut runs = Vec::new();
-        while position < packed.size {
-            position += scanner.skip_available_payload(packed.size - position);
-            if position == packed.size {
-                break;
-            }
-            let want = (packed.size - position).min(input.len() as u64) as usize;
-            let size = loop {
-                match source.read_at(&mut input[..want], packed.offset + position) {
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    result => {
-                        break result.map_err(|e| Error::from(e).in_block(0, packed.offset))?;
-                    }
-                }
-            };
-            if size == 0 || size > want {
-                return Err(Error::from(io::Error::from(io::ErrorKind::UnexpectedEof))
-                    .in_block(0, packed.offset));
-            }
-            let mut used = 0;
-            while used < size {
-                let count = scanner
-                    .feed(&input[used..size])
-                    .map_err(|e| e.in_block(0, packed.offset))?;
-                if let Some(run) = scanner.next_run() {
-                    // A growing list holds its old storage and twice as much
-                    // again until it has moved.
-                    let growing = 3 * (runs.len() as u64 + 1) * RUN_BYTES;
-                    if runs.len() == MAX_RUNS || growing > limit {
-                        return Ok(None);
-                    }
-                    runs.try_reserve(1)
-                        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-                    runs.push(run);
-                } else if count == 0 {
-                    return Err(Error::corrupted("LZMA2 scanner made no progress")
-                        .in_block(0, packed.offset));
-                }
-                used += count;
-            }
-            position += size as u64;
-        }
-        scanner.finish().map_err(|e| e.in_block(0, packed.offset))?;
+        // A stream with pathological reset density falls back before any file
+        // is created.
+        let Some(runs) = scan_runs(&folder, source, limit)? else {
+            return Ok(None);
+        };
         let wanted = (self.thread_count as usize).min(runs.len()).max(1);
         let workers = if limit == u64::MAX {
             wanted
@@ -186,10 +139,6 @@ impl<R: Read + Seek> ArchiveReader<R> {
     }
 }
 
-/// One planned run in [`RingExtraction::runs`].
-#[cfg(any(unix, windows))]
-const RUN_BYTES: u64 = size_of::<crate::PositionalLzma2Run>() as u64;
-
 /// What a ring extraction holds beside its workers: its copy of the archive's
 /// metadata, the planned runs, and for each run its completion and what
 /// checking the completions takes.
@@ -210,47 +159,8 @@ fn planned_bytes(archive: &Archive, runs: &Vec<crate::PositionalLzma2Run>) -> u6
     runs.capacity() as u64 * RUN_BYTES + (runs.len() * COMPLETION_BYTES + metadata) as u64
 }
 
-/// How many workers extract through rings under a memory limit, or `None` to
-/// leave the extraction to the ordinary walk. `wanted` is the count with no
-/// limit, `fit` how many rings there is room for, and `pairs` each run's
-/// packed and unpacked bytes together, in order.
-///
-/// Every worker decodes, checks and writes its own run, so what decides which
-/// route is faster is how many runs are decoded at once. With all the workers
-/// it wants, this is the extraction there is without a limit. With fewer, it
-/// has to beat the most the ordinary walk could have out: that hands its
-/// output over in order and holds the packed and unpacked bytes of every run
-/// it has out, so those are consecutive runs that fit the limit together, and
-/// one more may decode on its calling thread as it arrives. On a tie the
-/// ordinary walk has its reading and writing beside the decode, and is kept.
-#[cfg(any(unix, windows))]
-fn ring_workers(
-    wanted: usize,
-    fit: u64,
-    pairs: impl Iterator<Item = u64> + Clone,
-    limit: u64,
-) -> Option<usize> {
-    let workers = usize::try_from(fit).map_or(wanted, |fit| fit.min(wanted));
-    if workers == wanted {
-        return Some(workers);
-    }
-    let mut first = pairs.clone();
-    let (mut held, mut out, mut most) = (0u128, 0usize, 0usize);
-    for pair in pairs {
-        held += u128::from(pair);
-        out += 1;
-        while held > u128::from(limit) {
-            held -= u128::from(first.next().expect("no more are let go than were held"));
-            out -= 1;
-        }
-        most = most.max(out);
-    }
-    (workers > most + 1).then_some(workers)
-}
-
 #[cfg(all(test, feature = "compress", any(unix, windows)))]
-#[path = "../../tests/support/multirun.rs"]
-mod multirun;
+use super::by_offset::multirun;
 
 #[cfg(all(test, feature = "compress", any(unix, windows)))]
 mod tests {

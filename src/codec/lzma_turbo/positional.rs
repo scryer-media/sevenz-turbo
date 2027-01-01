@@ -366,10 +366,10 @@ pub struct PositionalLzma2Scanner {
 }
 
 impl PositionalLzma2Scanner {
-    /// Used only by internal extraction from a complete positional source.
+    /// Used only by internal decodes of a complete positional source.
     /// The caller has checked the complete pack range against source length;
     /// streaming callers must still feed only their covered prefix normally.
-    #[cfg(all(feature = "util", any(unix, windows), not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn skip_available_payload(&mut self, available: u64) -> u64 {
         if self.failed || self.scanner.pending_runs() != 0 {
             return 0;

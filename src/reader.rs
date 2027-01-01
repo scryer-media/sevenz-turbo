@@ -13,6 +13,8 @@ use lzma_turbo::crc::{Crc32, crc32};
 
 mod positional_block;
 pub use positional_block::PositionalBlockDecoder;
+#[cfg(not(target_arch = "wasm32"))]
+mod by_offset;
 #[cfg(all(feature = "util", not(target_arch = "wasm32")))]
 mod extract;
 #[cfg(not(target_arch = "wasm32"))]
@@ -4818,6 +4820,15 @@ impl<R: Read + Seek> ArchiveReader<R> {
         if !self.walk_unordered(EveryFolder, &mut each)? {
             return Ok(());
         }
+        self.entries_of_no_folder(&mut each)
+    }
+
+    /// The entries that belong to no folder, which the unordered walks of a
+    /// whole archive hand over last.
+    fn entries_of_no_folder<F>(&self, each: &mut F) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
         for file_index in 0..self.archive.files.len() {
             if self.archive.stream_map.file_block_index[file_index].is_some() {
                 continue;
@@ -4869,6 +4880,13 @@ impl<R: Read + Seek> ArchiveReader<R> {
     where
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
+        let folders = self.chosen_folders(folders)?;
+        self.walk_unordered(ChosenFolders(&folders), &mut each)?;
+        Ok(())
+    }
+
+    /// `folders` ascending and once each, or an error if one does not exist.
+    fn chosen_folders(&self, folders: &[usize]) -> Result<Vec<usize>, Error> {
         let blocks = self.archive.blocks.len();
         if folders.iter().any(|&folder| folder >= blocks) {
             return Err(Error::FileNotFound);
@@ -4876,6 +4894,103 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let mut folders = folders.to_vec();
         folders.sort_unstable();
         folders.dedup();
+        Ok(folders)
+    }
+
+    /// As [`ArchiveReader::for_each_entries_unordered`], but the bytes of one
+    /// entry may come in any order.
+    ///
+    /// A large folder of plain LZMA2 is a sequence of runs that decode on
+    /// their own. Handed over in order, each has to be held, packed and
+    /// unpacked, until those before it are done. Here each thread decodes a
+    /// run through a window no larger than the folder's dictionary and hands
+    /// its bytes over as they are made, each piece with its offset in its
+    /// entry.
+    ///
+    /// Folders that can be decoded this way are, one folder after another and
+    /// whether they hold one file or several. Every other folder is decoded
+    /// as [`ArchiveReader::for_each_entries_unordered`] decodes it, its bytes
+    /// in order, through the same events, so this takes any archive.
+    ///
+    /// **What the callback must do.** Put every [`UnorderedEntry::Data`] at
+    /// its `offset`, as with a positional write. It must not assume that:
+    ///
+    /// - an entry's offsets ascend, or that a piece starts where the last one
+    ///   of its entry ended;
+    /// - one entry's bytes are complete when a later entry begins, takes
+    ///   bytes or ends;
+    /// - the bytes it has been handed are valid before the entry's
+    ///   [`UnorderedEntry::End`].
+    ///
+    /// **What it is promised.**
+    ///
+    /// - The pieces of an entry neither overlap nor leave a gap, and all of
+    ///   them come before its end. Each is at most 1 MiB where a folder is
+    ///   decoded by offset.
+    /// - Entries of one folder begin in [`ArchiveReader::entry_order`], each
+    ///   before its first byte.
+    /// - In a folder decoded by offset, entries also end in that order. Each
+    ///   ends once every run up to its last byte is decoded and its CRC, if
+    ///   it has one, matched. The last entry with bytes ends after the
+    ///   folder's own CRC matched too.
+    /// - An entry whose CRC does not match never ends, and the call returns
+    ///   the error.
+    /// - The error is the failed folder's, and within it that of its earliest
+    ///   failed run. It names the folder as the ordered walk's does. Entries
+    ///   that lie wholly in earlier runs have ended by then; bytes past the
+    ///   failure may have been handed over.
+    /// - An error the callback returns ends the call and is returned as it
+    ///   is, and `false` ends it with `Ok`.
+    ///
+    /// **Which folders.** One unfiltered LZMA2 coder, not encrypted, whose
+    /// dictionary is smaller than its output and is not lent by
+    /// [`ArchiveLimits::window_allocator`], with at least two and at most
+    /// 4096 runs. The reader needs a positional source, more than one thread,
+    /// checksum verification on, and [`ArchiveReader::set_input_complete`],
+    /// since the runs are found by reading ahead through the folder. A reader
+    /// with a completion hook, adaptive LZMA2 or a live [`Lzma2Handle`] hands
+    /// every folder over in order. So does one on WebAssembly.
+    ///
+    /// **Memory.** [`ArchiveLimits::memory_limit_bytes`] covers every window,
+    /// input buffer and piece in hand or queued, and the plan of the folder.
+    /// As many threads decode as it has room for. Where the walk in order
+    /// could decode as many runs at once inside the limit, that walk is used.
+    pub fn for_each_entries_by_offset<F>(&mut self, mut each: F) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        #[cfg(not(target_arch = "wasm32"))]
+        let go_on = self.walk_by_offset(EveryFolder, &mut each)?;
+        #[cfg(target_arch = "wasm32")]
+        let go_on = self.walk_unordered(EveryFolder, &mut each)?;
+        if !go_on {
+            return Ok(());
+        }
+        self.entries_of_no_folder(&mut each)
+    }
+
+    /// As [`ArchiveReader::for_each_entries_by_offset`], decoding only the
+    /// folders `folders` names by their index into [`Archive::blocks`].
+    ///
+    /// Which entries are handed over, and how `folders` is read, is as for
+    /// [`ArchiveReader::for_each_entries_unordered_in`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FileNotFound`], before anything is decoded, if an index is
+    /// past the last block; otherwise as the whole walk.
+    pub fn for_each_entries_by_offset_in<F>(
+        &mut self,
+        folders: &[usize],
+        mut each: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        let folders = self.chosen_folders(folders)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.walk_by_offset(ChosenFolders(&folders), &mut each)?;
+        #[cfg(target_arch = "wasm32")]
         self.walk_unordered(ChosenFolders(&folders), &mut each)?;
         Ok(())
     }
@@ -4888,19 +5003,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         S: FolderSet,
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
-        let map = &self.archive.stream_map;
-        if map.file_block_index.len() != self.archive.files.len()
-            || map.block_first_file_index.len() != self.archive.blocks.len()
-            || map
-                .file_block_index
-                .iter()
-                .flatten()
-                .any(|&block| block >= self.archive.blocks.len())
-        {
-            return Err(Error::corrupted(
-                "the archive's stream map does not match it",
-            ));
-        }
+        self.check_stream_map()?;
         for phase in self.unordered_phases(set) {
             let go_on = match phase {
                 UnorderedPhase::Ordered(phase) => self.decode_phase_in_order(set, phase, each)?,
@@ -4936,6 +5039,24 @@ impl<R: Read + Seek> ArchiveReader<R> {
             }
         }
         Ok(true)
+    }
+
+    /// Refuses a stream map that is not of this archive's files and blocks.
+    fn check_stream_map(&self) -> Result<(), Error> {
+        let map = &self.archive.stream_map;
+        if map.file_block_index.len() != self.archive.files.len()
+            || map.block_first_file_index.len() != self.archive.blocks.len()
+            || map
+                .file_block_index
+                .iter()
+                .flatten()
+                .any(|&block| block >= self.archive.blocks.len())
+        {
+            return Err(Error::corrupted(
+                "the archive's stream map does not match it",
+            ));
+        }
+        Ok(())
     }
 
     /// How [`ArchiveReader::for_each_entries_unordered`] walks the folders of
@@ -6356,7 +6477,8 @@ pub(crate) fn plan_folders(
     phases
 }
 
-/// What [`ArchiveReader::for_each_entries_unordered`] hands its callback.
+/// What [`ArchiveReader::for_each_entries_unordered`] and
+/// [`ArchiveReader::for_each_entries_by_offset`] hand their callback.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UnorderedEntry<'a> {
@@ -6368,7 +6490,9 @@ pub enum UnorderedEntry<'a> {
         /// The entry.
         entry: &'a ArchiveEntry,
     },
-    /// The next bytes of the entry at `file_index`, at `offset` in it.
+    /// Bytes of the entry at `file_index`, at `offset` in it: the next ones,
+    /// except in [`ArchiveReader::for_each_entries_by_offset`], where they
+    /// may be any not handed over yet.
     Data {
         /// Where the entry is in [`Archive::files`].
         file_index: usize,

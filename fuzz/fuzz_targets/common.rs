@@ -170,3 +170,62 @@ pub fn exercise_unordered(bytes: Vec<u8>) {
         "one archive allocated {peak} bytes, above the {MAX_RUN_BYTES}-byte ceiling"
     );
 }
+
+/// [`exercise_unordered`] through
+/// [`sevenz_turbo::ArchiveReader::for_each_entries_by_offset`] and its `_in`,
+/// with the input said to be complete, so an LZMA2 folder's framing is read
+/// ahead and its runs decoded side by side. Holds the walk to what it
+/// promises: an entry begins once, before its bytes; its pieces lie inside it
+/// and are no more than it holds; and nothing of it comes after its end.
+pub fn exercise_by_offset(bytes: Vec<u8>) {
+    use sevenz_turbo::{ArchiveReader, Password, UnorderedEntry};
+    use std::collections::HashMap;
+
+    reset_peak();
+    if let Ok(reader) = ArchiveReader::from_read_at(bytes, Password::empty(), limits()) {
+        let mut reader = reader.with_threads(4);
+        reader.set_input_complete(true);
+        let chosen: Vec<usize> = (0..reader.archive().blocks.len()).step_by(2).collect();
+        for folders in [None, Some(chosen)] {
+            // The size of each entry begun and not ended, and what came of it.
+            let mut open: HashMap<usize, (u64, u64)> = HashMap::new();
+            let mut begun = vec![false; reader.archive().files.len()];
+            let mut handed = 0u64;
+            let each = |event: UnorderedEntry<'_>| {
+                match event {
+                    UnorderedEntry::Begin { file_index, entry } => {
+                        assert!(!std::mem::replace(&mut begun[file_index], true));
+                        let size = if entry.has_stream { entry.size } else { 0 };
+                        open.insert(file_index, (size, 0));
+                    }
+                    UnorderedEntry::Data {
+                        file_index,
+                        offset,
+                        bytes,
+                    } => {
+                        let (size, got) = open.get_mut(&file_index).expect("an open entry");
+                        let len = bytes.len() as u64;
+                        assert!(offset.checked_add(len).is_some_and(|end| end <= *size));
+                        *got += len;
+                        assert!(*got <= *size, "a piece came twice");
+                        handed += len;
+                    }
+                    UnorderedEntry::End { file_index } => {
+                        open.remove(&file_index).expect("an open entry");
+                    }
+                    _ => {}
+                }
+                Ok(handed <= 1 << 24)
+            };
+            let _ = match &folders {
+                None => reader.for_each_entries_by_offset(each),
+                Some(folders) => reader.for_each_entries_by_offset_in(folders, each),
+            };
+        }
+    }
+    let peak = peak();
+    assert!(
+        peak <= MAX_RUN_BYTES,
+        "one archive allocated {peak} bytes, above the {MAX_RUN_BYTES}-byte ceiling"
+    );
+}

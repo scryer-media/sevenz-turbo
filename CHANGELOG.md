@@ -562,6 +562,12 @@ arm, and this crate can add a variant without a breaking release.
 - `Lzma2Options::set_memory_limit` bounds what the block threads of a
   multi-threaded LZMA2 encode take together by running fewer of them, never
   fewer than one. No limit by default.
+- `ArchiveReader::for_each_entries_by_offset` and
+  `for_each_entries_by_offset_in` hand over the bytes of one entry in any
+  order, each piece with its offset, so that a plain LZMA2 folder of one or
+  several files decodes its runs side by side through dictionary windows
+  within `memory_limit_bytes`. Every other folder is handed over as
+  `for_each_entries_unordered` does.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.

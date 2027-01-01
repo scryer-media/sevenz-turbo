@@ -1,0 +1,21 @@
+//! The walk by offset, over arbitrary header bytes.
+//!
+//! The same bytes as the `header` target, read through
+//! `for_each_entries_by_offset` with a complete positional source and four
+//! threads, so the folders whose LZMA2 runs are found ahead and decoded side
+//! by side, and the plan that fits them in the memory limit, are the fuzzer's:
+//! no panic, no allocation above the ceiling, no run that does not end, and
+//! no entry handed over other than as promised. Every second folder is then
+//! read again through `for_each_entries_by_offset_in`.
+#![no_main]
+
+mod common;
+
+use libfuzzer_sys::fuzz_target;
+
+#[global_allocator]
+static ALLOC: common::CountingAllocator = common::CountingAllocator;
+
+fuzz_target!(|data: &[u8]| {
+    common::exercise_by_offset(common::wrap(data));
+});

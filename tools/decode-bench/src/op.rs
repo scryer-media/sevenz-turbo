@@ -17,6 +17,9 @@
 //! decode-bench op decode --unordered [--copy|--coded-only] --archive A
 //!                        [--threads N] [--password P] [--memory-limit BYTES]
 //!                        [--no-verify] [--digest]
+//! decode-bench op decode --by-offset [--copy|--coded-only] --archive A
+//!                        [--threads N] [--password P] [--memory-limit BYTES]
+//!                        [--no-verify] [--digest]
 //! decode-bench op decode --folders --archive A [--threads N]
 //!                        [--password P] [--memory-limit BYTES] [--no-verify]
 //!                        [--digest]
@@ -70,6 +73,13 @@
 //! side with `ArchiveReader::for_each_entries_unordered_in`. It copies and
 //! sends its pieces as `--folders` does, and the two report the same
 //! `folders_decoded`, `folders_skipped` and `digest_entries`.
+//!
+//! `--by-offset` is `--unordered` through
+//! `ArchiveReader::for_each_entries_by_offset`, or its `_in` with
+//! `--coded-only`, on a reader that is told its input is complete, without
+//! which that walk hands every folder over in order. Its `digest_entries` is
+//! the other walks': under `--digest` pieces that come early are held until
+//! those before them have been digested.
 //!
 //! `handoff` says what became of each piece. `copy`, which is every extract
 //! and `--folders` by default and an unordered decode with `--copy` or
@@ -234,6 +244,8 @@ struct Opts {
     /// The unordered walk over the folders `--folders` decodes.
     coded_only: bool,
     copy: bool,
+    /// The unordered walk, its entries' pieces in any order.
+    by_offset: bool,
     engine: String,
     level: u32,
     non_solid: bool,
@@ -383,6 +395,10 @@ fn parse(kind: &str, args: &[String]) -> Opts {
             "--folders" => opts.folders = true,
             "--coded-only" => opts.coded_only = true,
             "--copy" => opts.copy = true,
+            "--by-offset" => {
+                opts.by_offset = true;
+                opts.unordered = true;
+            }
             "--engine" => opts.engine = value(),
             "--level" => {
                 opts.level = value()
@@ -409,6 +425,9 @@ fn parse(kind: &str, args: &[String]) -> Opts {
             other => usage(&format!("unknown option {other}")),
         }
     }
+    if opts.by_offset && kind != "decode" {
+        usage("--by-offset goes with decode");
+    }
     if opts.walks() {
         if !["decode", "extract"].contains(&kind) {
             usage(&format!("{kind} does not take --unordered or --folders"));
@@ -417,7 +436,7 @@ fn parse(kind: &str, args: &[String]) -> Opts {
             usage("decode does not take --out");
         }
         if opts.unordered && opts.folders {
-            usage("--unordered and --folders are two walks");
+            usage("--folders is a walk of its own");
         }
         if opts.stream || opts.adaptive || opts.ledger || opts.engine == "upstream" {
             usage(
@@ -1051,7 +1070,7 @@ type UnorderedReader = sevenz_turbo::ArchiveReader<sevenz_turbo::ReadAtCursor<Fi
 /// cursor for the header and handed to the reader for its workers; the end
 /// header held to the memory limit as well as to its own; every other limit
 /// the default. `set_input_complete` is not called, as Weaver does not call
-/// it, and no handle or hook is taken. Weaver may also lend the decoder its
+/// it, except for `--by-offset`, and no handle or hook is taken. Weaver may also lend the decoder its
 /// windows and lower the thread count to fit them; that is left out.
 fn open_unordered(opts: &Opts) -> Result<UnorderedReader, sevenz_turbo::Error> {
     let file = std::sync::Arc::new(File::open(archive_path(opts))?);
@@ -1065,6 +1084,7 @@ fn open_unordered(opts: &Opts) -> Result<UnorderedReader, sevenz_turbo::Error> {
     reader.set_positional_source(file);
     reader.set_threads(opts.threads.max(1));
     reader.set_verify_checksums(!opts.no_verify);
+    reader.set_input_complete(opts.by_offset);
     Ok(reader)
 }
 
@@ -1099,6 +1119,7 @@ impl Pieces {
             ("git_dirty", str(env!("DECODE_BENCH_GIT_DIRTY"))),
             ("crypto_backend", str(sevenz_turbo::crypto_backend())),
             ("unordered", Json::Bool(opts.unordered)),
+            ("by_offset", Json::Bool(opts.by_offset)),
             ("coded_only", Json::Bool(opts.coded_only)),
             ("handoff", str(handoff)),
             ("threads", Json::Int(u64::from(opts.threads.max(1)))),
@@ -1194,10 +1215,18 @@ where
             decoded: coded.len() as u64,
             skipped: (blocks.len() - coded.len()) as u64,
         };
-        reader.for_each_entries_unordered_in(&coded, each)?;
+        if opts.by_offset {
+            reader.for_each_entries_by_offset_in(&coded, each)?;
+        } else {
+            reader.for_each_entries_unordered_in(&coded, each)?;
+        }
         return Ok(Some(folders));
     }
-    reader.for_each_entries_unordered(each)?;
+    if opts.by_offset {
+        reader.for_each_entries_by_offset(each)?;
+    } else {
+        reader.for_each_entries_unordered(each)?;
+    }
     Ok(None)
 }
 
@@ -1305,10 +1334,20 @@ where
 #[derive(Default)]
 struct EntryDigests {
     open: std::collections::HashMap<usize, Sink>,
+    /// The pieces that came before one that goes before them, by entry and
+    /// offset, when the walk may do that.
+    early: Option<std::collections::BTreeMap<(usize, u64), Vec<u8>>>,
     sum: u64,
 }
 
 impl EntryDigests {
+    fn new(by_offset: bool) -> Self {
+        Self {
+            early: by_offset.then(Default::default),
+            ..Self::default()
+        }
+    }
+
     fn begin(&mut self, file_index: usize) {
         self.open.insert(file_index, Sink::default());
     }
@@ -1321,9 +1360,20 @@ impl EntryDigests {
     ) -> Result<(), sevenz_turbo::Error> {
         let sink = self.open.get_mut(&file_index).ok_or(OUT_OF_ORDER)?;
         if sink.bytes != offset {
-            return Err(OUT_OF_ORDER);
+            return match &mut self.early {
+                Some(early) if offset > sink.bytes => {
+                    early.insert((file_index, offset), bytes.to_vec());
+                    Ok(())
+                }
+                _ => Err(OUT_OF_ORDER),
+            };
         }
         sink.update(bytes);
+        if let Some(early) = &mut self.early {
+            while let Some(bytes) = early.remove(&(file_index, sink.bytes)) {
+                sink.update(&bytes);
+            }
+        }
         Ok(())
     }
 
@@ -1336,6 +1386,9 @@ impl EntryDigests {
     fn field(&self, fields: &mut Fields) -> Result<(), String> {
         if !self.open.is_empty() {
             return Err(format!("{} entries never ended", self.open.len()));
+        }
+        if self.early.as_ref().is_some_and(|early| !early.is_empty()) {
+            return Err("an entry ended with bytes missing".into());
         }
         fields.push(("digest_entries", Json::Str(format!("{:016x}", self.sum))));
         Ok(())
@@ -1355,7 +1408,7 @@ fn decode_unordered(opts: &Opts) -> Result<Fields, String> {
     }
 
     let mut pieces = Pieces::default();
-    let mut digests = EntryDigests::default();
+    let mut digests = EntryDigests::new(opts.by_offset);
     let folders = walk(opts, &mut reader, |event| {
         match event {
             Walked::Begin { file_index, entry } => {
@@ -1407,9 +1460,10 @@ fn decode_sent(opts: &Opts, reader: &mut UnorderedReader, parse: f64) -> Result<
     let mut pieces = Pieces::default();
     let (send, receive) = std::sync::mpsc::sync_channel(WRITER_QUEUE);
     let digest = opts.digest;
+    let by_offset = opts.by_offset;
     let (walked, taken) = std::thread::scope(|scope| {
         let taker = scope.spawn(move || {
-            let mut digests = EntryDigests::default();
+            let mut digests = EntryDigests::new(by_offset);
             for message in receive {
                 match message {
                     Sent::Begin(file_index) if digest => digests.begin(file_index),
@@ -2631,7 +2685,10 @@ mod tests {
                 vec![lzma2()],
             ],
         );
-        let coded = write("coded.7z", &[vec![lzma2()], vec![aes(), lzma2()]]);
+        // The first folder is three runs.
+        let mut runs = Lzma2Options::from_level_mt(1, 2, 1 << 20);
+        runs.set_dictionary_size(1 << 16);
+        let coded = write("coded.7z", &[vec![runs.into()], vec![aes(), lzma2()]]);
 
         let text = |fields: &super::Fields, key: &str| {
             fields
@@ -2670,6 +2727,16 @@ mod tests {
                         ..base()
                     };
                     let decoded = super::decode_unordered(&walk(None)).unwrap();
+                    if !folders {
+                        let by_offset = super::decode_unordered(&Opts {
+                            by_offset: true,
+                            ..walk(None)
+                        })
+                        .unwrap();
+                        for key in ["digest_entries", "bytes_out", "entries", "folders_decoded"] {
+                            assert_eq!(text(&by_offset, key), text(&decoded, key), "{key}");
+                        }
+                    }
                     let out = scratch.0.join(format!("out-{runs}"));
                     let extracted = super::extract_unordered(&walk(Some(out))).unwrap();
                     let digest = text(&decoded, "digest_entries").unwrap();

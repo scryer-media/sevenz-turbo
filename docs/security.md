@@ -192,6 +192,7 @@ attacker-chosen. What bounds each:
 | LZMA, LZMA2 | The dictionary | **Clamped to the coder's declared unpacked size** before the budget check: a match can never reach further back than the output produced so far, so a 4 GiB dictionary on a 1 KiB stream is memory that is allocated and never read. 7-Zip reduces it the same way. Then `memory_limit_bytes`, summed over the chain; a dictionary lent from `window_allocator` is bounded by `max_lent_window_bytes` instead. |
 | LZMA2, parallel | Runs in flight (packed + unpacked at once) | The in-flight budget, which is `memory_limit_bytes` minus the decoder's own state. The dictionary of a run decoded on the calling thread is taken out of it before that run is started. Too small, the dictionary set aside, to hold a run means single-threaded, not refused. Where the queued runs end is charged with them, and one feed hands over at most 4,096 runs. |
 | LZMA2, parallel, `extract_to` of one file | A dictionary window and a 64 KiB input buffer per worker, and a record per run | `memory_limit_bytes`, over all workers and records together: fewer workers run where it does not hold them all. At most 4,096 runs. A dictionary the limit refuses elsewhere is refused here. |
+| LZMA2, parallel, `for_each_entries_by_offset` | The same for each folder decoded this way, with three pieces of at most 1 MiB per worker, one more for the callback, and a record per file of the folder | `memory_limit_bytes`, over all of it together, with the same choice of workers and the same 4,096 runs. |
 | PPMd | `mem_size` bytes of model | The format's own `PPMD7_MIN/MAX_MEM_SIZE` and `MIN/MAX_ORDER`, then `memory_limit_bytes`, summed over the chain; an arena lent from `window_allocator` is bounded by `max_lent_window_bytes` instead. |
 | zstd | The back-reference window the frame declares | `window_log_max`, set from an equal share, among the chain's zstd coders, of what the other coders leave of `memory_limit_bytes`, and otherwise the 128 MiB the reference decoder itself refuses to exceed. Always in RAM and counted: the `zstd` crate takes no caller memory, so `window_allocator` never lends it. |
 | brotli | The window | Bounded by the format at 16 MiB; the large-window extension is not enabled. Charged 32 MiB against `memory_limit_bytes` before it is built. |
@@ -237,10 +238,13 @@ callback can hand the name to a Windows host.
   `unordered` reads them through `for_each_entries_unordered`, and every
   second folder through `for_each_entries_unordered_in`, over a
   positional source on four threads, so the plan that shares the memory limit
-  among side-by-side folders is sized by the fuzzer's numbers. All three wrap
+  among side-by-side folders is sized by the fuzzer's numbers. `by_offset` reads them
+  through `for_each_entries_by_offset` and its `_in`, with the input said to
+  be complete, and checks that each entry's pieces lie inside it and that none
+  comes after its end. All four wrap
   the input in a container whose signature header describes it truthfully, so
   the fuzzer spends its time on structure rather than on guessing a CRC. All
-  three run under a counting global allocator that fails the run
+  four run under a counting global allocator that fails the run
   if one archive allocates more than 256 MiB — far above what the limits allow
   the archive, low enough that a count believed without a bound trips it long
   before the machine notices. To run them:
@@ -249,6 +253,7 @@ callback can hand the name to a Windows host.
   cargo +nightly fuzz run header -- -max_total_time=600
   cargo +nightly fuzz run folder_graph -- -max_total_time=600
   cargo +nightly fuzz run unordered -- -max_total_time=600
+  cargo +nightly fuzz run by_offset -- -max_total_time=600
   cargo +nightly fuzz run writer_state -- -max_total_time=600
   ```
 
