@@ -551,6 +551,10 @@ arm, and this crate can add a variant without a breaking release.
   as COPY does, when its first 1 MiB looks incompressible. Off by default.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without
   losing input already read.
+- Under `memory_limit_bytes`, a parallel LZMA2 decode uses the dictionary's
+  share of the limit for its runs, and sets it aside before it decodes a run
+  on the calling thread. A run larger than the limit is no longer read in
+  whole before it is decoded.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.

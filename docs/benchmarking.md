@@ -213,13 +213,15 @@ into the caller's buffer, which `7zz t` does not do.
 
 #### What parallel decoding costs in memory
 
-A run in flight costs its packed *and* its unpacked bytes at once, and the
-batch fed between drains sets the peak. On the 897 MiB fixture, peak RSS is
-about **2.58 GiB at two threads and 4.06 GiB at eight**, against 376 MiB for
-the single-threaded path. `ArchiveLimits::memory` is the trade: a budget the
-in-flight runs will not fit in decodes single-threaded rather than failing.
-The upstream change that would remove the need to hold whole batches is the
-chase-decoder request in `docs/lzma-turbo-requests.md`.
+A run in flight costs its packed *and* its unpacked bytes at once, so the
+peak is one such pair for each thread. On `mt.7z` with no limit, whose runs
+decode to 128 MiB each, peak RSS is about **485 MiB at two threads, 966 MiB at
+four and 1,927 MiB at eight**. `ArchiveLimits::memory_limit_bytes` is the
+trade: a limit that holds fewer pairs than there are threads decodes fewer
+runs at once, and one that does not hold a run decodes on the calling thread
+rather than failing. The upstream change that would take the packed half out
+of the pair is the request for workers that read their own run, in
+`docs/lzma-turbo-requests.md`.
 
 #### AES-256: AWS-LC against RustCrypto
 

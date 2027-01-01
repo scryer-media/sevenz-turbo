@@ -1050,6 +1050,11 @@ pub(crate) enum Lzma2Plan {
         /// dictionary-based number `Archive::decoder_memory_estimate` reports,
         /// and it is enforced by the decoder rather than assumed.
         memory_limit: u64,
+        /// What `memory_limit` leaves out for the dictionary of a run decoded
+        /// on the calling thread, which the decode may use for its runs until
+        /// it needs that dictionary. Zero with no limit, or with a dictionary
+        /// that is not in RAM. See [`Lzma2MtReader::reserve_dictionary`].
+        spare_dictionary: u64,
         /// The live link back to the reader.
         control: Arc<Lzma2Control>,
         /// Where the consumer's boundaries fall in this block's decoded
@@ -1126,6 +1131,13 @@ impl Lzma2Plan {
         Self::Adaptive {
             threads,
             memory_limit,
+            // On WebAssembly no worker can be started, and every run is
+            // decoded in the dictionary.
+            spare_dictionary: if memory_limit_bytes == u64::MAX || cfg!(target_arch = "wasm32") {
+                0
+            } else {
+                u64::from(dict_size)
+            },
             control: Arc::clone(control),
             splits: splits.to_vec(),
             unpacked_len,
@@ -1367,7 +1379,17 @@ pub(crate) struct Lzma2MtReader<R: Read> {
     /// The caller's in-flight limit, which governs the decoder's held bytes
     /// and this reader's queue together. The decoder is told what is left of
     /// it once the queue is counted; see [`Self::charge_queue`].
+    ///
+    /// It includes [`Self::spare_dictionary`] until that is reserved.
     limit: u64,
+    /// The dictionary of the decoder's chase path, while [`Self::limit`]
+    /// still lends it to the runs. Zero once it is set aside, and from the
+    /// start where there is none to lend. See [`Self::reserve_dictionary`].
+    spare_dictionary: u64,
+    /// Set when the dictionary is to be reserved as soon as no run is out.
+    dictionary_wanted: bool,
+    /// The most any run scanned so far costs, packed and unpacked.
+    largest_run: u64,
     /// This reader's own walk of the chunk headers, which is how it knows
     /// where a run ends without decoding anything. See [`Self::safe_limit`].
     scanner: Lzma2RunScanner,
@@ -1433,6 +1455,8 @@ pub(crate) struct Lzma2MtReader<R: Read> {
     delivered_out: u64,
     /// Runs whose output has been handed over whole.
     runs_delivered: u64,
+    /// Where the last of those runs ends in the output.
+    delivered_end: u64,
     /// Set if the chunk headers could not be walked, which hands the steering
     /// back to the decoder and its error reporting.
     scan_broken: bool,
@@ -1622,6 +1646,9 @@ impl<R: Read> Lzma2MtReader<R> {
             fed_to: 0,
             carry: Vec::new(),
             limit: memory_limit,
+            spare_dictionary: 0,
+            dictionary_wanted: false,
+            largest_run: 0,
             scanner: Lzma2RunScanner::new(),
             runs_seen: 0,
             recent_runs: [RunShape::default(); MT_RUN_WINDOW],
@@ -1640,6 +1667,7 @@ impl<R: Read> Lzma2MtReader<R> {
             unpacked_seen: 0,
             delivered_out: 0,
             runs_delivered: 0,
+            delivered_end: 0,
             scan_broken: false,
             give_up_bytes: MT_NO_WORKER_GIVE_UP_BYTES,
             run_cap,
@@ -1996,6 +2024,126 @@ impl<R: Read> Lzma2MtReader<R> {
             self.decoder.set_chase(chase);
             self.chase = chase;
         }
+        if chase {
+            self.reserve_dictionary();
+        }
+    }
+
+    /// Sets the dictionary of the decoder's chase path aside from the limit,
+    /// for good, or as soon as no run is out.
+    ///
+    /// The decoder allocates that dictionary the first time it decodes on
+    /// this thread, without asking its limit, and a decode whose runs all go
+    /// to workers never does. So the runs are lent its room, and it is taken
+    /// back before the first step that could allocate it:
+    ///
+    /// * [`Self::drain_allowance`] lets no drain reach such a step until this
+    ///   has been called with no run out. Everything the decoder holds is
+    ///   then input and parked buffers, and lowering its limit drops the
+    ///   parked ones;
+    /// * [`Self::may_read`] keeps the input held, here and in the decoder,
+    ///   small enough that the dictionary fits beside all of it.
+    fn reserve_dictionary(&mut self) {
+        if self.spare_dictionary == 0 {
+            return;
+        }
+        self.dictionary_wanted = true;
+        if self.busy_workers() == 0 {
+            self.limit -= self.spare_dictionary;
+            self.spare_dictionary = 0;
+            // Said outright first: `charge_queue` leaves the decoder's limit
+            // alone where what it reports happens to be right already, and
+            // gives an idle decoder the queue's share as well.
+            let left = self.limit.saturating_sub(self.queue_bytes());
+            self.decoder.set_memory_limit(left);
+            self.charge_queue();
+        }
+    }
+
+    /// How much of `want` the next drain may ask for while the dictionary's
+    /// room is lent to the runs; zero when the decoder needs more input first.
+    ///
+    /// A drain asked for no more than the claimed runs still owe is full
+    /// before the decoder can take up a run on this thread: it gets that far
+    /// only with every claimed run delivered. The one exception is a run that
+    /// does not fit the limit at all, which it takes up behind runs still
+    /// out; with one of those in hand the workers are waited for first, so
+    /// that the drain is full from what has landed.
+    ///
+    /// With no run out, a drain for nothing hands the workers what they can
+    /// take. If that is nothing, and it is not for want of input, the decoder
+    /// has to go on here and the dictionary is reserved.
+    fn drain_allowance(&mut self, want: usize, stuck: bool) -> Result<usize, LzmaError> {
+        if self.spare_dictionary == 0 {
+            return Ok(want);
+        }
+        self.charge_queue();
+        if self.busy_workers() == 0 {
+            self.decoder.drain_upto(0, |_, _| {})?;
+        }
+        if self.busy_workers() == 0 {
+            if !self.dictionary_wanted
+                && !self.told_end
+                && !stuck
+                && self.decoder.pending_runs() == 0
+            {
+                return Ok(0);
+            }
+            self.reserve_dictionary();
+            return Ok(want);
+        }
+        if self.dictionary_wanted
+            || self.largest_run.saturating_add(self.queue_bytes()) > self.limit
+        {
+            while self.decoder.wait_for_worker() {}
+        }
+        Ok(usize::try_from(self.claimed_end() - self.delivered_out).map_or(want, |o| o.min(want)))
+    }
+
+    /// Where the output of the last run the decoder has claimed ends.
+    fn claimed_end(&self) -> u64 {
+        usize::try_from(self.busy_workers())
+            .ok()
+            .and_then(|out| out.checked_sub(1))
+            .and_then(|last| self.unpacked_ends.get(last))
+            .copied()
+            .unwrap_or(self.delivered_end)
+            .max(self.delivered_out)
+    }
+
+    /// Whether to read another piece: [`Self::room_to_read`], and while the
+    /// dictionary's room is lent to the runs, only if it would still fit
+    /// beside all the input held.
+    ///
+    /// Two reads' room is left, for the piece and for what is charged twice
+    /// while it goes over, and room for all the input threads may be asked
+    /// for with it.
+    fn may_read(&mut self) -> bool {
+        if self.spare_dictionary != 0 {
+            // What the claimed runs decode to is the least their buffers are
+            // charged, so the rest is no less than the input.
+            let outputs = self.claimed_end() - self.delivered_end;
+            let threads = if self.packed.is_some() || self.ahead.is_some() {
+                let most = MT_INPUT_THREADS * input_ahead::PIECES_PER_THREAD * MT_INPUT_READ_BYTES;
+                (most as u64).saturating_sub(self.ahead_bytes())
+            } else {
+                0
+            };
+            let input = self
+                .decoder
+                .held_bytes()
+                .saturating_sub(outputs)
+                .saturating_add(self.queue_bytes())
+                .saturating_add(threads)
+                .saturating_add(2 * MT_INPUT_READ_BYTES as u64);
+            if input > self.limit - self.spare_dictionary {
+                if !self.nothing_left_to_decode() {
+                    return false;
+                }
+                self.reserve_dictionary();
+            }
+        }
+        self.room_to_read()
     }
 
     /// Whether what has been handed to the decoder stops where a run does.
@@ -2255,7 +2403,10 @@ impl<R: Read> Lzma2MtReader<R> {
     /// the decoder holds its full share puts the sum over by the read. So a
     /// read waits for room unless nothing else can make room, which is when
     /// the decode would otherwise stop: no run waiting for a worker and none
-    /// out with one.
+    /// out with one, and nothing queued here either. With something queued and
+    /// no room, the run being read is larger than the limit: reading on to
+    /// its end would hold all of it, and [`Self::pump_input`] has it decoded
+    /// on this thread as it arrives instead.
     ///
     /// Nor does a read go ahead while the decoder is refusing input and this
     /// reader already has [`MT_REFUSED_QUEUE_PIECES`] pieces queued for it.
@@ -2263,9 +2414,12 @@ impl<R: Read> Lzma2MtReader<R> {
     /// and what is read meanwhile only waits here.
     fn room_to_read(&self) -> bool {
         if self.nothing_left_to_decode() {
-            return true;
-        }
-        if self.decoder_refusing && self.held >= MT_REFUSED_QUEUE_PIECES * MT_INPUT_READ_BYTES {
+            if self.held == 0 {
+                return true;
+            }
+        } else if self.decoder_refusing
+            && self.held >= MT_REFUSED_QUEUE_PIECES * MT_INPUT_READ_BYTES
+        {
             return false;
         }
         if self.limit == u64::MAX {
@@ -2322,6 +2476,13 @@ impl<R: Read> Lzma2MtReader<R> {
     /// charged that its own room check will not see.
     fn charge_queue_and(&mut self, extra: u64) {
         let limit = if self.nothing_left_to_decode() {
+            // The buffers it keeps for reuse are no work, and go if they do
+            // not fit beside the queue: a lowered limit drops those alone.
+            let beside = self.limit.saturating_sub(self.queue_bytes());
+            let parked = self.decoder.parked_bytes();
+            if parked > 0 && self.decoder.held_bytes().saturating_add(parked) > beside {
+                self.decoder.set_memory_limit(beside);
+            }
             self.limit
         } else {
             self.limit
@@ -2368,7 +2529,7 @@ impl<R: Read> Lzma2MtReader<R> {
             .front()
             .is_some_and(|&end| end <= self.delivered_out)
         {
-            self.unpacked_ends.pop_front();
+            self.delivered_end = self.unpacked_ends.pop_front().expect("just looked");
             self.runs_delivered += 1;
         }
     }
@@ -2528,6 +2689,17 @@ impl<R: Read> Lzma2MtReader<R> {
             self.run_ends.push_back(run.in_offset + run.packed_len);
             self.unpacked_seen += run.unpacked_len;
             self.unpacked_ends.push_back(self.unpacked_seen);
+            self.largest_run = self
+                .largest_run
+                .max(run.packed_len.saturating_add(run.unpacked_len));
+            // A run that does not fit beside the dictionary may be decoded in
+            // it, and what a lent run costs is not this reader's to say.
+            if self.spare_dictionary != 0
+                && (self.largest_run > self.limit - self.spare_dictionary
+                    || self.decoder.dispatch_cost(run.unpacked_len) < run.unpacked_len)
+            {
+                self.reserve_dictionary();
+            }
             let shape = RunShape::of(&run);
             self.recent_runs[self.recent_at] = shape;
             self.recent_at = (self.recent_at + 1) % MT_RUN_WINDOW;
@@ -2991,7 +3163,7 @@ impl<R: Read> Lzma2MtReader<R> {
                     && !self.input_done
                     && !self.scan_broken
                     && self.held < self.hold_bytes
-                    && self.room_to_read()
+                    && self.may_read()
                 {
                     self.refill()?;
                     continue;
@@ -3079,7 +3251,7 @@ impl<R: Read> Lzma2MtReader<R> {
             }
             let mut end = self.read_to().min(self.safe_limit());
             if end <= self.fed_to {
-                if !self.input_done && self.held < hold && self.room_to_read() {
+                if !self.input_done && self.held < hold && self.may_read() {
                     self.refill()?;
                     continue;
                 }
@@ -3329,6 +3501,13 @@ impl<R: Read> Lzma2MtReader<R> {
             let told_the_end = self.told_end;
             // A drain dispatches, against the limit as it stands.
             self.charge_queue();
+            let ask = match self.drain_allowance(want, idle_turns > 0) {
+                Ok(ask) => ask,
+                Err(err) => {
+                    self.control.finish();
+                    return Err(self.lzma_error(err));
+                }
+            };
             let t0 = std::time::Instant::now();
             let mut out = std::mem::take(&mut self.out);
             let mut spare = std::mem::take(&mut self.spare);
@@ -3337,7 +3516,7 @@ impl<R: Read> Lzma2MtReader<R> {
             let mut small = 0u64;
             let traced = self.trace.is_some();
             let mut handed = self.delivered_out;
-            let status = self.decoder.drain_upto(want, |offset, bytes| {
+            let status = self.decoder.drain_upto(ask, |offset, bytes| {
                 handed = handed.max(offset + bytes.len() as u64);
                 let ts = traced.then(std::time::Instant::now);
                 let mut rest = if direct < want {
@@ -3375,6 +3554,10 @@ impl<R: Read> Lzma2MtReader<R> {
             });
             self.out = out;
             self.spare = spare;
+            debug_assert!(
+                self.spare_dictionary == 0 || self.decoder.chase_decoded_bytes() == 0,
+                "decoded on this thread in room still lent to the runs"
+            );
             self.note_delivered(handed);
             if let Some(t) = self.trace.as_mut() {
                 t.drain += t0.elapsed();
@@ -3405,8 +3588,8 @@ impl<R: Read> Lzma2MtReader<R> {
                     self.finished = true;
                     self.control.finish();
                 }
-                DrainStatus::Progress => {}
-                DrainStatus::NeedsMoreInput => {
+                DrainStatus::Progress if ask > 0 => {}
+                DrainStatus::Progress | DrainStatus::NeedsMoreInput => {
                     let t1 = std::time::Instant::now();
                     let pumped = self.pump_input(self.backlog_wanted().max(1), false)?;
                     if let Some(t) = self.trace.as_mut() {
@@ -3515,6 +3698,7 @@ pub(crate) fn lzma2_decoder<R: Read>(
         Lzma2Plan::Adaptive {
             threads,
             memory_limit,
+            spare_dictionary,
             control,
             splits,
             unpacked_len,
@@ -3525,11 +3709,13 @@ pub(crate) fn lzma2_decoder<R: Read>(
                 input,
                 dict_prop,
                 threads,
-                memory_limit,
+                // The runs have the dictionary's room until it is reserved.
+                memory_limit + spare_dictionary,
                 control,
                 &splits,
                 window,
             )?;
+            rd.spare_dictionary = spare_dictionary;
             if let Some(control) = folds {
                 // The ranges asked for are the files and the whole block.
                 let mut boundaries = splits;
@@ -4816,6 +5002,196 @@ mod stall_tests {
         // limit's business and not the archive's.
         assert!(peak < 4 * run_cost(4), "held {peak}");
     }
+
+    /// A dictionary of 2 MiB, and so runs of up to 8 MiB.
+    const LENT_PROP: u8 = 18;
+    const LENT: u64 = 2 << 20;
+
+    /// A reader whose runs have `runs` bytes and, until it is reserved, the
+    /// dictionary's as well.
+    fn reader_lending(packed: &[u8], threads: u32, runs: u64) -> Lzma2MtReader<Cursor<Vec<u8>>> {
+        let mut rd = Lzma2MtReader::new(
+            Cursor::new(packed.to_vec()),
+            LENT_PROP,
+            threads,
+            runs + LENT,
+            Arc::new(Lzma2Control::new(threads)),
+            &[],
+            None,
+        )
+        .expect("build the reader");
+        rd.spare_dictionary = LENT;
+        rd
+    }
+
+    /// Reads `rd` out, holding it after every read to the limit it was built
+    /// with, the dictionary counted from the first byte decoded in it. Returns
+    /// the output, the most runs out at once and how the decode ended.
+    fn drain_within(
+        rd: &mut Lzma2MtReader<Cursor<Vec<u8>>>,
+        runs: u64,
+    ) -> (Vec<u8>, u64, std::io::Result<()>) {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 16 << 10];
+        let mut most_out = 0;
+        // A decode with nothing at all to go on takes one piece whatever the
+        // limit; the decoder state kept out of every budget covers it.
+        let piece = super::MT_INPUT_READ_BYTES as u64;
+        assert!(piece < super::LZ_STATE_BYTES / 2);
+        loop {
+            let read = rd.read(&mut buf);
+            most_out = most_out.max(rd.busy_workers());
+            let chased = rd.decoder.chase_decoded_bytes() > 0;
+            let held = rd.decoder.held_bytes() + rd.decoder.parked_bytes() + rd.queue_bytes();
+            let dictionary = if chased { LENT } else { 0 };
+            assert!(
+                held + dictionary <= runs + LENT + piece,
+                "held {held} ({} in the decoder, {} parked) and a dictionary of \
+                 {dictionary} under {}, {} bytes in",
+                rd.decoder.held_bytes(),
+                rd.decoder.parked_bytes(),
+                runs + LENT,
+                out.len()
+            );
+            match read {
+                Ok(0) => return (out, most_out, Ok(())),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(error) => return (out, most_out, Err(error)),
+            }
+        }
+    }
+
+    /// A limit that holds two runs only with the dictionary's room decodes
+    /// two at a time, and never on the calling thread.
+    #[test]
+    fn the_dictionary_is_lent_to_the_runs_until_it_is_needed() {
+        const CHUNKS: usize = 64;
+        let (packed, plain) = stream(8, CHUNKS);
+        let runs = 2 * run_cost(CHUNKS) - (512 << 10);
+
+        // The same budget with the dictionary set aside from the start has
+        // room for one.
+        let mut kept = reader_lending(&packed, 2, runs);
+        kept.reserve_dictionary();
+        kept.pump_input(1, false).expect("feed");
+        assert_eq!(kept.affordable_threads(), 1);
+
+        let mut rd = reader_lending(&packed, 2, runs);
+        rd.pump_input(1, false).expect("feed");
+        assert_eq!(rd.affordable_threads(), 2);
+        let (out, most_out, end) = drain_within(&mut rd, runs);
+        end.expect("decode");
+        assert!(out == plain, "the decode differs");
+        assert_eq!(most_out, 2, "runs out at once");
+        assert_eq!(rd.decoder.chase_decoded_bytes(), 0);
+    }
+
+    /// Whatever sends a run to the calling thread, the dictionary it is
+    /// decoded in is charged first.
+    #[test]
+    fn the_dictionary_is_charged_before_a_run_is_decoded_in_it() {
+        let join = |parts: &[(usize, usize)]| {
+            let (mut packed, mut plain) = (Vec::new(), Vec::new());
+            for &(runs, chunks) in parts {
+                let (its_packed, its_plain) = stream(runs, chunks);
+                packed.extend_from_slice(&its_packed[..its_packed.len() - 1]);
+                plain.extend_from_slice(&its_plain);
+            }
+            packed.push(0x00);
+            (packed, plain)
+        };
+        let budget = 2 * run_cost(16);
+        for threads in [1, 2, 4] {
+            for (name, parts) in [
+                ("a lone run", &[(1, 48)][..]),
+                ("runs over the limit", &[(3, 100)]),
+                (
+                    "a run over the limit behind others",
+                    &[(4, 16), (1, 100), (4, 16)],
+                ),
+                ("a run over the limit first", &[(1, 100), (6, 16)]),
+                ("one past any an encoder writes", &[(1, 200), (2, 16)]),
+            ] {
+                let (packed, plain) = join(parts);
+                let mut rd = reader_lending(&packed, threads, budget);
+                let (out, _most_out, end) = drain_within(&mut rd, budget);
+                end.unwrap_or_else(|e| panic!("{name}, threads={threads}: {e}"));
+                assert!(
+                    out == plain,
+                    "{name}, threads={threads}: the decode differs"
+                );
+                assert!(
+                    rd.decoder.chase_decoded_bytes() > 0,
+                    "{name}, threads={threads}: nothing was decoded on this thread"
+                );
+                assert_eq!(rd.spare_dictionary, 0, "{name}, threads={threads}");
+                assert_eq!(rd.limit, budget, "{name}, threads={threads}");
+            }
+
+            // A stream cut inside a run, and one whose headers cannot be
+            // walked. Both end in an error; only the first waits for the runs
+            // before it to be delivered.
+            let (whole, plain) = stream(4, 16);
+            let three = 3 * run_packed(16) as usize;
+            let mut broken = whole.clone();
+            broken[three] = 0x7F;
+            for (name, packed, least) in [
+                ("cut", whole[..three + 2 * CHUNK].to_vec(), 3 * 16 * CHUNK),
+                ("unscannable", broken, 0),
+            ] {
+                let mut rd = reader_lending(&packed, threads, budget);
+                let (out, _most_out, end) = drain_within(&mut rd, budget);
+                assert!(end.is_err(), "{name}, threads={threads}: decoded");
+                assert!(
+                    out.len() >= least && plain.starts_with(&out),
+                    "{name}, threads={threads}: {} bytes before the error",
+                    out.len()
+                );
+            }
+        }
+    }
+
+    /// A plan lends the runs the dictionary and nothing else, and a budget
+    /// too small without it is still one for the calling thread alone.
+    #[test]
+    fn a_plan_lends_the_dictionary_only_under_a_limit_that_holds_both() {
+        let control = Arc::new(Lzma2Control::new(2));
+        let plan = |limit: u64, dictionary: u32| {
+            super::Lzma2Plan::for_block(2, false, limit, dictionary, u64::MAX, &control, &[])
+        };
+        let least = super::MT_MIN_BUDGET_BYTES + super::LZ_STATE_BYTES + LENT;
+        match plan(least, LENT as u32) {
+            super::Lzma2Plan::Adaptive {
+                memory_limit,
+                spare_dictionary,
+                ..
+            } => {
+                assert_eq!(memory_limit, super::MT_MIN_BUDGET_BYTES);
+                let lent = if cfg!(target_arch = "wasm32") {
+                    0
+                } else {
+                    LENT
+                };
+                assert_eq!(spare_dictionary, lent);
+                assert!(memory_limit + spare_dictionary + super::LZ_STATE_BYTES <= least);
+            }
+            super::Lzma2Plan::SingleThreaded => panic!("room for the smallest budget"),
+        }
+        assert!(matches!(
+            plan(least - 1, LENT as u32),
+            super::Lzma2Plan::SingleThreaded
+        ));
+        for (limit, dictionary) in [(u64::MAX, LENT as u32), (1 << 30, 0)] {
+            assert!(matches!(
+                plan(limit, dictionary),
+                super::Lzma2Plan::Adaptive {
+                    spare_dictionary: 0,
+                    ..
+                }
+            ));
+        }
+    }
+
     /// What the read-ahead is measured by, and the only thing it is measured
     /// by: complete runs waiting for a thread that can decode them.
     ///
@@ -4848,6 +5224,12 @@ mod stall_tests {
             // lifted and the limit left to answer on its own.
             rd.dense_threads = u32::MAX;
             rd.pump_input(1, false).expect("feed");
+            // A limit a run's input does not fit in has the run decoded as
+            // it is read, and its size is known once its end is.
+            while rd.runs_seen == 0 {
+                rd.decoder.drain_upto(CHUNK, |_, _| {}).expect("decode");
+                rd.pump_input(1, true).expect("feed");
+            }
             assert_eq!(
                 rd.affordable_threads(),
                 afford,
@@ -5700,6 +6082,7 @@ mod stall_tests {
         let plan = super::Lzma2Plan::Adaptive {
             threads: 2,
             memory_limit: 64 << 20,
+            spare_dictionary: 0,
             control: Arc::clone(&control),
             splits: splits.clone(),
             unpacked_len: plain.len() as u64,

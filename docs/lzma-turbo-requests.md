@@ -295,6 +295,41 @@ it leaves out.
 inherits the same gap; the stall tests in `src/codec/lzma_turbo.rs` assert the
 bound that does hold, which is the limit plus those two terms.
 
+### Workers that read their own run from a positional source — outstanding
+
+`Lzma2AdaptiveDecoder` is fed a run's packed bytes before it can hand the run
+to a worker, and holds them until the worker is done. A thread therefore costs
+a run's packed and unpacked bytes together: about 240 MiB on a stream whose
+128 MiB runs pack to 112 MiB, and 256 MiB where they barely shrink. Where the
+packed stream can be read at an offset, a worker needs only the piece it is
+decoding. That is about 130 MiB a thread for either stream, so 512 MiB would
+hold three such runs instead of two, and 1 GiB seven instead of four. These
+are sums of the buffers, not measurements.
+
+`Lzma2ParallelDecoder::decode_at` already has its workers read their own runs,
+but each loads its run whole, the output goes to a `Write` in order, and the
+adaptive decoder's thread ceiling, limit and hand-over are not there. What is
+wanted is the adaptive decoder over a source instead of over what it is fed:
+
+```rust
+impl Lzma2AdaptiveDecoder {
+    /// Hands over a run by where it is. A worker reads it from `source` in
+    /// pieces of `piece` bytes, two at most held at once, and the limit
+    /// counts those and the run's output.
+    pub fn feed_run_at(&mut self, source: &Arc<dyn ReadAt + Send + Sync>, offset: u64,
+        run: Lzma2Run, piece: usize) -> Result<bool, Error>;
+}
+```
+
+`false` is a run refused for want of room, as a piece is now. A read that
+fails comes back located, like a run that does not decode, with the
+`io::Error` kept. This crate finds the runs by reading the chunk headers at
+their offsets, and its source decrypts by offset, so an encrypted stream needs
+nothing more.
+
+**Work-around until then.** None: `Lzma2MtReader` reads every run into pieces
+and the decoder holds them. A limit decides how many runs are out.
+
 ### A mapped output block handed over by ownership — outstanding
 
 On macOS arm64 the block-parallel LZMA2 encoder keeps a finished block over

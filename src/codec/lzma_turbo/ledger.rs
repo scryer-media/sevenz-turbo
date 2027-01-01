@@ -70,8 +70,9 @@ pub struct Lzma2Ledger {
     /// The largest dictionary among those blocks.
     pub dictionary_bytes: u64,
     /// The largest allowance a coder was built with for what its decoder may
-    /// hold: the caller's limit less the coder's own cost, or the default for
-    /// the thread count where no limit was set.
+    /// hold: the caller's limit less the coder's own state, or the default for
+    /// the thread count where no limit was set. The dictionary of a run
+    /// decoded on the calling thread comes out of it once one is needed.
     pub budget_bytes: u64,
     /// The widest thread ceiling a coder applied.
     pub threads: u64,
