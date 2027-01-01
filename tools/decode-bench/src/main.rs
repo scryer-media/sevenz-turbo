@@ -42,7 +42,7 @@ usage: decode-bench [--runs N] [--no-oracle] [--threads LIST] [--password P] <ar
   --floor         time reading <archive.7z> and digesting it, and exit
   --io-profile    decode once through a counting reader and report read sizes
 
-  decode-bench op version|list|decode|encode ...
+  decode-bench op version|list|decode|extract|encode ...
                   one operation per process, one JSON line on stdout; the lane
                   bench/sevenz-turbo-bench drives (see src/op.rs)";
 
