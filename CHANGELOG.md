@@ -498,7 +498,7 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
-## 0.31.11 - 2026-12-31
+## 0.32.0 - 2027-01-01
 
 - Hold every coder that feeds another, in blocks and encoded headers, to its
   declared unpacked size. Output past it is a corruption error.
@@ -507,6 +507,8 @@ arm, and this crate can add a variant without a breaking release.
   `BlockDecoder` and `PositionalBlockDecoder`. Chained Zstandard coders share
   the remaining memory for their windows. A finite limit can now refuse a
   header or block it used to open.
+- A block's pack stream is read through a buffer only where its coder makes
+  small reads, and the buffer is no larger than the stream.
 - Recovery of a zeroed start header has a fixed 16 MiB work budget shared by
   all empty candidates, reported as `Limit::RecoveryWork`.
 - A block with several sub-streams and no sub-stream sizes is rejected, as
@@ -521,18 +523,32 @@ arm, and this crate can add a variant without a breaking release.
   that have ended.
 - Admitting many folders through `PositionalLzma2Folder` counts an archive's
   coders once.
+- `ArchiveReader::for_each_entries_unordered_in` decodes only the folders it
+  is given, side by side as `for_each_entries_unordered` does, also where
+  other folders lie between them.
 - The Delta filter no longer corrupts its output when the next coder or the
   output accepts only part of a write.
 - `ArchiveReader::extract_to` writes files straight from the decoder's output
   instead of through a small copy buffer.
+- On Unix, `ArchiveReader::extract_to` keeps the last directory open across
+  consecutive files in it, and checks before each file that its path still
+  names the same directories.
+- Reading a header decodes each name straight from the buffered header, where
+  the whole name is in the buffer.
+- Times and attributes that every entry defines are read straight from the
+  buffered header.
+- `compress`, `push_source_path` and `push_source_path_non_solid` look up the
+  metadata of a source path fewer times.
 - Writing a folder whose only coder is COPY checksums its bytes once.
 - `write_stored` encrypts AES entries in place in its output buffer.
 - `stream_block` and `prepare_block` read a one-thread LZMA or LZMA2 block's
   sources straight into the encoder on the calling thread, without an encoder
   thread or staging buffers.
-- On Unix, `ArchiveReader::extract_to` keeps the last directory open across
-  consecutive files in it, and checks before each file that its path still
-  names the same directories.
+- `stream_block` and `prepare_block` hand a multi-threaded LZMA or LZMA2
+  encoder the buffers their sources are read into instead of copies of them.
+  The packed bytes of a block of several files can differ from before.
+- `Lzma2Options::set_store_incompressible` stores a block of one file whole,
+  as COPY does, when its first 1 MiB looks incompressible. Off by default.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without
   losing input already read.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
