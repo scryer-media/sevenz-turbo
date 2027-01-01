@@ -47,7 +47,14 @@ impl InputBuffer {
             return Self::huge_with_advice(advise);
         }
         let _ = large;
-        Self::Ordinary(vec![0; super::SOURCE_READ_LEN])
+        // The size chooses only the buffering: a source that holds more than
+        // its entry declared is read in more pieces. A folder that fits is
+        // not made to clear a full buffer, which costs more than storing it
+        // where fresh zeroed pages cannot be had, as on WebAssembly.
+        let len = size.map_or(super::SOURCE_READ_LEN, |size| {
+            (size.clamp(4096, super::SOURCE_READ_LEN as u64) as usize).next_power_of_two()
+        });
+        Self::Ordinary(vec![0; len])
     }
 
     #[cfg(target_os = "linux")]
@@ -113,12 +120,18 @@ mod tests {
     #[test]
     fn small_unknown_and_non_lzma_inputs_keep_the_existing_memory_bound() {
         let lzma = [EncoderConfiguration::new(EncoderMethod::LZMA2)];
-        for size in [None, Some(0), Some((8 << 20) - 1)] {
+        const FULL: usize = super::super::SOURCE_READ_LEN;
+        for (size, len) in [
+            (None, FULL),
+            (Some(0), 4096),
+            (Some(4096), 4096),
+            (Some(4097), 8192),
+            (Some(FULL as u64 - 1), FULL),
+            (Some(FULL as u64 + 1), FULL),
+            (Some((8 << 20) - 1), FULL),
+        ] {
             assert!(!use_large_buffer(size, &lzma));
-            assert_eq!(
-                InputBuffer::new(size, &lzma).len(),
-                super::super::SOURCE_READ_LEN
-            );
+            assert_eq!(InputBuffer::new(size, &lzma).len(), len, "{size:?}");
         }
         let copy = [EncoderConfiguration::new(EncoderMethod::COPY)];
         assert!(!use_large_buffer(Some(u64::MAX), &copy));
