@@ -247,6 +247,13 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
   0.997x and 0.998x, `store_multi` 0.993x, 0.840x and 0.899x. It pays only for
   many small stored folders, and a small folder's `Begin` would reach the
   callback when the folder is done rather than when it starts. `src/ordered.rs`.
+- **Filtering a BCJ read in the caller's buffer** when it holds 64 KiB or more,
+  in place of the reader's own buffer and a copy. Draining `bcj_x86.7z` and
+  `bcj_arm64.7z` through `Read::read` into a 1 MiB buffer, interleaved on a
+  loaded machine: 0.997x instructions at one and four threads, and cycles
+  within what the unchanged `delta.7z` row moved (0.986x to 1.012x). The walks
+  that take the decoder's own output never reached it. `BcjReader::read` in
+  `src/codec/filter/bcj.rs`.
 
 ## CRC
 
