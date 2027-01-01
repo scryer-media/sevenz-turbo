@@ -18,7 +18,9 @@
 //! each write is queued and the encoder's block loop runs as far as the queue
 //! allows, so what is held is the encoder's window plus about one LZMA2 chunk,
 //! whatever the folder's size. That path is always one solid stream, which is
-//! what the threaded path writes at one thread, byte for byte.
+//! what the threaded path writes at one thread, byte for byte unless LZMA2
+//! skips incompressible chunks: a chunk is skipped only if the queue holds all
+//! of it when it is judged, so the two can skip different ones.
 //!
 //! Building with `--cfg sevenz_turbo_unthreaded` makes every writer take that
 //! path, so that it can be tested and measured on a host with threads.
@@ -1483,16 +1485,21 @@ mod tests {
             }
         }
         let fail = Rc::new(Cell::new(false));
+        let block = 1 << 18;
         let coder = Coder::Lzma2 {
-            block_size: 1 << 18,
+            block_size: block as u64,
             threads: 2,
             memory_limit: u64::MAX,
         };
         let mut w =
             LzmaTurboWriter::new(FailsOnce(Rc::clone(&fail)), &props(), coder).expect("writer");
+        // One block, which the encoder reads to its end before it codes any of
+        // it: the buffer is back before there is output to fail. An encoder
+        // whose output was lost stops, and returns none it still reads.
+        //
         // Not `lend`, which would write out what is waited for below.
         w.queue(InputChunk {
-            bytes: sample(1 << 20),
+            bytes: sample(block),
             lent: true,
         })
         .expect("queue");
@@ -1504,13 +1511,14 @@ mod tests {
             assert!(!q.encoder_gone);
             q = bridge.0.wait(q);
         }
+        assert_eq!(q.lent, 0);
         drop(q);
 
         fail.set(true);
         let error = w.lend(sample(1 << 20)).expect_err("the output failed");
         assert_eq!(error.kind(), io::ErrorKind::StorageFull);
         let back = w.take_back(0).expect("take back").expect("the first");
-        assert_eq!(back.len(), 1 << 20);
+        assert_eq!(back.len(), block);
         assert!(w.take_back(0).expect("nothing is lent").is_none());
     }
 
