@@ -561,6 +561,9 @@ arm, and this crate can add a variant without a breaking release.
   its encoder from one folder to the next. The packed bytes are the same,
   except that where reads are short LZMA2 can skip other incompressible
   chunks.
+- LZ4 with `Lz4Options::with_skippable_frame_size` compresses each frame that
+  one write holds whole without copying it first, and allocates its frame
+  buffer only for a frame that none does. The packed bytes are the same.
 - What the writer reads ahead of a folder is freed once the encoder has taken
   it, not when the folder ends.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without

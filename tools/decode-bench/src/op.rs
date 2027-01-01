@@ -35,7 +35,7 @@
 //! decode-bench op tree   --input PATH --out FILE [--route ROUTE] [--level L] [--store]
 //!                        [--threads N] [--password P]
 //!                        [--store-incompressible] [--encode-memory-limit BYTES]
-//!                        [--filter FILTER]
+//!                        [--filter FILTER] [--lz4-frame BYTES]
 //!                        FILTER: x86|arm64|delta4, and bcj2 with encode
 //!                        ROUTE: solid|non-solid|stored|streamed|mixed|compress
 //! ```
@@ -260,6 +260,8 @@ struct Opts {
     /// `op tree` stores the members instead of coding them.
     store: bool,
     store_incompressible: bool,
+    /// Codes a tree with LZ4 in frames of this many bytes, not with LZMA2.
+    lz4_frame: Option<u32>,
     /// `Lzma2Options::set_memory_limit` for what an encode codes.
     encode_memory_limit: Option<u64>,
 }
@@ -413,6 +415,15 @@ fn parse(kind: &str, args: &[String]) -> Opts {
             "--route" => opts.route = value(),
             "--store" => opts.store = true,
             "--store-incompressible" => opts.store_incompressible = true,
+            "--lz4-frame" => {
+                opts.lz4_frame = Some(
+                    value()
+                        .parse()
+                        .ok()
+                        .filter(|&bytes| bytes > 0)
+                        .unwrap_or_else(|| usage("--lz4-frame takes bytes")),
+                );
+            }
             "--encode-memory-limit" => {
                 opts.encode_memory_limit = Some(
                     value()
@@ -469,6 +480,9 @@ fn parse(kind: &str, args: &[String]) -> Opts {
         usage(
             "--store-incompressible goes with tree, and with encode --non-solid of --engine turbo without --filter",
         );
+    }
+    if opts.lz4_frame.is_some() && kind != "tree" {
+        usage("--lz4-frame goes with tree");
     }
     if opts.copy && !opts.unordered {
         usage("--copy goes with --unordered");
@@ -2178,6 +2192,9 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
 /// order, goes through `start_stored_entry` and 1 MiB `write_stored` calls.
 /// `--route streamed` and `--route mixed` are the rest of it: see
 /// [`post_members`].
+///
+/// `--lz4-frame` codes `solid` and `non-solid` with LZ4 in frames of that size
+/// (64 KiB at least) in place of LZMA2.
 fn tree(opts: &Opts) -> Result<Fields, String> {
     use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
 
@@ -2210,6 +2227,14 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
             "tree takes --filter x86, arm64 or delta4 where it codes, without --store-incompressible",
         );
     }
+    if opts.lz4_frame.is_some()
+        && (opts.store
+            || opts.store_incompressible
+            || !opts.filter.is_empty()
+            || !matches!(route, "solid" | "non-solid"))
+    {
+        usage("--lz4-frame goes with --route solid or non-solid, and no other coder option");
+    }
     if opts.encode_memory_limit.is_some() && !matches!(route, "streamed" | "mixed") {
         // The other routes store, or code on one thread.
         usage("--encode-memory-limit goes with --route streamed or mixed");
@@ -2232,6 +2257,10 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
         }
         methods.push(if opts.store || route == "stored" {
             sevenz_turbo::EncoderMethod::COPY.into()
+        } else if let Some(frame) = opts.lz4_frame {
+            sevenz_turbo::encoder_options::Lz4Options::default()
+                .with_skippable_frame_size(frame)
+                .into()
         } else {
             let mut options = Lzma2Options::from_level(opts.level);
             options.set_store_incompressible(opts.store_incompressible);
@@ -2273,6 +2302,9 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
     ];
     if let Some(limit) = opts.encode_memory_limit {
         fields.push(("encode_memory_limit", Json::Int(limit)));
+    }
+    if let Some(frame) = opts.lz4_frame {
+        fields.push(("lz4_frame", Json::Int(u64::from(frame))));
     }
     Ok(fields)
 }
@@ -3031,6 +3063,37 @@ mod tests {
                 );
                 assert_eq!(reader.read_file("code.bin").unwrap(), code);
             }
+        }
+    }
+
+    /// A tree coded in LZ4 frames holds LZ4 folders that read back.
+    #[test]
+    fn an_lz4_tree_round_trips() {
+        let scratch = Scratch::new("tree-lz4");
+        let input = scratch.0.join("src");
+        std::fs::create_dir_all(&input).unwrap();
+        let bytes: Vec<u8> = (0u32..600_000)
+            .flat_map(|i| (i / 7).to_le_bytes())
+            .collect();
+        std::fs::write(input.join("a.bin"), &bytes).unwrap();
+        for route in ["solid", "non-solid"] {
+            let out = scratch.0.join(format!("{route}.7z"));
+            let opts = Opts {
+                input: Some(input.clone()),
+                out: Some(out.clone()),
+                route: route.into(),
+                lz4_frame: Some(1 << 20),
+                ..Opts::default()
+            };
+            super::tree(&opts).unwrap();
+            let mut reader =
+                sevenz_turbo::ArchiveReader::open(&out, sevenz_turbo::Password::empty()).unwrap();
+            assert_eq!(
+                reader.archive().block_coders(0)[0].encoder_method_id(),
+                sevenz_turbo::EncoderMethod::ID_LZ4,
+                "{route}"
+            );
+            assert_eq!(reader.read_file("a.bin").unwrap(), bytes);
         }
     }
 
