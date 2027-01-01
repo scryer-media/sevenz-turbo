@@ -1,4 +1,4 @@
-use std::{collections::HashMap, env::temp_dir, time::Instant};
+use std::{collections::HashMap, time::Instant};
 
 use rand::prelude::*;
 use sevenz_turbo::{
@@ -7,12 +7,12 @@ use sevenz_turbo::{
 };
 
 fn main() {
-    let temp_dir = temp_dir();
-    let src = temp_dir.join("compress/advance");
-    if src.exists() {
-        let _ = std::fs::remove_dir_all(&src);
-    }
-    let _ = std::fs::create_dir_all(&src);
+    // A new directory of this run's own, removed when it is dropped. A fixed
+    // name in the shared temporary directory could already be somebody else's,
+    // or a link to somewhere else.
+    let temp_dir = tempfile::tempdir().expect("create temporary directory ok");
+    let src = temp_dir.path().join("advance");
+    std::fs::create_dir(&src).expect("create source directory ok");
     let file_count = 100;
     let mut contents = HashMap::with_capacity(file_count);
     let mut unpack_size = 0;
@@ -24,10 +24,10 @@ fn main() {
             contents.insert(format!("file{i}.txt"), c);
         }
         for (filename, content) in contents.iter() {
-            let _ = std::fs::write(src.join(filename), content);
+            std::fs::write(src.join(filename), content).expect("write source file ok");
         }
     }
-    let dest = temp_dir.join("compress/compress.7z");
+    let dest = temp_dir.path().join("compress.7z");
 
     let time = Instant::now();
 
@@ -48,9 +48,6 @@ fn main() {
     println!("finish");
     sz.finish().expect("compress ok");
     println!("compress took {:?}/{:?}", time.elapsed(), dest);
-    if src.exists() {
-        let _ = std::fs::remove_dir_all(&src);
-    }
     assert!(dest.exists());
     let dest_file = std::fs::File::open(&dest).unwrap();
     let m = dest_file.metadata().unwrap();
@@ -68,7 +65,6 @@ fn main() {
         Ok(true)
     })
     .expect("decompress ok");
-    let _ = std::fs::remove_file(dest);
 }
 
 fn gen_random_contents(len: usize) -> String {
