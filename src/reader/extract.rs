@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 
-use crate::util::decompress::{extract_in_root, open_extract_root, safe_join};
+use crate::util::decompress::{extract_direct_in_root, open_extract_root, safe_join};
 
 impl<R: Read + Seek> ArchiveReader<R> {
     /// Extracts into a confined directory using this reader's thread count and limits.
@@ -12,6 +12,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// Other archives use the ordinary ordered entry walk. Existing links are
     /// rejected and existing files are replaced without truncating their inode.
     /// Partial files can remain on failure, as with [`crate::decompress`].
+    /// After a checksum failure a member's file can even have its full length
+    /// and the wrong contents: the returned error is the only sign of it.
     ///
     /// The initial positional path admits a single data member only. Multiple
     /// members retain ordered creation (including duplicate-name replacement),
@@ -25,9 +27,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             self.lzma2.set_block_index(0);
             return plan.extract(&root, &self.archive.files[0], self.thread_count);
         }
-        self.for_each_entries(|entry, reader| {
+        self.for_each_entries_direct(|entry, reader| {
             let relative = safe_join(Path::new(""), entry.name())?;
-            extract_in_root(&root, entry, reader, &relative)
+            extract_direct_in_root(&root, entry, reader, &relative)
         })
     }
 
@@ -207,6 +209,300 @@ mod tests {
             std::fs::read(ordered.path().join("nested/member")).unwrap(),
             expected
         );
+    }
+
+    /// Files written from the decoder's own output match files read through
+    /// the public callback, around every piece size the delivery uses, and a
+    /// member whose CRC is wrong still fails the extraction.
+    #[test]
+    fn ordered_extract_matches_the_read_callback_and_checks_every_member() {
+        use crate::{ArchiveWriter, EncoderConfiguration, NtTime, SourceReader};
+
+        let modified = NtTime::new(133_000_000_000_000_000);
+        let sizes = [
+            1,
+            (8 << 10) - 1,
+            8 << 10,
+            (8 << 10) + 1,
+            100,
+            64 << 10,
+            (64 << 10) + 3,
+            (1 << 20) + 77,
+            5,
+        ];
+        let members: Vec<(String, Vec<u8>)> = sizes
+            .iter()
+            .enumerate()
+            .map(|(n, &size)| {
+                let bytes = (0..size).map(|i| ((i * 31) ^ (i >> 9) ^ n) as u8).collect();
+                (format!("dir{}/member{n}", n % 2), bytes)
+            })
+            .collect();
+        for method in [
+            EncoderMethod::COPY,
+            EncoderMethod::LZMA2,
+            EncoderMethod::LZMA,
+        ] {
+            for solid in [true, false] {
+                let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+                writer.set_content_methods(vec![EncoderConfiguration::new(method)]);
+                let entry = |name: &str| {
+                    let mut entry = ArchiveEntry::new_file(name);
+                    entry.has_last_modified_date = true;
+                    entry.last_modified_date = modified;
+                    entry
+                };
+                if solid {
+                    writer
+                        .push_archive_entries(
+                            members.iter().map(|(name, _)| entry(name)).collect(),
+                            members
+                                .iter()
+                                .map(|(_, bytes)| SourceReader::new(&bytes[..]))
+                                .collect(),
+                        )
+                        .unwrap();
+                } else {
+                    for (name, bytes) in &members {
+                        writer
+                            .push_archive_entry(entry(name), Some(&bytes[..]))
+                            .unwrap();
+                    }
+                }
+                writer
+                    .push_archive_entry(entry("empty"), None::<&[u8]>)
+                    .unwrap();
+                let archive = writer.finish().unwrap().into_inner();
+
+                for threads in [1, 4] {
+                    let what = format!("{method:?} solid={solid} threads={threads}");
+                    let mut reader =
+                        ArchiveReader::new(Cursor::new(archive.clone()), Password::empty())
+                            .unwrap();
+                    reader.set_positional_source(archive.clone());
+                    reader.set_input_complete(true);
+                    reader.set_threads(threads);
+
+                    let direct = tempfile::tempdir().unwrap();
+                    reader.extract_to(direct.path()).unwrap();
+                    let through_read = tempfile::tempdir().unwrap();
+                    reader
+                        .for_each_entries(|entry, read| {
+                            let dest = through_read.path().join(entry.name());
+                            crate::default_entry_extract_fn(entry, read, &dest)
+                        })
+                        .unwrap();
+                    for dest in [direct.path(), through_read.path()] {
+                        for (name, bytes) in &members {
+                            let path = dest.join(name);
+                            assert!(std::fs::read(&path).unwrap() == *bytes, "{what} {name}");
+                            assert_eq!(
+                                std::fs::metadata(&path).unwrap().modified().unwrap(),
+                                modified.checked_system_time().unwrap(),
+                                "{what} {name}"
+                            );
+                        }
+                        assert_eq!(std::fs::read(dest.join("empty")).unwrap(), b"", "{what}");
+                    }
+
+                    let damaged = reader
+                        .archive
+                        .files
+                        .iter()
+                        .position(|file| file.size == (64 << 10) + 3)
+                        .unwrap();
+                    reader.archive.files[damaged].crc ^= 1;
+                    let dest = tempfile::tempdir().unwrap();
+                    let error = reader.extract_to(dest.path()).unwrap_err();
+                    assert!(
+                        matches!(
+                            error,
+                            Error::BlockDecode {
+                                kind: crate::BlockErrorKind::ChecksumMismatch,
+                                ..
+                            }
+                        ),
+                        "{what}: {error:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A source that ends a read at each armed offset and is then interrupted
+    /// there, once.
+    struct Interrupting {
+        bytes: Vec<u8>,
+        armed: std::sync::Mutex<Vec<u64>>,
+    }
+
+    impl ReadAt for Interrupting {
+        fn size(&self) -> io::Result<u64> {
+            Ok(self.bytes.len() as u64)
+        }
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            let mut armed = self.armed.lock().unwrap();
+            if let Some(at) = armed.iter().position(|&at| at == offset) {
+                armed.remove(at);
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            let next = armed.iter().filter(|&&at| at > offset).min();
+            let most = next.map_or(u64::MAX, |at| at - offset);
+            let len = buf.len().min(usize::try_from(most).unwrap_or(usize::MAX));
+            self.bytes.read_at(&mut buf[..len], offset)
+        }
+    }
+
+    /// Every walk of `archive`, whose folders start at `folders`, gives
+    /// `members` when its packed reads are interrupted.
+    fn check_interrupted(
+        archive: Vec<u8>,
+        members: &[(&str, &[u8])],
+        folders: &[u64],
+        positional: bool,
+    ) {
+        let piece = crate::codec::lzma_turbo::MT_INPUT_READ_BYTES as u64;
+        // A piece's first read, the middle of one, the first read after a
+        // carried header tail, and the middle of the piece that follows it.
+        let points: Vec<u64> = folders
+            .iter()
+            .flat_map(|start| [0, 100_000, piece, piece + 40_000].map(|at| start + at))
+            .collect();
+        let source = Arc::new(Interrupting {
+            bytes: archive,
+            armed: Default::default(),
+        });
+        let expected: Vec<Vec<u8>> = members.iter().map(|(_, bytes)| bytes.to_vec()).collect();
+        for threads in [2, 4] {
+            for walk in ["extract_to", "read", "write_rest", "unordered"] {
+                let what = format!("{walk} threads={threads} positional={positional}");
+                let cursor = ReadAtCursor::new(Arc::clone(&source));
+                let mut reader = ArchiveReader::new(cursor, Password::empty()).unwrap();
+                if positional {
+                    reader.set_positional_source(Arc::clone(&source));
+                }
+                reader.set_threads(threads);
+                // Only now, so that opening the archive meets none of them.
+                *source.armed.lock().unwrap() = points.clone();
+
+                let mut got: Vec<Vec<u8>> = Vec::new();
+                match walk {
+                    "extract_to" => {
+                        let dest = tempfile::tempdir().unwrap();
+                        reader.extract_to(dest.path()).expect(&what);
+                        got.extend(
+                            members
+                                .iter()
+                                .map(|(name, _)| std::fs::read(dest.path().join(name)).unwrap()),
+                        );
+                    }
+                    "read" => reader
+                        .for_each_entries(|_, read| {
+                            let mut bytes = Vec::new();
+                            read.read_to_end(&mut bytes)?;
+                            got.push(bytes);
+                            Ok(true)
+                        })
+                        .expect(&what),
+                    "write_rest" => reader
+                        .for_each_entries_direct(|_, read| {
+                            let mut bytes = Vec::new();
+                            read.write_rest(&mut bytes)?;
+                            got.push(bytes);
+                            Ok(true)
+                        })
+                        .expect(&what),
+                    _ => {
+                        got.resize(members.len(), Vec::new());
+                        let mut ended = 0;
+                        reader
+                            .for_each_entries_unordered(|event| {
+                                match event {
+                                    crate::UnorderedEntry::Data {
+                                        file_index, bytes, ..
+                                    } => got[file_index].extend_from_slice(bytes),
+                                    crate::UnorderedEntry::End { .. } => ended += 1,
+                                    crate::UnorderedEntry::Begin { .. } => {}
+                                }
+                                Ok(true)
+                            })
+                            .expect(&what);
+                        assert_eq!(ended, members.len(), "{what}");
+                    }
+                }
+                assert!(got == expected, "{what}: the bytes differ");
+                let left = source.armed.lock().unwrap().clone();
+                assert!(left.is_empty(), "{what}: never interrupted at {left:?}");
+            }
+        }
+    }
+
+    /// Bytes no coder shrinks.
+    fn noise(len: usize, mut state: u32) -> Vec<u8> {
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 24) as u8
+        })
+        .take(len)
+        .collect()
+    }
+
+    /// An interrupted read of a parallel LZMA2 folder is tried again, and
+    /// loses none of the bytes already read for the piece it was part of.
+    #[test]
+    fn interrupted_reads_of_a_parallel_folder_lose_nothing() {
+        let piece = crate::codec::lzma_turbo::MT_INPUT_READ_BYTES;
+        // Runs of four stored chunks, the last one short enough for the next
+        // run's three-byte header to start two bytes before a piece ends.
+        let sizes = [1 << 16, 1 << 16, 1 << 16, piece - 2 - 3 * (1 << 16) - 4 * 3];
+        let plain = noise(6 * sizes.iter().sum::<usize>(), 0x9E37_79B9);
+        let mut packed = Vec::new();
+        let mut rest = &plain[..];
+        for size in sizes.into_iter().cycle().take(6 * sizes.len()) {
+            let (chunk, after) = rest.split_at(size);
+            rest = after;
+            packed.push(if packed.len() % (piece - 2) == 0 {
+                1
+            } else {
+                2
+            });
+            packed.extend_from_slice(&((size - 1) as u16).to_be_bytes());
+            packed.extend_from_slice(chunk);
+        }
+        packed.push(0);
+        assert_eq!(packed[piece - 2], 1, "a header straddles the first piece");
+        let (first, second) = plain.split_at(700_001);
+        let members = [("first", first), ("second", second)];
+        // A dictionary of 64 KiB, and the packed stream behind the signature
+        // header.
+        let archive = multirun::archive_of(&members, 8, &packed);
+        check_interrupted(archive, &members, &[32], false);
+    }
+
+    /// The same with a folder a member, decoded beside each other from a
+    /// positional source.
+    #[test]
+    fn interrupted_reads_of_folders_decoded_together_lose_nothing() {
+        let members = [
+            noise((3 << 20) / 2, 0x9E37_79B9),
+            noise((3 << 20) / 2 + 5, 0x1234_5678),
+        ];
+        let members = [("first", &members[0][..]), ("second", &members[1][..])];
+        let mut writer = crate::ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_content_methods(vec![EncoderMethod::LZMA2.into()]);
+        for (name, bytes) in members {
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(bytes))
+                .unwrap();
+        }
+        let archive = writer.finish().unwrap().into_inner();
+        let second = {
+            let reader = ArchiveReader::new(Cursor::new(&archive), Password::empty()).unwrap();
+            32 + reader.archive().pack_sizes[0]
+        };
+        check_interrupted(archive, &members, &[32, second], true);
     }
 
     #[test]

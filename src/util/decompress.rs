@@ -353,13 +353,39 @@ pub(crate) fn extract_in_root(
     reader: &mut dyn Read,
     relative: &Path,
 ) -> Result<bool, Error> {
+    write_in_root(root, entry, relative, |writer| {
+        std::io::copy(reader, writer)
+    })
+}
+
+/// [`extract_in_root`] for an entry that can write itself: the file is written
+/// from the decoder's own output rather than through a buffer here.
+///
+/// `std::io::copy` reads into the `BufWriter`'s own 8 KiB and writes the file
+/// that much at a time. Here a piece at least that large goes straight to the
+/// file, and only smaller ones are gathered first.
+pub(crate) fn extract_direct_in_root(
+    root: &cap_std::fs::Dir,
+    entry: &ArchiveEntry,
+    reader: &mut dyn crate::EntryRead,
+    relative: &Path,
+) -> Result<bool, Error> {
+    write_in_root(root, entry, relative, |writer| reader.write_rest(writer))
+}
+
+fn write_in_root(
+    root: &cap_std::fs::Dir,
+    entry: &ArchiveEntry,
+    relative: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<u64>,
+) -> Result<bool, Error> {
     use std::io::{BufWriter, Write};
 
     let Some(file) = create_extract_entry(root, entry, relative)? else {
         return Ok(true);
     };
     let mut writer = BufWriter::new(file);
-    std::io::copy(reader, &mut writer)?;
+    write(&mut writer)?;
     writer.flush()?;
     set_extract_times(writer.get_ref(), entry);
     Ok(true)
