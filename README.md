@@ -174,6 +174,11 @@ packed bytes differ from 7-Zip's. `Lzma2Options::set_skip_incompressible(false)`
 turns that off, and `set_min_chunk_saving` also stores chunks that compress
 only a little.
 
+A multi-threaded LZMA2 encode needs memory for every block thread.
+`Lzma2Options::set_memory_limit` runs fewer of them so that they fit a limit
+together, but always at least one, which may then need more than the limit. The
+default is no limit.
+
 ### Solid archives
 
 A solid archive compresses better, but reading one file means decompressing

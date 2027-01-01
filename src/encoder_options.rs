@@ -56,6 +56,8 @@ pub struct Lzma2Options {
     pub(crate) chunk_size: Option<NonZeroU64>,
     /// See [`Lzma2Options::set_store_incompressible`].
     pub(crate) store_incompressible: bool,
+    /// See [`Lzma2Options::set_memory_limit`]; `u64::MAX` is no limit.
+    pub(crate) memory_limit: u64,
 }
 
 #[cfg(feature = "compress")]
@@ -83,6 +85,7 @@ impl Lzma2Options {
             threads: 1,
             chunk_size: None,
             store_incompressible: false,
+            memory_limit: u64::MAX,
         }
     }
 
@@ -105,6 +108,7 @@ impl Lzma2Options {
             // `block_size` raises anything smaller to the dictionary.
             chunk_size: NonZeroU64::new(chunk_size.max(1)),
             store_incompressible: false,
+            memory_limit: u64::MAX,
         }
     }
 
@@ -192,6 +196,35 @@ impl Lzma2Options {
     /// sample of one that is coded is held until the encoder has read it.
     pub fn set_store_incompressible(&mut self, store: bool) {
         self.store_incompressible = store;
+    }
+
+    /// Bounds what the block threads of a multi-threaded encode take together,
+    /// in bytes, by running fewer of them. There is no limit unless this is
+    /// called, and `u64::MAX` is none.
+    ///
+    /// The encoder estimates what one block thread holds: the match finder's
+    /// tables and window, the coder's state, a copy of the block being read
+    /// and a buffer for its output. It then runs as many of the threads asked
+    /// for as fit the limit, **and never fewer than one**. A limit below one
+    /// thread's estimate is not an error: the encode runs on one block thread
+    /// and takes more than the limit. Options with one thread, or one solid
+    /// stream, have no block threads to take away and are not affected; a
+    /// smaller dictionary or block size is what makes those smaller.
+    ///
+    /// While two or more block threads are left the packed bytes are those of
+    /// an encode without the limit. On one they can differ, and decode to the
+    /// same data.
+    ///
+    /// The limit does not cover what this crate holds beside the encoder: the
+    /// input queued for it (two buffers, up to 1 MiB each), packed output on
+    /// its way to the archive (up to 4 MiB, or one finished block if that is
+    /// larger), finished blocks waiting for an earlier one, and the other
+    /// coders of the chain. Nor is it shared: blocks coded side by side each
+    /// have a limit of their own, and the folders a non-solid push codes in
+    /// parallel, one thread to each, are not held to it. It has no effect on a
+    /// build without threads.
+    pub fn set_memory_limit(&mut self, bytes: u64) {
+        self.memory_limit = bytes;
     }
 
     /// The block size in force: the chunk size, but never below the

@@ -559,6 +559,9 @@ arm, and this crate can add a variant without a breaking release.
   into the file under `memory_limit_bytes` too, on as many workers as the limit
   holds dictionary windows for. Before, any limit turned this off. An error
   from this route names the block's packed offset, as the others do.
+- `Lzma2Options::set_memory_limit` bounds what the block threads of a
+  multi-threaded LZMA2 encode take together by running fewer of them, never
+  fewer than one. No limit by default.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.

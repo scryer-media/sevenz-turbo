@@ -6281,6 +6281,7 @@ mod stall_tests {
                 Coder::Lzma2 {
                     block_size: BLOCK_SIZE_SOLID,
                     threads: 1,
+                    memory_limit: u64::MAX,
                 },
             )
             .expect("build the encoder");
@@ -6447,6 +6448,7 @@ mod stall_tests {
                 Coder::Lzma2 {
                     block_size: BLOCK_SIZE_SOLID,
                     threads: 1,
+                    memory_limit: u64::MAX,
                 },
             )
             .expect("build the encoder");

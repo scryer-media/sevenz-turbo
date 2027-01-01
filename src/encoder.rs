@@ -602,6 +602,7 @@ impl FolderCoder {
                     Coder::Lzma2 {
                         block_size,
                         threads,
+                        memory_limit: options.memory_limit,
                     },
                 )
             }
@@ -851,6 +852,7 @@ pub(crate) fn add_encoder<W: Write>(
                     Coder::Lzma2 {
                         block_size,
                         threads,
+                        memory_limit: lzma2_options.memory_limit,
                     },
                 )?))
             };
@@ -1274,6 +1276,7 @@ mod tests {
                     Coder::Lzma2 {
                         block_size,
                         threads,
+                        memory_limit: options.memory_limit,
                     },
                 )
                 .unwrap();

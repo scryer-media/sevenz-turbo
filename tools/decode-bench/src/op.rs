@@ -27,10 +27,10 @@
 //!                        [--no-verify] [--digest]
 //! decode-bench op encode --input DIR --out FILE [--level L] [--threads N]
 //!                        [--non-solid] [--password P] [--filter bcj2]
-//!                        [--engine turbo|upstream]
+//!                        [--engine turbo|upstream] [--encode-memory-limit BYTES]
 //! decode-bench op tree   --input PATH --out FILE [--route ROUTE] [--level L] [--store]
 //!                        [--threads N] [--password P]
-//!                        [--store-incompressible]
+//!                        [--store-incompressible] [--encode-memory-limit BYTES]
 //!                        ROUTE: solid|non-solid|stored|streamed|mixed|compress
 //! ```
 //!
@@ -244,6 +244,8 @@ struct Opts {
     /// `op tree` stores the members instead of coding them.
     store: bool,
     store_incompressible: bool,
+    /// `Lzma2Options::set_memory_limit` for what an encode codes.
+    encode_memory_limit: Option<u64>,
 }
 
 impl Opts {
@@ -391,6 +393,13 @@ fn parse(kind: &str, args: &[String]) -> Opts {
             "--route" => opts.route = value(),
             "--store" => opts.store = true,
             "--store-incompressible" => opts.store_incompressible = true,
+            "--encode-memory-limit" => {
+                opts.encode_memory_limit = Some(
+                    value()
+                        .parse()
+                        .unwrap_or_else(|_| usage("--encode-memory-limit takes bytes")),
+                );
+            }
             "--filter" => {
                 opts.filter = value();
                 if opts.filter != "bcj2" {
@@ -421,6 +430,11 @@ fn parse(kind: &str, args: &[String]) -> Opts {
     }
     if opts.read && (kind != "decode" || opts.walks() || opts.engine == "upstream") {
         usage("--read goes with the ordered decode of --engine turbo");
+    }
+    if opts.encode_memory_limit.is_some()
+        && (!["encode", "tree"].contains(&kind) || opts.engine == "upstream")
+    {
+        usage("--encode-memory-limit goes with encode and tree of --engine turbo");
     }
     if opts.copy && !opts.unordered {
         usage("--copy goes with --unordered");
@@ -1950,11 +1964,12 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
     let threads = opts.threads.max(1);
     let dict = EncoderOptions::from(Lzma2Options::from_level(opts.level)).get_lzma_dict_size();
     let block = mt_block_size(dict);
-    let lzma2 = if threads > 1 {
+    let mut lzma2 = if threads > 1 {
         Lzma2Options::from_level_mt(opts.level, threads, block)
     } else {
         Lzma2Options::from_level(opts.level)
     };
+    lzma2.set_memory_limit(opts.encode_memory_limit.unwrap_or(u64::MAX));
     let mut methods = Vec::new();
     if let Some(password) = opts.password.as_deref() {
         methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
@@ -2037,7 +2052,7 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
     writer.finish().map_err(|e| e.to_string())?;
 
     let bytes_out = std::fs::metadata(out).map_err(|e| e.to_string())?.len();
-    Ok(vec![
+    let mut fields = vec![
         ("engine", str("sevenz-turbo")),
         ("crypto_backend", str(sevenz_turbo::crypto_backend())),
         ("threads", Json::Int(u64::from(threads))),
@@ -2050,7 +2065,11 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
         ("files", Json::Int(files)),
         ("bytes_in", Json::Int(bytes_in)),
         ("bytes_out", Json::Int(bytes_out)),
-    ])
+    ];
+    if let Some(limit) = opts.encode_memory_limit {
+        fields.push(("encode_memory_limit", Json::Int(limit)));
+    }
+    Ok(fields)
 }
 
 /// Writes an archive of `--input` through the crate's own tree helpers, which
@@ -2082,6 +2101,10 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
     };
     if opts.store_incompressible && !matches!(route, "streamed" | "mixed") {
         usage("--store-incompressible goes with --route streamed or mixed");
+    }
+    if opts.encode_memory_limit.is_some() && !matches!(route, "streamed" | "mixed") {
+        // The other routes store, or code on one thread.
+        usage("--encode-memory-limit goes with --route streamed or mixed");
     }
     if route == "compress" {
         if opts.store || opts.password.is_some() {
@@ -2125,7 +2148,7 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
         writer.finish().map_err(|e| e.to_string())?;
     }
     let bytes_out = std::fs::metadata(out).map_err(|e| e.to_string())?.len();
-    Ok(vec![
+    let mut fields = vec![
         ("engine", str("sevenz-turbo")),
         ("route", str(route)),
         ("store", Json::Bool(opts.store || route == "stored")),
@@ -2135,7 +2158,11 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
         ),
         ("encrypted", Json::Bool(opts.password.is_some())),
         ("bytes_out", Json::Int(bytes_out)),
-    ])
+    ];
+    if let Some(limit) = opts.encode_memory_limit {
+        fields.push(("encode_memory_limit", Json::Int(limit)));
+    }
+    Ok(fields)
 }
 
 /// Writes an archive of `members` as a posting client lays one out: the stored
@@ -2198,6 +2225,7 @@ fn post_members(opts: &Opts, members: &[Member], out: &Path, mixed: bool) -> Res
             Lzma2Options::from_level_mt(opts.level, threads, block)
         };
         options.set_store_incompressible(opts.store_incompressible);
+        options.set_memory_limit(opts.encode_memory_limit.unwrap_or(u64::MAX));
         let source = File::open(&member.path).map_err(|e| e.to_string())?;
         blocks.push(
             stream_block(

@@ -55,7 +55,13 @@ pub(crate) enum Coder {
     Lzma,
     /// A raw LZMA2 stream. `block_size` and `threads` are the block-parallel
     /// settings; one thread is the solid, single-threaded stream.
-    Lzma2 { block_size: u64, threads: usize },
+    /// `memory_limit` bounds the block threads, and never to fewer than one:
+    /// see `Lzma2Options::set_memory_limit`.
+    Lzma2 {
+        block_size: u64,
+        threads: usize,
+        memory_limit: u64,
+    },
 }
 
 /// The fixed settings of a single-threaded LZMA side coder, such as BCJ2's
@@ -117,10 +123,12 @@ impl Encoder {
             Coder::Lzma2 {
                 block_size,
                 threads,
+                memory_limit,
             } => {
                 let mut enc = Lzma2Encoder::new(props)?;
                 enc.set_block_size(block_size);
                 enc.set_threads(threads);
+                enc.set_mem_limit(memory_limit);
                 Ok(Encoder::Lzma2(Box::new(enc)))
             }
         }
@@ -1048,9 +1056,14 @@ impl PullCoder {
     /// so a block plan that would cut the stream is dropped here as well.
     fn as_written(coder: Coder) -> Coder {
         match coder {
-            Coder::Lzma2 { threads, .. } if cfg!(sevenz_turbo_unthreaded) => Coder::Lzma2 {
+            Coder::Lzma2 {
+                threads,
+                memory_limit,
+                ..
+            } if cfg!(sevenz_turbo_unthreaded) => Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads,
+                memory_limit,
             },
             coder => coder,
         }
@@ -1329,6 +1342,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
         )
         .expect("writer");
@@ -1363,6 +1377,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: CHUNK as u64,
                 threads: 3,
+                memory_limit: u64::MAX,
             },
         )
         .expect("writer");
@@ -1384,6 +1399,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let mut w = LzmaTurboWriter::new(Vec::new(), &props(), coder).expect("writer");
         for piece in data.chunks(CHUNK / 2 + 3) {
@@ -1414,6 +1430,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: 2 << 20,
             threads: 3,
+            memory_limit: u64::MAX,
         };
         let mut w = LzmaTurboWriter::new(Vec::new(), &props(), coder).expect("writer");
         assert!(w.lends());
@@ -1469,6 +1486,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: 1 << 18,
             threads: 2,
+            memory_limit: u64::MAX,
         };
         let mut w =
             LzmaTurboWriter::new(FailsOnce(Rc::clone(&fail)), &props(), coder).expect("writer");
@@ -1562,6 +1580,7 @@ mod tests {
                 Coder::Lzma2 {
                     block_size: block as u64,
                     threads: 3,
+                    memory_limit: u64::MAX,
                 },
             )
             .expect("writer");
@@ -1607,6 +1626,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             Coder::Lzma,
         ] {
@@ -1625,6 +1645,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             &data,
         );
@@ -1667,12 +1688,14 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             &data,
         );
         let mut w = unthreaded(Coder::Lzma2 {
             block_size: CHUNK as u64,
             threads: 3,
+            memory_limit: u64::MAX,
         });
         w.write_all(&data).expect("write");
         assert_eq!(w.finish().expect("finish"), want);
@@ -1687,6 +1710,7 @@ mod tests {
         let mut w = unthreaded(Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         });
         let mut written_before_finish = 0;
         for piece in data.chunks(CHUNK) {
@@ -1709,6 +1733,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             Coder::Lzma,
         ] {
@@ -1735,10 +1760,12 @@ mod tests {
         let solid = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let one_block = Coder::Lzma2 {
             block_size: CHUNK as u64,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let level5 = LzmaEncProps::new().with_level(5).with_dict_size(1 << 16);
         let mut pull = PullCoder::default();
@@ -1780,6 +1807,7 @@ mod tests {
         let solid = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let level5 = LzmaEncProps::new().with_level(5).with_dict_size(1 << 16);
         for len in [0, 1, 2048, 3 * CHUNK + 77] {
@@ -1799,6 +1827,7 @@ mod tests {
         let solid = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let level5 = LzmaEncProps::new().with_level(5).with_dict_size(1 << 16);
         let mut pull = PullCoder::default();
@@ -1829,6 +1858,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: CHUNK as u64,
                 threads: 2,
+                memory_limit: u64::MAX,
             }
         ));
         assert!(!PullCoder::drives(
@@ -1853,6 +1883,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let mut pull = PullCoder::default();
         let err = pull
@@ -1872,6 +1903,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let mut pull = PullCoder::default();
         let data = sample(4000);
@@ -1900,6 +1932,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
         )
         .err()
@@ -1927,6 +1960,7 @@ mod send_tests {
             Coder::Lzma2 {
                 block_size: 1 << 18,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
         )
     }
@@ -1998,7 +2032,8 @@ mod send_tests {
             &props,
             Coder::Lzma2 {
                 block_size: 1 << 18,
-                threads: 2
+                threads: 2,
+                memory_limit: u64::MAX,
             }
         ));
     }
@@ -2139,8 +2174,56 @@ mod send_tests {
             Coder::Lzma2 {
                 block_size: 1 << 17,
                 threads: if fast { 4 } else { 2 },
+                memory_limit: u64::MAX,
             },
         )
+    }
+
+    /// A memory limit takes block threads away and changes nothing else while
+    /// two are left. Below what one needs the stream is coded on one.
+    #[test]
+    fn a_memory_limit_takes_block_threads_and_not_bytes() {
+        for fast in [false, true] {
+            let (props, coder) = block_settings(fast);
+            let Coder::Lzma2 { block_size, .. } = coder else {
+                unreachable!("block settings are LZMA2's");
+            };
+            let limited = |memory_limit| Coder::Lzma2 {
+                block_size,
+                threads: 4,
+                memory_limit,
+            };
+            let mut encoder = lzma_turbo::Lzma2Encoder::new(&props).unwrap();
+            encoder.set_block_size(block_size);
+            encoder.set_threads(4);
+            let each = encoder.mem_usage_per_thread();
+            let data: Vec<u8> = (0..(1usize << 20) + 53)
+                .map(|i| ((i % 251) as u8).wrapping_add((i / 4096) as u8))
+                .collect();
+            let want = reference(&props, limited(u64::MAX), &data);
+            let mut pull = PullCoder::default();
+            for (limit, threads) in [(4 * each, 4), (3 * each, 3), (2 * each, 2), (1, 1)] {
+                encoder.set_mem_limit(limit);
+                assert_eq!(encoder.threads_reduced(), threads);
+                let coder = limited(limit);
+                let pushed = reference(&props, coder, &data);
+                let mut pulled = Vec::new();
+                pull.encode_send(&props, coder, &mut data.as_slice(), &mut pulled)
+                    .unwrap();
+                assert!(pulled == pushed, "fast {fast}, {threads} threads");
+                if threads > 1 {
+                    assert!(pushed == want, "fast {fast}, {threads} threads");
+                }
+                // Property byte 8 is the 64 KiB dictionary of `props`.
+                let mut decoded = Vec::new();
+                io::copy(
+                    &mut lzma_turbo::Lzma2Reader::new(pushed.as_slice(), 8).unwrap(),
+                    &mut decoded,
+                )
+                .unwrap();
+                assert!(decoded == data, "fast {fast}, {threads} threads");
+            }
+        }
     }
 
     #[test]

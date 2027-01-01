@@ -1306,6 +1306,54 @@ fn a_mixed_archive_that_stores_what_does_not_compress_reads_back() {
     }
 }
 
+/// A block coded under `set_memory_limit` passes `7zz t` and reads back to the
+/// same bytes, whether it is streamed or pushed: one thread's worth or less
+/// codes on one thread, and a limit with room for every thread changes nothing.
+#[test]
+fn a_block_coded_under_a_memory_limit_reads_back() {
+    let bytes = text_bytes(3_000_001, 96);
+    let expected = [("Movie.srt".to_string(), bytes.clone())];
+    let options = |limit: Option<u64>| {
+        let mut options = Lzma2Options::from_level_mt(1, 3, 1 << 20);
+        if let Some(limit) = limit {
+            options.set_memory_limit(limit);
+        }
+        options
+    };
+    let entry = || entry_for("Movie.srt", bytes.len() as u64, false, 0);
+    let write = |streamed: bool, limit: Option<u64>| {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        if streamed {
+            let block = prepare_block_with_iv(
+                Arc::new(vec![options(limit).into()]),
+                vec![entry()],
+                vec![SourceReader::new(bytes.as_slice())],
+                BlockIv::Random,
+            )
+            .unwrap();
+            writer.push_prepared_block(block).unwrap();
+        } else {
+            writer.set_content_methods(vec![options(limit).into()]);
+            writer
+                .push_archive_entry(entry(), Some(bytes.as_slice()))
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    for streamed in [false, true] {
+        let unlimited = write(streamed, None);
+        for limit in [0, 1, 1 << 40, u64::MAX] {
+            let archive = write(streamed, Some(limit));
+            let label = format!("memory-limit-{streamed}-{limit}");
+            assert_reads(&archive, &expected, false, &label);
+            seven_zz_tests(&archive, false, &label);
+            if limit >= 1 << 40 {
+                assert!(archive == unlimited, "{label}");
+            }
+        }
+    }
+}
+
 /// A file stored by `set_store_incompressible` makes the archive that
 /// `write_stored` makes of it, byte for byte.
 #[test]
