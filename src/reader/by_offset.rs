@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::ordered::{Flow, JobSender};
-use crate::{Lzma2RunCompletion, Lzma2RunCrc, PositionalLzma2Folder, PositionalLzma2Run};
+use crate::{
+    Lzma2RunCompletion, Lzma2RunCrc, PackStreamRange, PositionalLzma2Folder, PositionalLzma2Run,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Planning metadata is bounded as well as decoder buffers: a stream with
@@ -31,10 +33,144 @@ const RUN_RECORD_BYTES: u64 =
 /// A run's checksum segments, once it has been decoded.
 type Completed = Option<Vec<Lzma2RunCrc>>;
 
+/// What a worker reading an encrypted folder holds while it decrypts: the key
+/// schedule and the block it chains from. The bytes are decrypted in place, in
+/// the input buffer a run is charged for.
+const CIPHER_BYTES: u64 = 2 << 10;
+
+/// The coders of a folder rings can decode.
+pub(super) struct RingCoders {
+    /// The LZMA2 coder, and the AES coder directly below it.
+    pub(super) lzma2: usize,
+    aes: Option<usize>,
+}
+
+/// A folder's runs, and the source they are read from.
+type OpenedRing = (PositionalLzma2Folder, Arc<dyn ReadAt>);
+
+impl RingCoders {
+    /// `None` unless `block` is one LZMA2 coder, alone or reading what one AES
+    /// coder decrypts, over one pack stream.
+    pub(super) fn of(block: &Block) -> Option<Self> {
+        let is = |coder: &Coder, method| coder.encoder_method_id() == method;
+        if block.packed_streams().len() != 1
+            || block.bind_pairs().len() + 1 != block.coders.len()
+            || block
+                .coders
+                .iter()
+                .any(|coder| coder.num_in_streams() != 1 || coder.num_out_streams() != 1)
+        {
+            return None;
+        }
+        let mut chain = block.ordered_coder_iter();
+        let (first, bottom) = chain.next()?;
+        match (block.coders.len(), chain.next()) {
+            (1, _) if is(bottom, EncoderMethod::ID_LZMA2) => Some(Self {
+                lzma2: first,
+                aes: None,
+            }),
+            (2, Some((second, above)))
+                if second != first
+                    && is(bottom, EncoderMethod::ID_AES256_SHA256)
+                    && is(above, EncoderMethod::ID_LZMA2) =>
+            {
+                Some(Self {
+                    lzma2: second,
+                    aes: Some(first),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    pub(super) fn encrypted(&self) -> bool {
+        self.aes.is_some()
+    }
+
+    /// What decrypting adds to a worker's memory.
+    pub(super) fn cipher_bytes(&self) -> u64 {
+        if self.encrypted() { CIPHER_BYTES } else { 0 }
+    }
+
+    /// The folder `block` is, as block 0 of `archive`, and what its runs are
+    /// read from, with the key derived once for all of them. `None` where the
+    /// walk in order is to decode it, and to report whatever is wrong with an
+    /// encrypted folder's sizes, its key or the length of `source`.
+    pub(super) fn open(
+        &self,
+        archive: Archive,
+        source: &Arc<dyn ReadAt>,
+        pack: PackStreamRange,
+        password: &Password,
+        limits: &ArchiveLimits,
+    ) -> Result<Option<OpenedRing>, Error> {
+        let Some(aes) = self.aes else {
+            let folder = PositionalLzma2Folder::new(
+                Arc::new(archive),
+                Arc::clone(source),
+                0,
+                limits.clone(),
+            )?;
+            return Ok(folder.map(|folder| (folder, Arc::clone(source))));
+        };
+        let block = &archive.blocks[0];
+        // The runs are found without reading what is in them, so the whole of
+        // the ciphertext has to be there.
+        let end = pack.offset.checked_add(pack.size);
+        let whole =
+            pack.size.is_multiple_of(16) && block.get_unpack_size_at_index(aes) <= pack.size;
+        if !whole || end.is_none_or(|end| source.size().map_or(true, |size| size < end)) {
+            return Ok(None);
+        }
+        let range = (pack.offset, pack.size);
+        let Some(input) = bottom_lzma2_input(block, source, range, password, limits) else {
+            return Ok(None);
+        };
+        let plain = Arc::clone(&input.source);
+        let folder = PositionalLzma2Folder::decrypted(
+            Arc::new(archive),
+            input,
+            0,
+            self.lzma2,
+            limits.clone(),
+        )?;
+        Ok(Some((folder, plain)))
+    }
+}
+
+/// A located error of a run or of its folder as the walk in order reports it:
+/// it names `block` and where its pack stream starts, and in an encrypted
+/// folder damage may be the wrong password. Any other error, such as the
+/// destination's, is returned as it is.
+pub(super) fn as_in_order(
+    error: Error,
+    encrypted: bool,
+    block_index: usize,
+    packed_offset: u64,
+) -> Error {
+    match error {
+        Error::BlockDecode { cause, .. } if encrypted => match *cause {
+            damage @ (Error::ChecksumVerificationFailed | Error::Corrupted(_)) => {
+                Error::from(io::Error::other(damage))
+            }
+            cause => cause,
+        }
+        .maybe_bad_password(true)
+        .in_block(block_index, packed_offset),
+        Error::BlockDecode { kind, cause, .. } => Error::BlockDecode {
+            block_index,
+            packed_offset,
+            kind,
+            cause,
+        },
+        error => error,
+    }
+}
+
 /// Finds every run of `folder`, which is block 0 of its own archive, by
-/// reading its framing from `source` and skipping its payload. `None` if
-/// there are more runs than are planned for, or if the list would not fit
-/// `limit`.
+/// reading its framing from `source`, which its packed range is in, and
+/// skipping its payload. `None` if there are more runs than are planned for,
+/// or if the list would not fit `limit`.
 pub(super) fn scan_runs(
     folder: &PositionalLzma2Folder,
     source: &Arc<dyn ReadAt>,
@@ -136,6 +272,7 @@ struct RingFolder {
     block: usize,
     /// Where the block's pack stream starts, which its errors name.
     packed_offset: u64,
+    encrypted: bool,
     output_len: u64,
     runs: Vec<PositionalLzma2Run>,
     /// Where each file with bytes starts in the folder, and its index.
@@ -174,6 +311,15 @@ impl<R: Read + Seek> ArchiveReader<R> {
             return self.walk_unordered(set, each);
         }
         self.check_stream_map()?;
+        // A folder is planned, and its key derived, some time before it is
+        // decoded.
+        #[cfg(feature = "aes256")]
+        let keyed = crate::encryption::keys_stay_cached(
+            &self.password,
+            self.archive.blocks.iter().flat_map(|block| &block.coders),
+        );
+        #[cfg(not(feature = "aes256"))]
+        let keyed = false;
         // Folders passed over, which the other walk plans and decodes
         // together before the next folder that is not.
         let mut others: Vec<usize> = Vec::new();
@@ -197,7 +343,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 let wide = |ring: &RingFolder| {
                     ring.workers > at_once as usize || ring.workers == self.thread_count as usize
                 };
-                let Some(mut ring) = self.ring_folder(block).filter(wide) else {
+                let ring = if keyed || !self.archive.blocks[block].is_encrypted() {
+                    self.ring_folder(block).filter(wide)
+                } else {
+                    None
+                };
+                let Some(mut ring) = ring else {
                     others.push(block);
                     continue;
                 };
@@ -239,11 +390,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let archive = &self.archive;
         check_block_mapping(archive, block).ok()?;
         let coded = &archive.blocks[block];
-        if coded.coders.len() != 1 || coded.coders[0].encoder_method_id() != EncoderMethod::ID_LZMA2
-        {
-            return None;
-        }
-        let properties = coded.coders[0].properties();
+        let coders = RingCoders::of(coded)?;
+        let properties = coded.coders[coders.lzma2].properties();
         let dict = crate::codec::lzma_turbo::lzma2_dictionary_size(properties).ok()?;
         let window = crate::codec::lzma_turbo::lzma2_window_bytes(properties[0]).ok()?;
         let output_len = coded.get_unpack_size();
@@ -253,9 +401,13 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let limit = self.limits.memory_limit_bytes;
         // What the other walk refuses stays refused, by it and with its
         // error: a ring can be shorter than the dictionary it is admitted for.
-        let coder = || std::iter::once((&coded.coders[0], output_len));
+        let chain = || {
+            coded
+                .ordered_coder_iter()
+                .map(|(index, coder)| (coder, coded.get_unpack_size_at_index(index)))
+        };
         if limit != u64::MAX
-            && admit_chain(coder, &self.limits, crate::decoder::INPUT_BUF_SIZE / 1024).is_err()
+            && admit_chain(chain, &self.limits, crate::decoder::INPUT_BUF_SIZE / 1024).is_err()
         {
             return None;
         }
@@ -273,7 +425,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             return None;
         }
         const BLOCK_BYTES: u64 =
-            (size_of::<Archive>() + size_of::<Block>() + size_of::<Coder>() + 1024) as u64;
+            (size_of::<Archive>() + size_of::<Block>() + 2 * size_of::<Coder>() + 1024) as u64;
         let fixed = BLOCK_BYTES + count as u64 * FILE_BYTES;
         if fixed > limit {
             return None;
@@ -322,10 +474,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
             block_first_file_index: vec![0],
             file_block_index: vec![Some(0); count],
         };
-        let folder =
-            PositionalLzma2Folder::new(Arc::new(own), Arc::clone(source), 0, self.limits.clone())
-                .ok()??;
-        let runs = scan_runs(&folder, source, limit - fixed).ok()??;
+        let pack = own.block_pack_streams(0).pop()?;
+        let (folder, input) = coders
+            .open(own, source, pack, &self.password, &self.limits)
+            .ok()??;
+        let runs = scan_runs(&folder, &input, limit - fixed).ok()??;
         if runs.len() < 2 {
             return None;
         }
@@ -343,6 +496,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             // A worker's ring, what it has queued and the piece it is
             // filling; and, once, the piece the callback is reading.
             let each = each
+                .saturating_add(coders.cipher_bytes())
                 .saturating_add(queue_bytes(piece) as u64)
                 .saturating_add(piece as u64);
             let planned =
@@ -355,7 +509,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
         };
         Some(RingFolder {
             block,
-            packed_offset: folder.packed_range().offset,
+            packed_offset: pack.offset,
+            encrypted: coders.encrypted(),
             output_len,
             runs,
             starts,
@@ -410,6 +565,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 Flow::HaltAfter(at)
             },
         );
+        if started.is_some() {
+            self.decoded_by_offset += 1;
+        }
         if let Some(outcome) = caller {
             return outcome.map(Some);
         }
@@ -489,6 +647,7 @@ struct TakenFolder<'a> {
     archive: &'a Archive,
     block: usize,
     packed_offset: u64,
+    encrypted: bool,
     output_len: u64,
     /// The folder's files, and the next to begin and to end among them.
     end: usize,
@@ -518,6 +677,7 @@ impl<'a> TakenFolder<'a> {
             archive,
             block: ring.block,
             packed_offset: ring.packed_offset,
+            encrypted: ring.encrypted,
             output_len: ring.output_len,
             end: files.end,
             begun: files.start,
@@ -570,15 +730,11 @@ impl<'a> TakenFolder<'a> {
 
     /// `error` as this folder's, whose run named itself.
     fn fail(&self, error: Error) -> Fail {
-        Fail::Folder(match error {
-            Error::BlockDecode { kind, cause, .. } => Error::BlockDecode {
-                block_index: self.block,
-                packed_offset: self.packed_offset,
-                kind,
-                cause,
-            },
-            error => error.in_block(self.block, self.packed_offset),
-        })
+        let error = match error {
+            Error::ChecksumVerificationFailed => folded_mismatch(self.encrypted),
+            error => as_in_order(error, self.encrypted, self.block, self.packed_offset),
+        };
+        Fail::Folder(error.in_block(self.block, self.packed_offset))
     }
 
     /// Begins the files before `until` that have not begun.
@@ -717,6 +873,72 @@ impl<'a> TakenFolder<'a> {
 #[cfg(all(test, feature = "compress"))]
 #[path = "../../tests/support/multirun.rs"]
 pub(super) mod multirun;
+
+/// Encrypted folders of several runs, for these tests and `extract.rs`'s.
+#[cfg(all(test, feature = "compress", feature = "aes256"))]
+pub(super) mod encrypted {
+    use crate::encoder_options::{AesEncoderOptions, Lzma2Options};
+    use crate::{ArchiveEntry, ArchiveWriter, EncoderConfiguration, SourceReader};
+    use std::io::Cursor;
+
+    /// The work factor of these archives' keys, which tests derive often.
+    pub(crate) const POWER: u8 = 6;
+
+    /// Bytes that compress by about a quarter, different for every seed.
+    pub(crate) fn sample(len: usize, seed: u32) -> Vec<u8> {
+        let mut state = 0x9E37_79B9 ^ seed;
+        std::iter::repeat_with(|| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state >> 26) as u8
+        })
+        .take(len)
+        .collect()
+    }
+
+    /// AES under the password `pass`, its key the one `salt` makes. Nothing is
+    /// left to chance, so that the wrong password's garbage is the same one
+    /// every time.
+    pub(crate) fn aes(salt: u8) -> EncoderConfiguration {
+        let mut options = AesEncoderOptions::new("pass".into()).with_num_cycles_power(POWER);
+        options.salt = [salt; 16];
+        options.iv = [!salt; 16];
+        options.into()
+    }
+
+    /// LZMA2 in runs of 1 MiB behind a dictionary of 64 KiB.
+    pub(crate) fn runs() -> EncoderConfiguration {
+        let mut lzma2 = Lzma2Options::from_level_mt(1, 2, 1 << 20);
+        lzma2.set_dictionary_size(1 << 16);
+        lzma2.into()
+    }
+
+    /// A folder's files, and the coders they go through.
+    pub(crate) type Folder<'a> = (&'a [(&'a str, &'a [u8])], Vec<EncoderConfiguration>);
+
+    /// An archive with a plain header and these folders.
+    pub(crate) fn write(folders: &[Folder<'_>]) -> Vec<u8> {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_encrypt_header(false);
+        for (files, methods) in folders {
+            writer.set_content_methods(methods.clone());
+            writer
+                .push_archive_entries(
+                    files
+                        .iter()
+                        .map(|(name, _)| ArchiveEntry::new_file(name))
+                        .collect(),
+                    files
+                        .iter()
+                        .map(|(_, bytes)| SourceReader::new(Cursor::new(bytes.to_vec())))
+                        .collect(),
+                )
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+}
 
 #[cfg(all(test, feature = "compress"))]
 mod tests {
@@ -1152,6 +1374,246 @@ mod tests {
                 .unwrap_err();
             assert!(matches!(error, Error::FileNotFound));
             assert_eq!(heard, at);
+        }
+    }
+
+    /// An encrypted folder of the files of [`members`]' sizes.
+    #[cfg(feature = "aes256")]
+    fn encrypted_folder() -> Vec<u8> {
+        let files: Vec<(&str, Vec<u8>)> = members()
+            .into_iter()
+            .enumerate()
+            .map(|(seed, (name, bytes))| (name, encrypted::sample(bytes.len(), seed as u32)))
+            .collect();
+        let files: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(name, bytes)| (*name, &bytes[..]))
+            .collect();
+        encrypted::write(&[(&files, vec![encrypted::aes(1), encrypted::runs()])])
+    }
+
+    #[cfg(feature = "aes256")]
+    fn open_as(bytes: &[u8], password: &str, threads: u32, limit: u64) -> Reader {
+        let mut reader = open(bytes, threads, limit);
+        reader.password = password.into();
+        reader
+    }
+
+    /// Both walks of a folder no rings take fail, and the same way.
+    #[cfg(feature = "aes256")]
+    fn assert_refused_as_in_order(open: impl Fn() -> Reader, what: &str) {
+        let mut reader = open();
+        assert!(reader.ring_folder(0).is_none(), "{what}");
+        let (_, got) = by_offset(&mut reader);
+        assert_eq!(reader.folders_decoded_by_offset(), 0, "{what}");
+        let (_, want) = in_order(&mut open());
+        assert_eq!(format!("{got:?}"), format!("{want:?}"), "{what}");
+        assert!(got.is_err(), "{what}");
+    }
+
+    #[cfg(feature = "aes256")]
+    #[test]
+    fn encrypted_folders_match_the_walk_in_order() {
+        let several = encrypted_folder();
+        let one = encrypted::sample(5 * MIB + 9, 7);
+        let one =
+            encrypted::write(&[(&[("one", &one)], vec![encrypted::aes(1), encrypted::runs()])]);
+        for (bytes, files) in [(&several, 6), (&one, 1)] {
+            for threads in [1, 2, 3, 16] {
+                for limit in [u64::MAX, 1 << 30, 16 << 20, 8 << 20] {
+                    let mut reader = open_as(bytes, "pass", threads, limit);
+                    let what = format!("files={files} threads={threads} limit={limit}");
+                    let ring = reader.ring_folder(0);
+                    if threads > 1 && limit >= 1 << 30 {
+                        let ring = ring.as_ref().expect(&what);
+                        assert_eq!(ring.workers, ring.runs.len().min(threads as usize));
+                    }
+                    if let Some(ring) = ring {
+                        let window = ring
+                            .runs
+                            .iter()
+                            .map(|run| run.memory_required().unwrap())
+                            .max()
+                            .unwrap();
+                        let each =
+                            window + CIPHER_BYTES + (queue_bytes(ring.piece) + ring.piece) as u64;
+                        let held = ring.workers as u64 * each + ring.piece as u64;
+                        assert!(held <= limit, "{what}");
+                    }
+                    let heard = assert_same(&mut reader, &what);
+                    assert_eq!(heard.ended, (0..files).collect::<Vec<_>>(), "{what}");
+                    let taken = reader.folders_decoded_by_offset();
+                    if threads == 1 {
+                        assert_eq!(taken, 0, "{what}");
+                    } else if limit >= 1 << 30 {
+                        assert_eq!(taken, 1, "{what}");
+                    }
+                    let keys = reader.password.key_cache.lock().unwrap().derivations;
+                    assert_eq!(keys, 1, "{what}");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "aes256")]
+    #[test]
+    fn damaged_ciphertext_fails_as_in_order_after_the_files_before_it() {
+        let bytes = encrypted_folder();
+        let ring = open_as(&bytes, "pass", 4, u64::MAX).ring_folder(0).unwrap();
+        assert_eq!(ring.packed_offset, 32);
+        // Runs 5 and 0, which are in the last file and the first.
+        for (run, ended) in [(5, 5), (0, 0)] {
+            let mut bytes = bytes.clone();
+            let inside = ring.runs[run].packed_range().offset + 1024;
+            bytes[32 + inside as usize / 16 * 16] ^= 1;
+            for threads in [2, 16] {
+                let mut reader = open_as(&bytes, "pass", threads, u64::MAX);
+                assert!(reader.ring_folder(0).is_some());
+                let (heard, got) = by_offset(&mut reader);
+                assert_eq!(reader.folders_decoded_by_offset(), 1);
+                let (_, want) = in_order(&mut reader);
+                let got = place(&got.unwrap_err());
+                assert_eq!(got, place(&want.unwrap_err()));
+                assert_eq!(got.2, BlockErrorKind::Password);
+                assert!(heard.ended.len() <= ended, "{:?}", heard.ended);
+            }
+        }
+        // A checksum that is not the files'.
+        for wrong in [0, 2, 5] {
+            let mut reader = open_as(&bytes, "pass", 4, u64::MAX);
+            reader.archive.files[wrong].crc ^= 1;
+            let (heard, got) = by_offset(&mut reader);
+            let (_, want) = in_order(&mut reader);
+            assert_eq!(format!("{got:?}"), format!("{want:?}"));
+            assert_eq!(place(&got.unwrap_err()).2, BlockErrorKind::Password);
+            assert_eq!(heard.ended, (0..wrong).collect::<Vec<_>>());
+        }
+    }
+
+    #[cfg(feature = "aes256")]
+    #[test]
+    fn encrypted_folders_no_rings_take_are_refused_as_in_order() {
+        let bytes = encrypted_folder();
+        for password in ["", "another"] {
+            assert_refused_as_in_order(
+                || open_as(&bytes, password, 4, u64::MAX),
+                &format!("password {password:?}"),
+            );
+        }
+        let whole = open_as(&bytes, "pass", 4, u64::MAX).archive.pack_sizes[0];
+        let coder = |archive: &Archive| {
+            archive.blocks[0]
+                .coders
+                .iter()
+                .position(|coder| coder.encoder_method_id() == EncoderMethod::ID_AES256_SHA256)
+                .unwrap()
+        };
+        for cut in [whole / 2, whole - 1] {
+            let mut short = bytes.clone();
+            short.truncate((32 + cut) as usize);
+            assert_refused_as_in_order(
+                || {
+                    let mut reader = open_as(&bytes, "pass", 4, u64::MAX);
+                    reader.set_positional_source(short.clone());
+                    reader.source = Cursor::new(short.clone());
+                    reader
+                },
+                &format!("source cut at {cut}"),
+            );
+            // The same declared by the header, which is whole blocks or not.
+            assert_refused_as_in_order(
+                || {
+                    let mut reader = open_as(&bytes, "pass", 4, u64::MAX);
+                    reader.archive.pack_sizes[0] = cut;
+                    reader
+                },
+                &format!("packed size {cut}"),
+            );
+        }
+        type Tamper = fn(&mut Block, usize);
+        let hostile: [(&str, Tamper); 3] = [
+            ("a work factor past the ceiling", |block, aes| {
+                let first = &mut block.coders[aes].properties_mut()[0];
+                *first = *first & 0xc0 | 62;
+            }),
+            ("another work factor", |block, aes| {
+                block.coders[aes].properties_mut()[0] ^= 1;
+            }),
+            ("half of the stream decrypted", |block, aes| {
+                block.unpack_sizes_mut()[aes] /= 2;
+            }),
+        ];
+        for (what, tamper) in hostile {
+            assert_refused_as_in_order(
+                || {
+                    let mut reader = open_as(&bytes, "pass", 4, u64::MAX);
+                    let aes = coder(&reader.archive);
+                    tamper(&mut reader.archive.blocks[0], aes);
+                    reader
+                },
+                what,
+            );
+        }
+        // More decrypted than there is ciphertext, which the walk in order
+        // need not mind: whatever it says is said here.
+        let open = || {
+            let mut reader = open_as(&bytes, "pass", 4, u64::MAX);
+            let aes = coder(&reader.archive);
+            reader.archive.blocks[0].unpack_sizes_mut()[aes] = u64::MAX;
+            reader
+        };
+        assert!(open().ring_folder(0).is_none());
+        let (got, result) = by_offset(&mut open());
+        let (want, expected) = in_order(&mut open());
+        assert_eq!(format!("{result:?}"), format!("{expected:?}"));
+        assert!(got.files == want.files);
+    }
+
+    #[cfg(feature = "aes256")]
+    #[test]
+    fn encrypted_folders_of_other_shapes_come_in_order() {
+        use crate::encoder_options::DeltaOptions;
+
+        let data = encrypted::sample(4 * MIB + 3, 5);
+        let (aes, runs) = (|| encrypted::aes(1), encrypted::runs);
+        for (what, methods) in [
+            (
+                "a filter above",
+                vec![aes(), runs(), DeltaOptions::from_distance(4).into()],
+            ),
+            ("AES above", vec![runs(), aes()]),
+            ("AES alone", vec![aes()]),
+            ("stored", vec![aes(), EncoderMethod::COPY.into()]),
+        ] {
+            let bytes = encrypted::write(&[(&[("file", &data)], methods)]);
+            let mut reader = open_as(&bytes, "pass", 4, u64::MAX);
+            assert!(reader.ring_folder(0).is_none(), "{what}");
+            let heard = assert_same(&mut reader, what);
+            assert!(heard.files[&0].0 == data, "{what}");
+            assert_eq!(reader.folders_decoded_by_offset(), 0, "{what}");
+        }
+    }
+
+    /// Planning ahead derives no key twice, which the caller's budget of
+    /// rounds would be charged for.
+    #[cfg(feature = "aes256")]
+    #[test]
+    fn many_keys_are_each_derived_once() {
+        let data = encrypted::sample(9 * MIB, 5);
+        for (keys, rings) in [(4u8, 4), (5, 0)] {
+            let files = [("file", &data[..])];
+            let folders: Vec<_> = (0..keys)
+                .map(|salt| (&files[..], vec![encrypted::aes(salt), encrypted::runs()]))
+                .collect();
+            let bytes = encrypted::write(&folders);
+            // More threads than folders, which then go one by one.
+            let mut reader = open_as(&bytes, "pass", 8, u64::MAX);
+            reader.limits.max_aes_kdf_rounds = u64::from(keys) << encrypted::POWER;
+            let (heard, result) = by_offset(&mut reader);
+            result.unwrap();
+            assert!(heard.files.values().all(|(file, _)| *file == data));
+            assert_eq!(heard.ended.len(), usize::from(keys));
+            assert_eq!(reader.folders_decoded_by_offset(), rings);
         }
     }
 }

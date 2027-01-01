@@ -81,6 +81,11 @@
 //! the other walks': under `--digest` pieces that come early are held until
 //! those before them have been digested.
 //!
+//! `by_offset`, in the JSON of an unordered decode and of any extract, says
+//! whether a folder was decoded by offset, and `by_offset_folders` how many
+//! were. `false` beside `--by-offset` means that every folder took the walk in
+//! order.
+//!
 //! `handoff` says what became of each piece. `copy`, which is every extract
 //! and `--folders` by default and an unordered decode with `--copy` or
 //! `--coded-only`, copies it into an allocation of its own and sends that to
@@ -1045,11 +1050,22 @@ fn extract(opts: &Opts) -> Result<Fields, String> {
         ("bytes_out", Json::Int(files().map(|file| file.size).sum())),
         ("parse_seconds", Json::Float(parse)),
         ("verify", Json::Bool(true)),
+        by_offset(reader.folders_decoded_by_offset()),
+        by_offset_folders(reader.folders_decoded_by_offset()),
     ];
     if let Some(limit) = opts.memory_limit {
         fields.push(("memory_limit", Json::Int(limit)));
     }
     Ok(fields)
+}
+
+/// Whether any folder was decoded by offset, as opposed to asked for so.
+fn by_offset(folders: u64) -> (&'static str, Json) {
+    ("by_offset", Json::Bool(folders > 0))
+}
+
+fn by_offset_folders(folders: u64) -> (&'static str, Json) {
+    ("by_offset_folders", Json::Int(folders))
 }
 
 /// Refuses an `--out` that is anything but missing or an empty directory.
@@ -1119,7 +1135,8 @@ impl Pieces {
             ("git_dirty", str(env!("DECODE_BENCH_GIT_DIRTY"))),
             ("crypto_backend", str(sevenz_turbo::crypto_backend())),
             ("unordered", Json::Bool(opts.unordered)),
-            ("by_offset", Json::Bool(opts.by_offset)),
+            by_offset(reader.folders_decoded_by_offset()),
+            by_offset_folders(reader.folders_decoded_by_offset()),
             ("coded_only", Json::Bool(opts.coded_only)),
             ("handoff", str(handoff)),
             ("threads", Json::Int(u64::from(opts.threads.max(1)))),
@@ -2754,6 +2771,57 @@ mod tests {
                 }
             }
             assert_eq!(seen[0] == seen[1], archive == &coded);
+        }
+    }
+
+    /// `by_offset` is what was done and not what was asked for.
+    #[test]
+    fn the_json_says_whether_a_folder_went_by_offset() {
+        use sevenz_turbo::{
+            ArchiveEntry, ArchiveWriter, Password,
+            encoder_options::{AesEncoderOptions, Lzma2Options},
+        };
+
+        let scratch = Scratch::new("by-offset");
+        let path = scratch.0.join("sealed.7z");
+        let mut runs = Lzma2Options::from_level_mt(1, 2, 1 << 20);
+        runs.set_dictionary_size(1 << 16);
+        let mut writer = ArchiveWriter::create(&path).unwrap();
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(Password::from("sealed")).into(),
+            runs.into(),
+        ]);
+        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i / 7) as u8).collect();
+        writer
+            .push_archive_entry(ArchiveEntry::new_file("file"), Some(data.as_slice()))
+            .unwrap();
+        writer.finish().unwrap();
+
+        let said = |fields: super::Fields| {
+            let find = |key| fields.iter().find(|(name, _)| *name == key).unwrap();
+            match (&find("by_offset").1, &find("by_offset_folders").1) {
+                (super::Json::Bool(any), super::Json::Int(folders)) => (*any, *folders),
+                _ => panic!("another type"),
+            }
+        };
+        for (threads, want) in [(1, (false, 0)), (2, (true, 1))] {
+            let opts = |by_offset, out: Option<PathBuf>| Opts {
+                archive: Some(path.clone()),
+                password: Some("sealed".into()),
+                unordered: true,
+                by_offset,
+                threads,
+                out,
+                ..Opts::default()
+            };
+            assert_eq!(
+                said(super::decode_unordered(&opts(true, None)).unwrap()),
+                want
+            );
+            let in_order = super::decode_unordered(&opts(false, None)).unwrap();
+            assert_eq!(said(in_order), (false, 0));
+            let out = scratch.0.join(format!("out-{threads}"));
+            assert_eq!(said(super::extract(&opts(false, Some(out))).unwrap()), want);
         }
     }
 

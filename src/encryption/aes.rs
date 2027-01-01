@@ -622,6 +622,40 @@ impl crate::Archive {
     }
 }
 
+/// Whether the keys of every `coders` that decrypts stay in `password`'s cache
+/// together, so that one derived ahead of its decode is never derived, and
+/// charged to the caller's budget, a second time.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn keys_stay_cached<'a>(
+    password: &Password,
+    coders: impl Iterator<Item = &'a crate::Coder>,
+) -> bool {
+    let room = password
+        .key_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .capacity()
+        .min(KEY_CACHE_ENTRIES);
+    let mut keys: Vec<AesProperties> = Vec::new();
+    for coder in coders {
+        // One without valid properties has no key.
+        let Ok(Some(key)) = coder.aes_properties() else {
+            continue;
+        };
+        let same = |seen: &AesProperties| {
+            seen.cycles_power() == key.cycles_power() && seen.salt() == key.salt()
+        };
+        if keys.iter().any(same) {
+            continue;
+        }
+        if keys.len() == room {
+            return false;
+        }
+        keys.push(key);
+    }
+    true
+}
+
 fn get_aes_key(
     properties: &[u8],
     password: &Password,

@@ -42,6 +42,8 @@ struct Folder {
     archive: Arc<Archive>,
     source: Arc<dyn ReadAt>,
     block: usize,
+    /// Where the LZMA2 stream is in `source`: in an encrypted folder, which
+    /// only this crate admits, in the decrypted stream and not the archive.
     packed: PackStreamRange,
     output_len: u64,
     file_indexes: Vec<usize>,
@@ -94,7 +96,37 @@ impl PositionalLzma2Folder {
         {
             return Ok(None);
         }
-        let properties = block.coders[0].properties();
+        Self::admit(archive, source, block_index, limits, 0, None).map(Some)
+    }
+
+    /// Admits a folder whose LZMA2 coder, `coder`, reads `input`: its pack
+    /// stream once decrypted. The caller has checked that the folder is those
+    /// two coders and nothing else. Packed ranges, here and of the runs, are
+    /// places in `input`, and so are the offsets errors name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn decrypted(
+        archive: Arc<Archive>,
+        input: super::PackedInput,
+        block_index: usize,
+        coder: usize,
+        limits: ArchiveLimits,
+    ) -> Result<Self, Error> {
+        let range = Some((input.offset, input.len));
+        Self::admit(archive, input.source, block_index, limits, coder, range)
+    }
+
+    /// Admits block `block_index`, whose LZMA2 coder is `coder` and reads
+    /// `range` of `source`, or its pack stream there.
+    fn admit(
+        archive: Arc<Archive>,
+        source: Arc<dyn ReadAt>,
+        block_index: usize,
+        limits: ArchiveLimits,
+        coder: usize,
+        range: Option<(u64, u64)>,
+    ) -> Result<Self, Error> {
+        let block = &archive.blocks[block_index];
+        let properties = block.coders[coder].properties();
         if properties.len() != 1 || properties[0] > 40 {
             return Err(Error::corrupted("invalid LZMA2 dictionary property"));
         }
@@ -142,7 +174,11 @@ impl PositionalLzma2Folder {
                 archive.files.len() as u64,
                 limits.max_entries,
             ),
-            (Limit::CodersPerBlock, 1, limits.max_coders_per_block),
+            (
+                Limit::CodersPerBlock,
+                block.coders.len() as u64,
+                limits.max_coders_per_block,
+            ),
             (Limit::StreamsPerCoder, 1, limits.max_streams_per_coder),
         ] {
             if requested > limit {
@@ -201,7 +237,8 @@ impl PositionalLzma2Folder {
                 .ok_or_else(|| Error::corrupted("file size overflow"))?;
             splits.push(boundary);
         }
-        if boundary != output_len || size == 0 {
+        let (input_offset, input_len) = range.unwrap_or((offset, size));
+        if boundary != output_len || input_len == 0 {
             return Err(Error::corrupted("inconsistent LZMA2 folder bounds"));
         }
         let mut streams = archive.block_sub_streams(block_index);
@@ -235,14 +272,14 @@ impl PositionalLzma2Folder {
             return Err(Error::corrupted("inconsistent folder sub-stream metadata"));
         }
         let prop = properties[0];
-        Ok(Some(Self(Arc::new(Folder {
+        Ok(Self(Arc::new(Folder {
             archive,
             source,
             block: block_index,
             packed: PackStreamRange {
                 index: first_pack,
-                offset,
-                size,
+                offset: input_offset,
+                size: input_len,
             },
             output_len,
             file_indexes,
@@ -250,7 +287,7 @@ impl PositionalLzma2Folder {
             prop,
             limits,
             plan: ChecksumPlan::new(Checksum::Crc32).with_split_points(splits),
-        }))))
+        })))
     }
 
     /// The folder's absolute archive range, including the final EOS byte.

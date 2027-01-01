@@ -7,6 +7,9 @@
 //! no panic, no allocation above the ceiling, no run that does not end, and
 //! no entry handed over other than as promised. Every second folder is then
 //! read again through `for_each_entries_by_offset_in`.
+//!
+//! The bytes are then read a second time as what an AES-256 folder decrypts
+//! to, so that the runs found through the cipher are the fuzzer's too.
 #![no_main]
 
 mod common;
@@ -17,5 +20,6 @@ use libfuzzer_sys::fuzz_target;
 static ALLOC: common::CountingAllocator = common::CountingAllocator;
 
 fuzz_target!(|data: &[u8]| {
-    common::exercise_by_offset(common::wrap(data));
+    common::exercise_by_offset(common::wrap(data), sevenz_turbo::Password::empty());
+    common::exercise_by_offset_encrypted(data);
 });

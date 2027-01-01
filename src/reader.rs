@@ -3335,6 +3335,8 @@ pub struct ArchiveReader<R: Read + Seek> {
     /// The same bytes as `source`, read at an offset, for decoding several
     /// folders at once. See [`ArchiveReader::set_positional_source`].
     positional: Option<Arc<dyn ReadAt>>,
+    /// See [`ArchiveReader::folders_decoded_by_offset`].
+    decoded_by_offset: u64,
 }
 
 #[cfg(any(
@@ -3497,7 +3499,18 @@ impl<R: Read + Seek> ArchiveReader<R> {
             on_block_complete: None,
             on_sub_stream_complete: None,
             positional: None,
+            decoded_by_offset: 0,
         }
+    }
+
+    /// How many folders this reader has decoded by offset so far, each worker
+    /// keeping a dictionary window instead of a whole LZMA2 run: in
+    /// [`ArchiveReader::for_each_entries_by_offset`], its `_in`, and
+    /// `extract_to`. Every other folder went through the walk in order, which
+    /// those fall back to. A folder counts once its decode starts, whether or
+    /// not it then succeeds.
+    pub fn folders_decoded_by_offset(&self) -> u64 {
+        self.decoded_by_offset
     }
 
     /// Allows bounded framing inspection anywhere in a complete input.
@@ -4041,8 +4054,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         opts: &DecodeOptions<'_>,
     ) -> Option<PackedInput> {
         let source = opts.positional?;
-        let is = |coder: &Coder, method| coder.encoder_method_id() == method;
-        let lzma2 = |coder: &&Coder| is(coder, EncoderMethod::ID_LZMA2);
+        let lzma2 = |coder: &&Coder| coder.encoder_method_id() == EncoderMethod::ID_LZMA2;
         if block.coders.iter().filter(lzma2).count() != 1 {
             return None;
         }
@@ -4052,38 +4064,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         if unpacked <= crate::codec::lzma_turbo::MT_MIN_BLOCK_BYTES {
             return None;
         }
-        let mut chain = block.ordered_coder_iter();
-        let (first, bottom) = chain.next()?;
-        if lzma2(&bottom) {
-            return Some(PackedInput {
-                source: Arc::clone(source),
-                offset,
-                len,
-            });
-        }
-        #[cfg(feature = "aes256")]
-        if is(bottom, EncoderMethod::ID_AES256_SHA256)
-            && chain.next().is_some_and(|(_, coder)| lzma2(&coder))
-        {
-            // Derived here just before the chain's AES coder asks for the same
-            // key, which it then finds in the password's cache.
-            let plain = crate::encryption::Aes256ReadAt::new(
-                Arc::clone(source),
-                (offset, len),
-                bottom.properties(),
-                password,
-                opts.limits,
-            )?;
-            return Some(PackedInput {
-                source: Arc::new(plain),
-                offset: 0,
-                // Not the padding of the last block.
-                len: block.get_unpack_size_at_index(first).min(len),
-            });
-        }
-        #[cfg(not(feature = "aes256"))]
-        let _ = (first, password);
-        None
+        bottom_lzma2_input(block, source, (offset, len), password, opts.limits)
     }
 
     /// The decode chain of a stored folder (COPY, AES, or AES under COPY)
@@ -4942,14 +4923,18 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// - An error the callback returns ends the call and is returned as it
     ///   is, and `false` ends it with `Ok`.
     ///
-    /// **Which folders.** One unfiltered LZMA2 coder, not encrypted, whose
-    /// dictionary is smaller than its output and is not lent by
+    /// **Which folders.** One unfiltered LZMA2 coder, alone or directly above
+    /// AES-256, whose dictionary is smaller than its output and is not lent by
     /// [`ArchiveLimits::window_allocator`], with at least two and at most
-    /// 4096 runs. The reader needs a positional source, more than one thread,
-    /// checksum verification on, and [`ArchiveReader::set_input_complete`],
-    /// since the runs are found by reading ahead through the folder. A reader
-    /// with a completion hook, adaptive LZMA2 or a live [`Lzma2Handle`] hands
-    /// every folder over in order. So does one on WebAssembly.
+    /// 4096 runs. Encrypted folders are handed over in order where the
+    /// archive's use more than four different keys.
+    /// [`ArchiveReader::folders_decoded_by_offset`] counts the folders.
+    ///
+    /// The reader needs a positional source, more than one thread, checksum
+    /// verification on, and [`ArchiveReader::set_input_complete`], since the
+    /// runs are found by reading ahead through the folder. A reader with a
+    /// completion hook, adaptive LZMA2 or a live [`Lzma2Handle`] hands every
+    /// folder over in order. So does one on WebAssembly.
     ///
     /// **Memory.** [`ArchiveLimits::memory_limit_bytes`] covers every window,
     /// input buffer and piece in hand or queued, and the plan of the folder.
@@ -6342,6 +6327,54 @@ fn folded_mismatch(encrypted: bool) -> Error {
     } else {
         Error::ChecksumVerificationFailed
     }
+}
+
+/// What the LZMA2 coder at the bottom of `block`'s chain, or directly above an
+/// AES coder there, reads: the pack stream at `pack` in `source` (its offset
+/// and length), or that stream decrypted at whatever offset is asked for.
+/// `None` for any other chain, and where no key comes of the password.
+fn bottom_lzma2_input(
+    block: &Block,
+    source: &Arc<dyn ReadAt>,
+    (offset, len): (u64, u64),
+    password: &Password,
+    limits: &ArchiveLimits,
+) -> Option<PackedInput> {
+    let is = |coder: &Coder, method| coder.encoder_method_id() == method;
+    let mut chain = block.ordered_coder_iter();
+    let (first, bottom) = chain.next()?;
+    if is(bottom, EncoderMethod::ID_LZMA2) {
+        return Some(PackedInput {
+            source: Arc::clone(source),
+            offset,
+            len,
+        });
+    }
+    #[cfg(feature = "aes256")]
+    if is(bottom, EncoderMethod::ID_AES256_SHA256)
+        && chain
+            .next()
+            .is_some_and(|(_, coder)| is(coder, EncoderMethod::ID_LZMA2))
+    {
+        // Derived here just before the chain's AES coder asks for the same
+        // key, which it then finds in the password's cache.
+        let plain = crate::encryption::Aes256ReadAt::new(
+            Arc::clone(source),
+            (offset, len),
+            bottom.properties(),
+            password,
+            limits,
+        )?;
+        return Some(PackedInput {
+            source: Arc::new(plain),
+            offset: 0,
+            // Not the padding of the last block.
+            len: block.get_unpack_size_at_index(first).min(len),
+        });
+    }
+    #[cfg(not(feature = "aes256"))]
+    let _ = (first, password, limits);
+    None
 }
 
 /// Whether `block` is stored data: one COPY coder, one AES coder, or the

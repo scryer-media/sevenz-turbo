@@ -64,16 +64,22 @@ fn crc32(data: &[u8]) -> u32 {
 /// truthfully, so the fuzzer spends its time on header structure rather than on
 /// guessing a CRC.
 pub fn wrap(next_header: &[u8]) -> Vec<u8> {
+    wrap_behind(&[], next_header)
+}
+
+/// [`wrap`] with `packed` between the signature header and `next_header`.
+fn wrap_behind(packed: &[u8], next_header: &[u8]) -> Vec<u8> {
     let mut start = [0u8; 20];
-    start[0..8].copy_from_slice(&0u64.to_le_bytes());
+    start[0..8].copy_from_slice(&(packed.len() as u64).to_le_bytes());
     start[8..16].copy_from_slice(&(next_header.len() as u64).to_le_bytes());
     start[16..20].copy_from_slice(&crc32(next_header).to_le_bytes());
 
-    let mut out = Vec::with_capacity(32 + next_header.len());
+    let mut out = Vec::with_capacity(32 + packed.len() + next_header.len());
     out.extend_from_slice(&SIGNATURE);
     out.extend_from_slice(&[0x00, 0x04]);
     out.extend_from_slice(&crc32(&start).to_le_bytes());
     out.extend_from_slice(&start);
+    out.extend_from_slice(packed);
     out.extend_from_slice(next_header);
     out
 }
@@ -175,12 +181,12 @@ pub fn exercise_unordered(bytes: Vec<u8>) {
 /// ahead and its runs decoded side by side. Holds the walk to what it
 /// promises: an entry begins once, before its bytes; its pieces lie inside it
 /// and are no more than it holds; and nothing of it comes after its end.
-pub fn exercise_by_offset(bytes: Vec<u8>) {
-    use sevenz_turbo::{ArchiveReader, Password, UnorderedEntry};
+pub fn exercise_by_offset(bytes: Vec<u8>, password: sevenz_turbo::Password) {
+    use sevenz_turbo::{ArchiveReader, UnorderedEntry};
     use std::collections::HashMap;
 
     reset_peak();
-    if let Ok(reader) = ArchiveReader::from_read_at(bytes, Password::empty(), limits()) {
+    if let Ok(reader) = ArchiveReader::from_read_at(bytes, password, limits()) {
         let mut reader = reader.with_threads(4);
         reader.set_input_complete(true);
         let chosen: Vec<usize> = (0..reader.archive().blocks.len()).step_by(2).collect();
@@ -226,4 +232,94 @@ pub fn exercise_by_offset(bytes: Vec<u8>) {
         peak <= MAX_RUN_BYTES,
         "one archive allocated {peak} bytes, above the {MAX_RUN_BYTES}-byte ceiling"
     );
+}
+
+/// The bytes the chunks of the LZMA2 stream `stream` say they decode to, up to
+/// its end or the first chunk that is none.
+fn lzma2_output_len(stream: &[u8]) -> u64 {
+    let mut output = 0;
+    let mut at = 0;
+    while let Some(&[control, high, low]) = stream.get(at..at + 3) {
+        let low = usize::from(u16::from_be_bytes([high, low]));
+        let (unpacked, chunk) = match control {
+            1 | 2 => (low + 1, 3 + low + 1),
+            0x80.. => {
+                let Some(&[high, packed]) = stream.get(at + 3..at + 5) else {
+                    break;
+                };
+                let packed = usize::from(u16::from_be_bytes([high, packed])) + 1;
+                let properties = usize::from(control >= 0xC0);
+                let unpacked = (usize::from(control & 0x1F) << 16) + low + 1;
+                (unpacked, 5 + properties + packed)
+            }
+            _ => break,
+        };
+        output += unpacked as u64;
+        at += chunk;
+    }
+    output
+}
+
+/// [`exercise_by_offset`] over one file in a folder of LZMA2 above AES-256.
+/// The first byte of `data` picks the dictionary and what is wrong with the
+/// folder, if anything; the rest is the LZMA2 stream, encrypted here because
+/// no fuzzer finds ciphertext that decrypts to framing.
+pub fn exercise_by_offset_encrypted(data: &[u8]) {
+    use sevenz_turbo::encoder_options::AesEncoderOptions;
+    use sevenz_turbo::{ArchiveEntry, ArchiveReader, ArchiveWriter, Password};
+    use std::io::Cursor;
+
+    let Some((&how, stream)) = data.split_first() else {
+        return;
+    };
+    if stream.is_empty() {
+        return;
+    }
+    let password = Password::from("fuzz");
+    let mut aes = AesEncoderOptions::new(password.clone()).with_num_cycles_power(0);
+    // The same input is the same archive every time.
+    aes.salt = [1; 16];
+    aes.iv = [2; 16];
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    writer.set_encrypt_header(false);
+    writer.set_content_methods(vec![aes.into()]);
+    writer
+        .push_archive_entry(ArchiveEntry::new_file("f"), Some(stream))
+        .unwrap();
+    let sealed = writer.finish().unwrap().into_inner();
+    let reader = ArchiveReader::from_read_at(sealed.clone(), password.clone(), limits()).unwrap();
+    let pack = reader.archive().block_pack_streams(0)[0];
+    let packed = &sealed[pack.offset as usize..pack.end() as usize];
+    let properties = reader.archive().blocks[0].coders[0].properties();
+
+    let flaw = |bit: u8| u64::from(how >> bit & 1);
+    let output = lzma2_output_len(stream).max(1) + flaw(0);
+    let decrypted = stream.len() as u64 + 16 * flaw(1);
+    let pack_size = packed.len() as u64 - flaw(2);
+    let password = if flaw(3) == 1 {
+        "other".into()
+    } else {
+        password
+    };
+
+    fn number(header: &mut Vec<u8>, value: u64) {
+        header.push(0xFF);
+        header.extend_from_slice(&value.to_le_bytes());
+    }
+    // Header, MainStreamsInfo, PackInfo: one stream at 0, and its size.
+    let mut header = vec![0x01, 0x04, 0x06, 0, 1, 0x09];
+    number(&mut header, pack_size);
+    // End; UnpackInfo, Folder: one, here, of two coders.
+    header.extend_from_slice(&[0x00, 0x07, 0x0B, 1, 0, 2]);
+    // LZMA2 and its dictionary, then AES and its properties.
+    header.extend_from_slice(&[0x21, 0x21, 1, how >> 4]);
+    header.extend_from_slice(&[0x24, 0x06, 0xF1, 0x07, 0x01, properties.len() as u8]);
+    header.extend_from_slice(properties);
+    // The first coder reads the second. What each makes follows.
+    header.extend_from_slice(&[0, 1, 0x0C]);
+    number(&mut header, output);
+    number(&mut header, decrypted);
+    // End, End; FilesInfo: one, its name "f"; End, End.
+    header.extend_from_slice(&[0, 0, 0x05, 1, 0x11, 5, 0, b'f', 0, 0, 0, 0, 0]);
+    exercise_by_offset(wrap_behind(packed, &header), password);
 }

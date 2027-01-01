@@ -143,8 +143,9 @@ it needs first:
   order, each piece with its offset. It is for a caller that writes at
   offsets, and holds a dictionary window for each thread instead of whole
   runs. It needs `set_input_complete`, and takes any archive: folders it
-  cannot split come in order. `for_each_entries_by_offset_in` takes the
-  blocks it is given only.
+  cannot split come in order, and an LZMA2 folder under AES-256 is split as a
+  plain one is. `for_each_entries_by_offset_in` takes the blocks it is given
+  only.
 - `set_block_complete_hook` reports each block once it is decoded and
   checked, and `set_sub_stream_complete_hook` each file with its CRC-32, so
   nothing has to be read twice to report integrity.

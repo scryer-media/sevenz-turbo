@@ -571,6 +571,11 @@ arm, and this crate can add a variant without a breaking release.
   several files decodes its runs side by side through dictionary windows
   within `memory_limit_bytes`. Every other folder is handed over as
   `for_each_entries_unordered` does.
+- `extract_to` and `for_each_entries_by_offset` decode the runs of an LZMA2
+  folder encrypted with AES-256 the same way, each worker decrypting its own
+  run at its offset.
+- `ArchiveReader::folders_decoded_by_offset` counts the folders those two
+  decoded by offset and not in order.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.
