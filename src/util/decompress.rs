@@ -413,6 +413,8 @@ pub(crate) struct LastParent {
     /// second file in a row names `path`, so that files which alternate
     /// between directories open none.
     held: Vec<HeldDir>,
+    /// What lay where the last entry created went, before it was replaced.
+    pub(crate) replaced: Option<cap_std::fs::Metadata>,
 }
 
 struct HeldDir {
@@ -424,22 +426,31 @@ struct HeldDir {
 /// how many a name has is the archive's to say.
 const MAX_HELD_DIRS: usize = 16;
 
-/// What tells one open directory from every other, where the platform says.
+/// What tells one file or directory from every other there is at the same
+/// time: its device and inode.
+pub(crate) type FileId = (u64, u64);
+
+/// The identity behind `meta`, where the platform says.
 #[cfg(unix)]
-fn dir_id(meta: &cap_std::fs::Metadata) -> Option<(u64, u64)> {
+pub(crate) fn file_id(meta: &cap_std::fs::Metadata) -> Option<FileId> {
     use cap_std::fs::MetadataExt;
-    (meta.is_dir() && meta.ino() != 0).then(|| (meta.dev(), meta.ino()))
+    (meta.ino() != 0).then(|| (meta.dev(), meta.ino()))
 }
 
 #[cfg(not(unix))]
-fn dir_id(_meta: &cap_std::fs::Metadata) -> Option<(u64, u64)> {
+pub(crate) fn file_id(_meta: &cap_std::fs::Metadata) -> Option<FileId> {
     None
+}
+
+/// What tells one open directory from every other, where the platform says.
+fn dir_id(meta: &cap_std::fs::Metadata) -> Option<FileId> {
+    meta.is_dir().then(|| file_id(meta)).flatten()
 }
 
 impl LastParent {
     /// [`create_extract_entry`], through the held parent when it is this
     /// entry's.
-    fn create_extract_entry(
+    pub(crate) fn create_extract_entry(
         &mut self,
         root: &cap_std::fs::Dir,
         entry: &ArchiveEntry,
@@ -451,16 +462,18 @@ impl LastParent {
             entry.is_directory(),
         ) else {
             *self = Self::default();
-            return create_extract_entry(root, entry, relative);
+            return create_over(root, entry, relative, &mut self.replaced);
         };
         let repeated = self.path.as_os_str() == parent.as_os_str();
         if repeated && let Some(dir) = self.verified(root) {
             let leaf = Path::new(leaf);
-            refuse_link(dir, leaf)?;
-            return replace_file(dir, entry, leaf).map(Some);
+            let found = refuse_link(dir, leaf)?;
+            let file = replace_file(dir, entry, leaf)?;
+            self.replaced = found;
+            return Ok(Some(file));
         }
         self.held.clear();
-        let file = create_extract_entry(root, entry, relative)?;
+        let file = create_over(root, entry, relative, &mut self.replaced)?;
         if repeated {
             self.held = hold(root, parent);
         } else {
@@ -504,14 +517,18 @@ fn hold(root: &cap_std::fs::Dir, parent: &Path) -> Vec<HeldDir> {
     held
 }
 
-/// Fails if `path` names a link. Nothing there is not a failure.
-fn refuse_link(dir: &cap_std::fs::Dir, path: &Path) -> Result<(), Error> {
+/// Fails if `path` names a link, and otherwise says what it names. Nothing
+/// there is not a failure.
+fn refuse_link(
+    dir: &cap_std::fs::Dir,
+    path: &Path,
+) -> Result<Option<cap_std::fs::Metadata>, Error> {
     match dir.symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => {
             Err(Error::invalid_argument("symbolic link in extraction path"))
         }
-        Ok(_) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e.into()),
     }
 }
@@ -521,13 +538,23 @@ pub(crate) fn create_extract_entry(
     entry: &ArchiveEntry,
     relative: &Path,
 ) -> Result<Option<std::fs::File>, Error> {
+    create_over(root, entry, relative, &mut None)
+}
+
+/// [`create_extract_entry`], leaving in `found` what `relative` named before.
+fn create_over(
+    root: &cap_std::fs::Dir,
+    entry: &ArchiveEntry,
+    relative: &Path,
+    found: &mut Option<cap_std::fs::Metadata>,
+) -> Result<Option<std::fs::File>, Error> {
     // Reject existing links, including links to locations within the root.
     // This check sets policy; cap-std provides confinement if the tree changes
     // between the check and any later operation.
     let mut prefix = PathBuf::new();
     for part in relative.components() {
         prefix.push(part);
-        refuse_link(root, &prefix)?;
+        *found = refuse_link(root, &prefix)?;
     }
     if entry.is_directory() {
         root.create_dir_all(relative)?;

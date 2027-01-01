@@ -1,109 +1,162 @@
 #[cfg(any(unix, windows))]
-use super::by_offset::{RUN_BYTES, RingCoders, as_in_order, ring_workers, scan_runs};
+use super::by_offset::{RUN_BYTES, RingCoders, as_in_order, folder_alone, ring_workers, scan_runs};
 use super::*;
 use std::path::Path;
 
 use crate::util::decompress::{LastParent, extract_direct_in_root, open_extract_root, safe_join};
 
+#[cfg(any(unix, windows))]
+mod ring_files;
+#[cfg(any(unix, windows))]
+use ring_files::RingFiles;
+
+/// Where an extraction writes its entries.
+struct Extraction<'r> {
+    root: &'r cap_std::fs::Dir,
+    /// Entries are created on the calling thread only, so the last directory
+    /// used needs no lock.
+    last: LastParent,
+}
+
+impl EntrySink for Extraction<'_> {
+    fn entry(&mut self, entry: &ArchiveEntry, read: &mut dyn EntryRead) -> Result<bool, Error> {
+        let relative = safe_join(Path::new(""), entry.name())?;
+        extract_direct_in_root(self.root, &mut self.last, entry, read, &relative)
+    }
+}
+
 impl<R: Read + Seek> ArchiveReader<R> {
     /// Extracts into a confined directory using this reader's thread count and limits.
     ///
-    /// Large, unfiltered LZMA2 files, encrypted or not, can decode independent
-    /// runs straight into their destination when a positional source is
-    /// available. Each worker holds a dictionary ring rather than a complete
-    /// run's decoded output. Under [`ArchiveLimits::memory_limit_bytes`] as
-    /// many workers run as the limit holds rings for, and the ordinary walk is
-    /// used instead where it could decode as many runs at once. Other archives
-    /// use the ordinary ordered entry walk.
+    /// Unfiltered LZMA2 folders of several independent runs, encrypted or not
+    /// and of one file or many, decode their runs side by side and write each
+    /// at its offset when a positional source is available. Each worker holds
+    /// a dictionary ring rather than a complete run's decoded output. Under
+    /// [`ArchiveLimits::memory_limit_bytes`] as many workers run as the limit
+    /// holds rings for, and the ordinary walk is used instead where it could
+    /// decode as many runs at once. It is used too for every other folder,
+    /// for small folders it decodes beside each other, and by readers with
+    /// adaptive controls, a live LZMA2 handle or completion hooks.
     /// [`ArchiveReader::folders_decoded_by_offset`] tells the two apart.
+    /// Positional extraction has no ordered-reader progress or ledger to
+    /// report.
     ///
     /// Existing links are rejected and existing files are replaced without
-    /// truncating their inode.
+    /// truncating their inode. Of two entries with one name the later is kept
+    /// on either route. In a folder of several files decoded by offset each
+    /// file is created when its first bytes are decoded, which may be before
+    /// those of earlier entries.
     /// Partial files can remain on failure, as with [`crate::decompress`].
     /// After a checksum failure a member's file can even have its full length
-    /// and the wrong contents: the returned error is the only sign of it.
+    /// and the wrong contents: the returned error is the only sign of it. Runs
+    /// written at their offsets can also leave files of later entries of the
+    /// same folder, and files with a gap where an earlier run was not written.
     ///
     /// On Unix, up to 16 directory handles, one for each component of the
-    /// parent's path, are held open during a run of files in one directory.
-    ///
-    /// The initial positional path admits a single data member only. Multiple
-    /// members retain ordered creation (including duplicate-name replacement),
-    /// and readers with adaptive controls, a live LZMA2 handle or completion
-    /// hooks retain their usual scheduler. Positional extraction has no
-    /// ordered-reader progress or ledger to report.
+    /// parent's path, are held open during a run of files in one directory. Of
+    /// a folder decoded by offset at most 64 files are held open at once: the
+    /// few each run being decoded has begun and not finished. Where two of its
+    /// entries turn out to be one file, one cannot be created, or the file
+    /// system does not tell its files apart, the folder is extracted once more,
+    /// in order. Elsewhere than on Unix a folder of more than 64 entries, or
+    /// with names that differ only in case, takes the ordinary walk.
     pub fn extract_to(&mut self, dest: impl AsRef<Path>) -> Result<(), Error> {
         let root = open_extract_root(dest.as_ref())?;
+        let mut into = Extraction {
+            root: &root,
+            last: LastParent::default(),
+        };
         #[cfg(any(unix, windows))]
-        if let Some(plan) = self.ring_extraction_plan()? {
-            self.lzma2.set_block_index(0);
-            self.decoded_by_offset += 1;
-            return plan.extract(&root, &self.archive.files[0]);
+        if self.rings_allowed() {
+            let keyed = self.keys_kept();
+            return self.walk_in_order(&mut into, |reader, block, into| {
+                reader.extract_ring(block, keyed, into)
+            });
         }
-        // The walk calls back on this thread only, in entry order, so the last
-        // directory used needs no lock.
-        let mut last = LastParent::default();
-        self.for_each_entries_direct(|entry, reader| {
-            let relative = safe_join(Path::new(""), entry.name())?;
-            extract_direct_in_root(&root, &mut last, entry, reader, &relative)
-        })
+        self.walk_in_order(&mut into, |_, _, _| Ok(false))
     }
 
+    /// Extracts block `block` through dictionary rings, or returns `false` to
+    /// leave it to the ordinary walk.
     #[cfg(any(unix, windows))]
-    fn ring_extraction_plan(&self) -> Result<Option<RingExtraction>, Error> {
-        // Live adaptive controls and completion callbacks use the existing
-        // scheduler and its full progress contract.
-        // A single file also avoids changing duplicate-name and directory
-        // creation order when different runs finish out of order.
-        //
-        // `strong_count(&self.lzma2) != 1` is the "a live `Lzma2Handle` may
-        // retune this decode" test. It is sound here even though counts are
-        // racy in general: `extract_to` holds `&mut self`, so no clone can be
-        // taken from the reader while this runs, and a count of one means no
-        // handle exists anywhere that could later be used. A count above one
-        // that drops concurrently only sends this extraction down the
-        // ordinary path, which is never wrong.
-        if !self.input_complete
-            || self.thread_count <= 1
-            || self.adaptive_lzma2
-            || Arc::strong_count(&self.lzma2) != 1
-            || !self.verify_checksums
-            || self.on_block_complete.is_some()
-            || self.on_sub_stream_complete.is_some()
-            || self.archive.blocks.len() != 1
-            || self.archive.files.len() != 1
-            || !self.archive.files[0].has_stream
-            || self.archive.files[0].is_directory()
-        {
+    fn extract_ring(
+        &mut self,
+        block: usize,
+        keyed: bool,
+        into: &mut Extraction<'_>,
+    ) -> Result<bool, Error> {
+        if !keyed && self.archive.blocks[block].is_encrypted() {
+            return Ok(false);
+        }
+        if let Some(file) = only_file(&self.archive, block) {
+            let Some(plan) = self.ring_extraction_plan(block)? else {
+                return Ok(false);
+            };
+            self.lzma2.set_block_index(block);
+            self.decoded_by_offset += 1;
+            plan.extract(into.root, &self.archive.files[file])?;
+            return Ok(true);
+        }
+        if !ring_files::admits(&self.archive, block) {
+            return Ok(false);
+        }
+        let Some(ring) = self.ring_folder_beside(block, ring_files::ENTRY_BYTES) else {
+            return Ok(false);
+        };
+        let mut files = RingFiles::new(&self.archive, into);
+        let (started, outcome) = self.decode_ring_folder(ring, &mut |event| files.take(event));
+        if files.close() {
+            // The ordinary walk creates all of its files again.
+            return Ok(false);
+        }
+        self.decoded_by_offset += u64::from(started);
+        outcome.map(|done| done.is_some())
+    }
+
+    /// Plans block `block`, of one file, for rings that write straight into it.
+    #[cfg(any(unix, windows))]
+    fn ring_extraction_plan(&self, block: usize) -> Result<Option<RingExtraction>, Error> {
+        if !self.rings_allowed() {
             return Ok(None);
         }
         let Some(source) = self.positional.as_ref() else {
             return Ok(None);
         };
-        let Some(coders) = RingCoders::of(&self.archive.blocks[0]) else {
+        let Some(file) = only_file(&self.archive, block) else {
             return Ok(None);
         };
-        match self.plan_rings(source, &coders) {
-            // Met again by the ordinary walk, which knows whether the password
-            // can be to blame.
-            Err(_) if coders.encrypted() => Ok(None),
+        let Some(coders) = RingCoders::of(&self.archive.blocks[block]) else {
+            return Ok(None);
+        };
+        // Whether nothing else is extracted, so that an error met in planning
+        // is this extraction's.
+        let whole = self.archive.blocks.len() == 1 && self.archive.files.len() == 1;
+        match self.plan_rings(source, &coders, block, file, whole) {
+            // Met again by the ordinary walk: in its turn, and knowing whether
+            // the password can be to blame.
+            Err(_) if coders.encrypted() || !whole => Ok(None),
             plan => plan,
         }
     }
 
-    /// Plans the archive's one folder, whose coders are `coders`, for rings.
+    /// Plans block `block`, whose coders are `coders` and whose one file is
+    /// `file`, for rings.
     #[cfg(any(unix, windows))]
     fn plan_rings(
         &self,
         source: &Arc<dyn ReadAt>,
         coders: &RingCoders,
+        block: usize,
+        file: usize,
+        whole: bool,
     ) -> Result<Option<RingExtraction>, Error> {
-        let block = &self.archive.blocks[0];
-        let properties = block.coders[coders.lzma2].properties();
+        let coded = &self.archive.blocks[block];
+        let properties = coded.coders[coders.lzma2].properties();
         let dict = crate::codec::lzma_turbo::lzma2_dictionary_size(properties)?;
         // A run decoder asks for a fresh ring each run, where the ordinary
         // threaded decoder keeps its workers' lent windows from run to run;
         // a dictionary the caller would lend decodes on the ordinary path.
-        if u64::from(dict) >= block.get_unpack_size()
+        if u64::from(dict) >= coded.get_unpack_size()
             || self
                 .limits
                 .lends(crate::codec::lzma_turbo::lzma2_window_bytes(properties[0])?)
@@ -114,21 +167,34 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // What the ordinary walk refuses stays refused, by it and with its
         // error: a ring can be shorter than the dictionary it is admitted for.
         let chain = || {
-            block
+            coded
                 .ordered_coder_iter()
-                .map(|(index, coder)| (coder, block.get_unpack_size_at_index(index)))
+                .map(|(index, coder)| (coder, coded.get_unpack_size_at_index(index)))
         };
         let input_kb = crate::decoder::INPUT_BUF_SIZE / 1024;
         if limit != u64::MAX && admit_chain(chain, &self.limits, input_kb).is_err() {
             return Ok(None);
         }
-        check_block_mapping(&self.archive, 0)?;
-        let Some(pack) = self.archive.block_pack_streams(0).pop() else {
+        check_block_mapping(&self.archive, block)?;
+        let entry = &self.archive.files[file];
+        let mut sub_streams = SubStreamsInfo {
+            unpack_sizes: vec![entry.size],
+            ..SubStreamsInfo::default()
+        };
+        if entry.has_crc {
+            // A checksum no file can have is the ordinary walk's to report.
+            let Ok(crc) = u32::try_from(entry.crc) else {
+                return Ok(None);
+            };
+            sub_streams.has_crc = BitSet::full(1);
+            sub_streams.crcs = vec![crc];
+        }
+        let own = folder_alone(&self.archive, block, vec![entry.clone()], sub_streams);
+        let Some(pack) = own.block_pack_streams(0).pop() else {
             return Ok(None);
         };
-        let archive = self.archive.clone();
-        let Some((folder, input)) =
-            coders.open(archive, source, pack, &self.password, &self.limits)?
+        let metadata = metadata_bytes(&own);
+        let Some((folder, input)) = coders.open(own, source, pack, &self.password, &self.limits)?
         else {
             return Ok(None);
         };
@@ -137,8 +203,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let Some(runs) = scan_runs(&folder, &input, limit)? else {
             return Ok(None);
         };
-        // A lone encrypted run is decrypted beside its decode there.
-        if coders.encrypted() && runs.len() < 2 {
+        // A lone encrypted run is decrypted beside its decode there, and among
+        // others a lone run is not worth a route of its own.
+        if runs.len() < 2 && (coders.encrypted() || !whole) {
             return Ok(None);
         }
         let wanted = (self.thread_count as usize).min(runs.len()).max(1);
@@ -150,7 +217,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 each = run.memory_required()?.max(each);
             }
             each = each.saturating_add(coders.cipher_bytes());
-            let left = limit.saturating_sub(planned_bytes(&self.archive, &runs));
+            let left = limit.saturating_sub(planned_bytes(metadata, &runs));
             let pairs = runs
                 .iter()
                 .map(|run| run.packed_range().size.saturating_add(run.output_len()));
@@ -161,6 +228,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         };
         Ok(Some(RingExtraction {
             folder,
+            block,
             packed_offset: pack.offset,
             encrypted: coders.encrypted(),
             runs,
@@ -169,26 +237,53 @@ impl<R: Read + Seek> ArchiveReader<R> {
     }
 }
 
-/// What a ring extraction holds beside its workers: its copy of the archive's
-/// metadata, the planned runs, and for each run its completion and what
-/// checking the completions takes.
+/// The index of the one entry of block `block`, if there is one only and it is
+/// a file with a stream.
 #[cfg(any(unix, windows))]
-fn planned_bytes(archive: &Archive, runs: &Vec<crate::PositionalLzma2Run>) -> u64 {
-    // A completion, its one checksum record (there is one file, so no run is
-    // split), a reference to put them in order, and the folded checksum.
-    const COMPLETION_BYTES: usize = size_of::<crate::Lzma2RunCompletion>()
-        + 2 * size_of::<crate::Lzma2RunCrc>()
-        + size_of::<&crate::Lzma2RunCompletion>()
-        + 32;
-    let streams = archive.pack_sizes.len() + archive.pack_crcs.len();
+fn only_file(archive: &Archive, block: usize) -> Option<usize> {
+    let files = block_file_range(archive, block);
+    let entry = archive.files.get(files.start)?;
+    (files.len() == 1 && entry.has_stream && !entry.is_directory()).then_some(files.start)
+}
+
+/// Writes some of `bytes` at `offset` in `file`.
+#[cfg(any(unix, windows))]
+fn write_at(file: &File, bytes: &[u8], offset: u64) -> io::Result<usize> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::FileExt::write_at(file, bytes, offset)
+    }
+    #[cfg(windows)]
+    {
+        std::os::windows::fs::FileExt::seek_write(file, bytes, offset)
+    }
+}
+
+/// What a ring extraction's copy of its folder's metadata, `archive`, takes.
+#[cfg(any(unix, windows))]
+fn metadata_bytes(archive: &Archive) -> u64 {
     let coders = archive.blocks[0].coders.len();
     let metadata = size_of::<Archive>()
         + size_of::<ArchiveEntry>()
         + size_of::<Block>()
         + coders * size_of::<Coder>()
         + archive.files[0].name.len()
-        + 4 * size_of::<u64>() * streams;
-    runs.capacity() as u64 * RUN_BYTES + (runs.len() * COMPLETION_BYTES + metadata) as u64
+        + 4 * size_of::<u64>() * archive.pack_sizes.len();
+    metadata as u64
+}
+
+/// What a ring extraction holds beside its workers: `metadata`, the planned
+/// runs, and for each run its completion and what checking the completions
+/// takes.
+#[cfg(any(unix, windows))]
+fn planned_bytes(metadata: u64, runs: &Vec<crate::PositionalLzma2Run>) -> u64 {
+    // A completion, its one checksum record (there is one file, so no run is
+    // split), a reference to put them in order, and the folded checksum.
+    const COMPLETION_BYTES: usize = size_of::<crate::Lzma2RunCompletion>()
+        + 2 * size_of::<crate::Lzma2RunCrc>()
+        + size_of::<&crate::Lzma2RunCompletion>()
+        + 32;
+    metadata + runs.capacity() as u64 * RUN_BYTES + (runs.len() * COMPLETION_BYTES) as u64
 }
 
 #[cfg(all(test, feature = "compress", any(unix, windows)))]
@@ -219,7 +314,7 @@ mod tests {
         std::fs::write(input.path(), source.source.get_ref()).unwrap();
         let mut reader = ArchiveReader::open(input.path(), Password::empty()).unwrap();
         reader.set_threads(4);
-        assert!(reader.ring_extraction_plan().unwrap().is_some());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_some());
         let output = tempfile::tempdir().unwrap();
         reader.extract_to(output.path()).unwrap();
         assert_eq!(
@@ -231,7 +326,7 @@ mod tests {
     #[test]
     fn ring_extract_uses_bounded_runs_and_matches_ordered_extraction() {
         let (mut reader, expected) = fixture();
-        let plan = reader.ring_extraction_plan().unwrap().unwrap();
+        let plan = reader.ring_extraction_plan(0).unwrap().unwrap();
         assert!(plan.runs.len() >= 3);
         assert!(
             plan.runs
@@ -652,7 +747,7 @@ mod tests {
             }
         }
         let (mut reader, _) = fixture();
-        let original = reader.ring_extraction_plan().unwrap().unwrap();
+        let original = reader.ring_extraction_plan(0).unwrap().unwrap();
         let ranges: Vec<_> = original.runs.iter().map(|run| run.packed_range()).collect();
         for step in [1, 3, 64] {
             let source = Arc::new(Counted {
@@ -661,7 +756,7 @@ mod tests {
                 read: AtomicUsize::new(0),
             });
             reader.set_positional_source(Arc::clone(&source));
-            let plan = reader.ring_extraction_plan().unwrap().unwrap();
+            let plan = reader.ring_extraction_plan(0).unwrap().unwrap();
             assert_eq!(
                 plan.runs
                     .iter()
@@ -676,35 +771,35 @@ mod tests {
         let mut short = reader.source.get_ref().clone();
         short.truncate(original.folder.packed_range().end() as usize - 1);
         reader.set_positional_source(short);
-        assert!(reader.ring_extraction_plan().is_err());
+        assert!(reader.ring_extraction_plan(0).is_err());
     }
 
     #[test]
     fn ring_extract_preserves_control_and_limit_fallbacks() {
         let (mut reader, _) = fixture();
         reader.set_input_complete(false);
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         reader.set_input_complete(true);
         let handle = reader.lzma2_handle();
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         drop(handle);
-        assert!(reader.ring_extraction_plan().unwrap().is_some());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_some());
         reader.set_adaptive_lzma2(true);
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         reader.set_adaptive_lzma2(false);
         // A limit keeps the rings where it has room for them.
         reader.limits.memory_limit_bytes = 64 << 20;
-        assert!(reader.ring_extraction_plan().unwrap().is_some());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_some());
         reader.limits.memory_limit_bytes = 64 << 10;
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         reader.limits.memory_limit_bytes = u64::MAX;
         reader.set_block_complete_hook(|_| {});
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         reader.clear_block_complete_hook();
         reader.set_verify_checksums(false);
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         reader.set_verify_checksums(true);
-        assert!(reader.ring_extraction_plan().unwrap().is_some());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_some());
         // A dictionary the caller's limits lend decodes on the ordinary
         // path; one they keep in RAM still takes the rings.
         let heap = Arc::new(crate::window_memory::TestHeap {
@@ -714,9 +809,9 @@ mod tests {
             .limits
             .clone()
             .with_window_allocator(Arc::clone(&heap) as Arc<dyn crate::WindowAllocator>, 0);
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         reader.limits.max_in_ram_window_bytes = u64::MAX;
-        assert!(reader.ring_extraction_plan().unwrap().is_some());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_some());
         assert_eq!(heap.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
     }
 
@@ -774,7 +869,7 @@ mod tests {
     #[test]
     fn ring_extract_under_a_limit_runs_the_workers_it_has_room_for() {
         let (mut reader, expected) = many_runs();
-        let plan = reader.ring_extraction_plan().unwrap().unwrap();
+        let plan = reader.ring_extraction_plan(0).unwrap().unwrap();
         assert_eq!((plan.runs.len(), plan.workers), (16, 16));
         let each = plan
             .runs
@@ -782,11 +877,11 @@ mod tests {
             .map(|run| run.memory_required().unwrap())
             .max()
             .unwrap();
-        let beside = planned_bytes(&reader.archive, &plan.runs);
+        let beside = planned_bytes(metadata_bytes(&reader.archive), &plan.runs);
         let least = (8..16)
             .find(|&workers| {
                 reader.limits.memory_limit_bytes = beside + workers * each;
-                reader.ring_extraction_plan().unwrap().is_some()
+                reader.ring_extraction_plan(0).unwrap().is_some()
             })
             .expect("a limit below all the rings keeps some of them");
         for workers in [least, least + 1, 16, 17] {
@@ -794,13 +889,14 @@ mod tests {
                 let limit = beside + workers * each - short;
                 reader.limits.memory_limit_bytes = limit;
                 let what = format!("limit={limit}");
-                let Some(plan) = reader.ring_extraction_plan().unwrap() else {
+                let Some(plan) = reader.ring_extraction_plan(0).unwrap() else {
                     assert_eq!((workers, short), (least, 1), "{what}");
                     continue;
                 };
                 assert_eq!(plan.workers as u64, (workers - short).min(16), "{what}");
                 assert!(
-                    planned_bytes(&reader.archive, &plan.runs) + plan.workers as u64 * each
+                    planned_bytes(metadata_bytes(&reader.archive), &plan.runs)
+                        + plan.workers as u64 * each
                         <= limit,
                     "{what}"
                 );
@@ -809,7 +905,7 @@ mod tests {
             }
         }
         // One worker, which only a file of one run is planned with.
-        let mut one = reader.ring_extraction_plan().unwrap().unwrap();
+        let mut one = reader.ring_extraction_plan(0).unwrap().unwrap();
         one.workers = 1;
         assert!(check_against_ordered(&mut reader, one, "one").unwrap() == expected);
     }
@@ -835,7 +931,7 @@ mod tests {
     #[test]
     fn ring_extract_under_a_limit_reports_a_corrupt_run_as_without_one() {
         let (reader, _) = many_runs();
-        let run = reader.ring_extraction_plan().unwrap().unwrap().runs[5].packed_range();
+        let run = reader.ring_extraction_plan(0).unwrap().unwrap().runs[5].packed_range();
         let mut bytes = reader.source.get_ref().clone();
         // A chunk's range coder starts with a zero byte, behind a header of
         // six; anything else is corrupt.
@@ -849,7 +945,7 @@ mod tests {
         let mut errors = Vec::new();
         for limit in [u64::MAX, 64 << 20, 3 << 20] {
             reader.limits.memory_limit_bytes = limit;
-            let plan = reader.ring_extraction_plan().unwrap().unwrap();
+            let plan = reader.ring_extraction_plan(0).unwrap().unwrap();
             let error = check_against_ordered(&mut reader, plan, &format!("limit={limit}"));
             errors.push(format!("{:?}", error.unwrap_err()));
         }
@@ -932,7 +1028,7 @@ mod tests {
                 reader.set_threads(threads);
                 reader.limits.memory_limit_bytes = limit;
                 let what = format!("threads={threads} limit={limit}");
-                let Some(plan) = reader.ring_extraction_plan().unwrap() else {
+                let Some(plan) = reader.ring_extraction_plan(0).unwrap() else {
                     assert!(limit < 64 << 20, "{what}");
                     continue;
                 };
@@ -942,7 +1038,7 @@ mod tests {
                     .map(|run| run.memory_required().unwrap())
                     .max()
                     .unwrap();
-                let beside = planned_bytes(&reader.archive, &plan.runs);
+                let beside = planned_bytes(metadata_bytes(&reader.archive), &plan.runs);
                 assert!(beside + plan.workers as u64 * each < limit, "{what}");
                 let got = check_against_ordered(&mut reader, plan, &what).expect(&what);
                 assert!(got == expected, "{what}");
@@ -963,7 +1059,7 @@ mod tests {
         // A checksum only the finished folder is held to.
         reader.archive.blocks[0].has_crc = true;
         reader.archive.blocks[0].crc = 1;
-        let plan = reader.ring_extraction_plan().unwrap().unwrap();
+        let plan = reader.ring_extraction_plan(0).unwrap().unwrap();
         let error = check_against_ordered(&mut reader, plan, "checksum").unwrap_err();
         assert!(matches!(
             error,
@@ -975,18 +1071,18 @@ mod tests {
         reader.archive.blocks[0].has_crc = false;
 
         // A block of ciphertext inside a run.
-        let run = reader.ring_extraction_plan().unwrap().unwrap().runs[2].packed_range();
+        let run = reader.ring_extraction_plan(0).unwrap().unwrap().runs[2].packed_range();
         let mut bytes = reader.source.get_ref().clone();
         let at = 32 + (run.offset + 1024) as usize / 16 * 16;
         bytes[at] ^= 1;
         reader.source = Cursor::new(bytes.clone());
         reader.set_positional_source(bytes);
-        let plan = reader.ring_extraction_plan().unwrap().unwrap();
+        let plan = reader.ring_extraction_plan(0).unwrap().unwrap();
         check_against_ordered(&mut reader, plan, "ciphertext").unwrap_err();
 
         // The wrong password, whose framing makes no sense.
         reader.password = "another".into();
-        assert!(reader.ring_extraction_plan().unwrap().is_none());
+        assert!(reader.ring_extraction_plan(0).unwrap().is_none());
         let dest = tempfile::tempdir().unwrap();
         let got = reader.extract_to(dest.path()).unwrap_err();
         reader.clear_positional_source();
@@ -1080,6 +1176,7 @@ mod tests {
 #[cfg(any(unix, windows))]
 struct RingExtraction {
     folder: crate::PositionalLzma2Folder,
+    block: usize,
     /// Where the folder's pack stream starts, which its errors name.
     packed_offset: u64,
     encrypted: bool,
@@ -1103,7 +1200,7 @@ impl RingExtraction {
         let workers = self.workers;
         // A run names itself; an error names the block's pack stream, on
         // every route.
-        let located = |error| as_in_order(error, self.encrypted, 0, self.packed_offset);
+        let located = |error| as_in_order(error, self.encrypted, self.block, self.packed_offset);
         let cancel = AtomicBool::new(false);
         let next = AtomicUsize::new(0);
         let mut completions = Vec::new();
@@ -1125,14 +1222,7 @@ impl RingExtraction {
                             break;
                         };
                         let result = run.clone().decode(&cancel, &mut |offset, bytes: &[u8]| {
-                            #[cfg(unix)]
-                            {
-                                std::os::unix::fs::FileExt::write_at(&file, bytes, offset)
-                            }
-                            #[cfg(windows)]
-                            {
-                                std::os::windows::fs::FileExt::seek_write(&file, bytes, offset)
-                            }
+                            write_at(&file, bytes, offset)
                         });
                         match result {
                             Ok(done) => completions.lock().unwrap().push(done),

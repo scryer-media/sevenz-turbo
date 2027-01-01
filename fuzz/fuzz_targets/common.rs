@@ -234,6 +234,28 @@ pub fn exercise_by_offset(bytes: Vec<u8>, password: sevenz_turbo::Password) {
     );
 }
 
+/// Extracts the archive into a directory of its own, which is then removed,
+/// with the settings [`exercise_by_offset`] reads it with.
+pub fn exercise_extract(bytes: Vec<u8>, password: sevenz_turbo::Password) {
+    use sevenz_turbo::ArchiveReader;
+
+    let dest = std::env::temp_dir().join(format!("sevenz-turbo-fuzz-{}", std::process::id()));
+    reset_peak();
+    // Bounded, because what is decoded is written.
+    let limits = limits().with_max_unpack_bytes(1 << 24);
+    if let Ok(reader) = ArchiveReader::from_read_at(bytes, password, limits) {
+        let mut reader = reader.with_threads(4);
+        reader.set_input_complete(true);
+        let _ = reader.extract_to(&dest);
+    }
+    let peak = peak();
+    let _ = std::fs::remove_dir_all(&dest);
+    assert!(
+        peak <= MAX_RUN_BYTES,
+        "one extraction allocated {peak} bytes, above the {MAX_RUN_BYTES}-byte ceiling"
+    );
+}
+
 /// The bytes the chunks of the LZMA2 stream `stream` say they decode to, up to
 /// its end or the first chunk that is none.
 fn lzma2_output_len(stream: &[u8]) -> u64 {
@@ -321,5 +343,7 @@ pub fn exercise_by_offset_encrypted(data: &[u8]) {
     number(&mut header, decrypted);
     // End, End; FilesInfo: one, its name "f"; End, End.
     header.extend_from_slice(&[0, 0, 0x05, 1, 0x11, 5, 0, b'f', 0, 0, 0, 0, 0]);
-    exercise_by_offset(wrap_behind(packed, &header), password);
+    let bytes = wrap_behind(packed, &header);
+    exercise_by_offset(bytes.clone(), password.clone());
+    exercise_extract(bytes, password);
 }

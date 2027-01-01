@@ -10,6 +10,9 @@
 //!
 //! The bytes are then read a second time as what an AES-256 folder decrypts
 //! to, so that the runs found through the cipher are the fuzzer's too.
+//!
+//! Both archives are also extracted with `extract_to`, which writes such
+//! folders at their offsets, into a temporary directory.
 #![no_main]
 
 mod common;
@@ -21,5 +24,6 @@ static ALLOC: common::CountingAllocator = common::CountingAllocator;
 
 fuzz_target!(|data: &[u8]| {
     common::exercise_by_offset(common::wrap(data), sevenz_turbo::Password::empty());
+    common::exercise_extract(common::wrap(data), sevenz_turbo::Password::empty());
     common::exercise_by_offset_encrypted(data);
 });

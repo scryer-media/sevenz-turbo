@@ -191,9 +191,10 @@ attacker-chosen. What bounds each:
 | --- | --- | --- |
 | LZMA, LZMA2 | The dictionary | **Clamped to the coder's declared unpacked size** before the budget check: a match can never reach further back than the output produced so far, so a 4 GiB dictionary on a 1 KiB stream is memory that is allocated and never read. 7-Zip reduces it the same way. Then `memory_limit_bytes`, summed over the chain; a dictionary lent from `window_allocator` is bounded by `max_lent_window_bytes` instead. |
 | LZMA2, parallel | Runs in flight (packed + unpacked at once) | The in-flight budget, which is `memory_limit_bytes` minus the decoder's own state. The dictionary of a run decoded on the calling thread is taken out of it before that run is started. Too small, the dictionary set aside, to hold a run means single-threaded, not refused. Where the queued runs end is charged with them, and one feed hands over at most 4,096 runs. |
-| LZMA2, parallel, `extract_to` of one file | A dictionary window and a 64 KiB input buffer per worker, and a record per run | `memory_limit_bytes`, over all workers and records together: fewer workers run where it does not hold them all. At most 4,096 runs. A dictionary the limit refuses elsewhere is refused here. |
+| LZMA2, parallel, `extract_to` of a folder of one file | A dictionary window and a 64 KiB input buffer per worker, and a record per run | `memory_limit_bytes`, over all workers and records together: fewer workers run where it does not hold them all. At most 4,096 runs. A dictionary the limit refuses elsewhere is refused here. |
 | LZMA2, parallel, `for_each_entries_by_offset` | The same for each folder decoded this way, with three pieces of at most 1 MiB per worker, one more for the callback, and a record per file of the folder | `memory_limit_bytes`, over all of it together, with the same choice of workers and the same 4,096 runs. |
-| The same two routes, under AES-256 | Nothing for the plaintext: a worker decrypts in its input buffer. 2 KiB per worker for the key schedule and chaining block | `memory_limit_bytes`, with the rest of the worker. The chain with its AES coder must pass the same admission as in order. A pack stream that is not whole blocks, holds less than the coder declares or ends past the source is left to the walk in order, which reports it. The key is derived once per folder within `max_aes_kdf_rounds`. |
+| LZMA2, parallel, `extract_to` of a folder of several files | The same as `for_each_entries_by_offset`, and for each entry of the folder the identity of the file made and a record of the bytes still to come | `memory_limit_bytes`, over all of it together: a folder whose records do not fit is extracted in order. |
+| The same three routes, under AES-256 | Nothing for the plaintext: a worker decrypts in its input buffer. 2 KiB per worker for the key schedule and chaining block | `memory_limit_bytes`, with the rest of the worker. The chain with its AES coder must pass the same admission as in order. A pack stream that is not whole blocks, holds less than the coder declares or ends past the source is left to the walk in order, which reports it. The key is derived once per folder within `max_aes_kdf_rounds`. |
 | PPMd | `mem_size` bytes of model | The format's own `PPMD7_MIN/MAX_MEM_SIZE` and `MIN/MAX_ORDER`, then `memory_limit_bytes`, summed over the chain; an arena lent from `window_allocator` is bounded by `max_lent_window_bytes` instead. |
 | zstd | The back-reference window the frame declares | `window_log_max`, set from an equal share, among the chain's zstd coders, of what the other coders leave of `memory_limit_bytes`, and otherwise the 128 MiB the reference decoder itself refuses to exceed. Always in RAM and counted: the `zstd` crate takes no caller memory, so `window_allocator` never lends it. |
 | brotli | The window | Bounded by the format at 16 MiB; the large-window extension is not enabled. Charged 32 MiB against `memory_limit_bytes` before it is built. |
@@ -227,6 +228,15 @@ callback can hand the name to a Windows host.
 - On Unix, `ArchiveReader::extract_to` keeps at most 16 directory handles open
   between files, however deep the stored names go: one for each component of
   the last parent directory, and none for a deeper parent.
+- A folder of several files whose LZMA2 runs `extract_to` decodes side by side
+  has each file created when its first bytes come, and at most 64 files with
+  bytes still to come open. On Unix every file made for the folder is known by
+  its device and inode. Where an entry would replace one of them, or cannot be
+  created, nothing more is written by offset and the folder is extracted again,
+  once, in order. The same is done where a file was closed to keep to the 64
+  and its path, looked up without following a link, no longer names it. A file
+  without owner write permission has it while it is closed so. Elsewhere a
+  folder of more than 64 entries is extracted in order.
 
 ## How this is checked
 
@@ -243,7 +253,8 @@ callback can hand the name to a Windows host.
   through `for_each_entries_by_offset` and its `_in`, with the input said to
   be complete, and checks that each entry's pieces lie inside it and that none
   comes after its end. It then reads the bytes again as the LZMA2 stream inside
-  an AES-256 folder whose declared sizes and password they may also spoil. All
+  an AES-256 folder whose declared sizes and password they may also spoil, and
+  extracts both archives with `extract_to` into a temporary directory. All
   four wrap
   the input in a container whose signature header describes it truthfully, so
   the fuzzer spends its time on structure rather than on guessing a CRC. All

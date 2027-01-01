@@ -4478,6 +4478,17 @@ impl<R: Read + Seek> ArchiveReader<R> {
     where
         F: FnMut(&ArchiveEntry, &mut dyn EntryRead) -> Result<bool, Error>,
     {
+        self.walk_in_order(&mut each, |_, _, _| Ok(false))
+    }
+
+    /// Hands every entry to `each` in order. `take` is asked about each folder
+    /// that would be decoded alone, by its index, and says whether it has
+    /// dealt with that folder's entries itself.
+    fn walk_in_order<S, T>(&mut self, each: &mut S, mut take: T) -> Result<(), Error>
+    where
+        S: EntrySink,
+        T: FnMut(&mut Self, usize, &mut S) -> Result<bool, Error>,
+    {
         // `Archive` is public and `ArchiveReader::from_archive` takes one as
         // it is: a map that does not cover the archive is refused here,
         // before anything is decoded, and each block's own entries are
@@ -4497,7 +4508,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
         }
         for phase in self.folder_phases() {
             match phase {
-                FolderPhase::Alone { block } => self.decode_block_alone(block, &mut each)?,
+                FolderPhase::Alone { block } => {
+                    if !take(self, block, each)? {
+                        self.decode_block_alone(block, each)?;
+                    }
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 FolderPhase::Parallel {
                     blocks,
@@ -4508,13 +4523,13 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     blocks,
                     workers,
                     threads_per_folder,
-                    &mut each,
+                    each,
                 )?,
                 // Never planned without threads; walked in order if it were.
                 #[cfg(target_arch = "wasm32")]
                 FolderPhase::Parallel { blocks, .. } => {
                     for block in blocks {
-                        self.decode_block_alone(block, &mut each)?;
+                        self.decode_block_alone(block, each)?;
                     }
                 }
             }
@@ -4529,7 +4544,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     return Err(Error::ChecksumVerificationFailed);
                 }
                 let empty_reader: &mut dyn EntryRead = &mut ([0u8; 0].as_slice());
-                if !each(file, empty_reader)? {
+                if !each.entry(file, empty_reader)? {
                     return Ok(());
                 }
             }

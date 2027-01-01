@@ -267,8 +267,36 @@ pub(super) fn ring_workers(
     (workers > most + 1).then_some(workers)
 }
 
+/// Block `block` of `archive`, which its stream map describes, alone in an
+/// archive of its own: a copy of the whole archive for each folder would cost
+/// their product. `files` are its entries with a stream, and `sub_streams`
+/// their sizes and checksums.
+pub(super) fn folder_alone(
+    archive: &Archive,
+    block: usize,
+    files: Vec<ArchiveEntry>,
+    sub_streams: SubStreamsInfo,
+) -> Archive {
+    let first_pack = archive.stream_map.block_first_pack_stream_index[block];
+    Archive {
+        pack_pos: archive.pack_pos,
+        pack_sizes: vec![archive.pack_sizes[first_pack]],
+        blocks: vec![archive.blocks[block].clone()],
+        sub_streams_info: Some(sub_streams),
+        stream_map: StreamMap {
+            block_first_pack_stream_index: vec![0],
+            pack_stream_offsets: vec![archive.stream_map.pack_stream_offsets[first_pack]],
+            block_first_sub_stream_index: SubStreamOffsets::Identity(1),
+            block_first_file_index: vec![0],
+            file_block_index: vec![Some(0); files.len()],
+        },
+        files,
+        ..Archive::default()
+    }
+}
+
 /// A folder to be decoded through rings.
-struct RingFolder {
+pub(super) struct RingFolder {
     block: usize,
     /// Where the block's pack stream starts, which its errors name.
     packed_offset: u64,
@@ -284,19 +312,39 @@ struct RingFolder {
 }
 
 impl<R: Read + Seek> ArchiveReader<R> {
-    /// Whether this reader's settings allow decoding by offset at all: the
-    /// conditions [`ArchiveReader::extract_to`] sets for its own ring route,
-    /// with the same meaning.
-    fn rings_allowed(&self) -> bool {
+    /// Whether this reader's settings allow decoding by offset at all. Live
+    /// adaptive controls and completion callbacks use the existing scheduler
+    /// and its full progress contract.
+    pub(super) fn rings_allowed(&self) -> bool {
         self.input_complete
             && self.thread_count > 1
             && !self.adaptive_lzma2
-            // No live `Lzma2Handle`: `&mut self` is held, so none can appear.
+            // No live `Lzma2Handle` may retune this decode. Counts are racy in
+            // general, but the walks hold `&mut self`, so no clone can be
+            // taken from the reader while they run, and a count of one means
+            // that no handle exists. One dropped meanwhile only sends the
+            // decode down the ordinary path, which is never wrong.
             && Arc::strong_count(&self.lzma2) == 1
             && self.verify_checksums
             && self.on_block_complete.is_none()
             && self.on_sub_stream_complete.is_none()
             && self.positional.is_some()
+    }
+
+    /// Whether the key of an encrypted folder, derived when the folder is
+    /// planned, is still there when it is decoded.
+    pub(super) fn keys_kept(&self) -> bool {
+        #[cfg(feature = "aes256")]
+        {
+            crate::encryption::keys_stay_cached(
+                &self.password,
+                self.archive.blocks.iter().flat_map(|block| &block.coders),
+            )
+        }
+        #[cfg(not(feature = "aes256"))]
+        {
+            false
+        }
     }
 
     /// The folders of `set`, handed over by offset where they can be and as
@@ -311,15 +359,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             return self.walk_unordered(set, each);
         }
         self.check_stream_map()?;
-        // A folder is planned, and its key derived, some time before it is
-        // decoded.
-        #[cfg(feature = "aes256")]
-        let keyed = crate::encryption::keys_stay_cached(
-            &self.password,
-            self.archive.blocks.iter().flat_map(|block| &block.coders),
-        );
-        #[cfg(not(feature = "aes256"))]
-        let keyed = false;
+        let keyed = self.keys_kept();
         // Folders passed over, which the other walk plans and decodes
         // together before the next folder that is not.
         let mut others: Vec<usize> = Vec::new();
@@ -366,7 +406,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     };
                     ring = again;
                 }
-                let go_on = match self.decode_ring_folder(ring, each)? {
+                let (started, outcome) = self.decode_ring_folder(ring, each);
+                self.decoded_by_offset += u64::from(started);
+                let go_on = match outcome? {
                     Some(go_on) => go_on,
                     // Not one worker could be started, and nothing was said.
                     None => self.walk_unordered(ChosenFolders(&[block]), each)?,
@@ -386,6 +428,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// walk: also where planning met an error, which that walk then meets
     /// and reports after the bytes before it.
     fn ring_folder(&self, block: usize) -> Option<RingFolder> {
+        self.ring_folder_beside(block, 0)
+    }
+
+    /// [`Self::ring_folder`] for a callback that holds `per_entry` bytes for
+    /// each entry, which the limit has to cover too.
+    pub(super) fn ring_folder_beside(&self, block: usize, per_entry: u64) -> Option<RingFolder> {
         let source = self.positional.as_ref()?;
         let archive = &self.archive;
         check_block_mapping(archive, block).ok()?;
@@ -426,25 +474,18 @@ impl<R: Read + Seek> ArchiveReader<R> {
         }
         const BLOCK_BYTES: u64 =
             (size_of::<Archive>() + size_of::<Block>() + 2 * size_of::<Coder>() + 1024) as u64;
-        let fixed = BLOCK_BYTES + count as u64 * FILE_BYTES;
+        let fixed = BLOCK_BYTES + count as u64 * FILE_BYTES + files.len() as u64 * per_entry;
         if fixed > limit {
             return None;
         }
 
-        // The folder alone in an archive of its own, its files without names
-        // and with nothing for a checksum: a copy of the whole archive for
-        // each folder would cost their product, and the files' checksums are
-        // compared on the calling thread, as their runs come in.
-        let first_pack = archive.stream_map.block_first_pack_stream_index[block];
-        let mut own = Archive {
-            pack_pos: archive.pack_pos,
-            pack_sizes: vec![archive.pack_sizes[first_pack]],
-            blocks: vec![coded.clone()],
-            ..Archive::default()
-        };
+        // The folder's files have no names here and nothing for a checksum:
+        // their checksums are compared on the calling thread, as their runs
+        // come in.
         let mut starts = Vec::new();
         starts.try_reserve_exact(count).ok()?;
-        own.files.try_reserve_exact(count).ok()?;
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(count).ok()?;
         let mut sizes = Vec::new();
         sizes.try_reserve_exact(count).ok()?;
         let mut start = 0u64;
@@ -457,23 +498,17 @@ impl<R: Read + Seek> ArchiveReader<R> {
             }
             start = start.checked_add(file.size)?;
             sizes.push(file.size);
-            own.files.push(ArchiveEntry {
+            entries.push(ArchiveEntry {
                 has_stream: true,
                 size: file.size,
                 ..ArchiveEntry::default()
             });
         }
-        own.sub_streams_info = Some(SubStreamsInfo {
+        let sub_streams = SubStreamsInfo {
             unpack_sizes: sizes,
             ..SubStreamsInfo::default()
-        });
-        own.stream_map = StreamMap {
-            block_first_pack_stream_index: vec![0],
-            pack_stream_offsets: vec![archive.stream_map.pack_stream_offsets[first_pack]],
-            block_first_sub_stream_index: SubStreamOffsets::Identity(1),
-            block_first_file_index: vec![0],
-            file_block_index: vec![Some(0); count],
         };
+        let own = folder_alone(archive, block, entries, sub_streams);
         let pack = own.block_pack_streams(0).pop()?;
         let (folder, input) = coders
             .open(own, source, pack, &self.password, &self.limits)
@@ -520,19 +555,23 @@ impl<R: Read + Seek> ArchiveReader<R> {
     }
 
     /// Decodes a planned folder, handing its entries to `each`. Returns
-    /// whether `each` let the walk go on, or `None`, having handed nothing
-    /// over, if not one worker could be started.
-    fn decode_ring_folder<F>(
-        &mut self,
+    /// whether the decode started, which the caller counts, and whether `each`
+    /// let the walk go on, or `None`, having handed nothing over, if not one
+    /// worker could be started.
+    pub(super) fn decode_ring_folder<F>(
+        &self,
         ring: RingFolder,
         each: &mut F,
-    ) -> Result<Option<bool>, Error>
+    ) -> (bool, Result<Option<bool>, Error>)
     where
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
         self.lzma2.set_block_index(ring.block);
         let archive = &self.archive;
-        let mut taken = TakenFolder::new(archive, &ring)?;
+        let mut taken = match TakenFolder::new(archive, &ring) {
+            Ok(taken) => taken,
+            Err(error) => return (false, Err(error)),
+        };
         let cancel = AtomicBool::new(false);
         // The earliest run that failed, and the caller's own error or
         // `false`, which end the walk whichever run they came from.
@@ -565,22 +604,19 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 Flow::HaltAfter(at)
             },
         );
-        if started.is_some() {
-            self.decoded_by_offset += 1;
-        }
-        if let Some(outcome) = caller {
-            return outcome.map(Some);
-        }
-        if let Some((_, error)) = failed {
-            return Err(error);
-        }
-        if started.is_none() {
-            return Ok(None);
-        }
-        match taken.finish(each) {
-            Ok(go_on) => Ok(Some(go_on)),
-            Err(Fail::Caller(error) | Fail::Folder(error)) => Err(error),
-        }
+        let outcome = if let Some(outcome) = caller {
+            outcome.map(Some)
+        } else if let Some((_, error)) = failed {
+            Err(error)
+        } else if started.is_none() {
+            Ok(None)
+        } else {
+            match taken.finish(each) {
+                Ok(go_on) => Ok(Some(go_on)),
+                Err(Fail::Caller(error) | Fail::Folder(error)) => Err(error),
+            }
+        };
+        (started.is_some(), outcome)
     }
 }
 

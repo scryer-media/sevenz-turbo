@@ -574,6 +574,12 @@ arm, and this crate can add a variant without a breaking release.
 - `extract_to` and `for_each_entries_by_offset` decode the runs of an LZMA2
   folder encrypted with AES-256 the same way, each worker decrypting its own
   run at its offset.
+- `extract_to` takes this route for each LZMA2 folder of several runs, also of
+  several files and beside other folders, directories and empty files. Before,
+  it took it only for an archive of one file. Files of such a folder are
+  created as their first bytes are decoded, and at most 64 of them are held
+  open at once. After an error, files of later entries of the same folder can
+  remain too.
 - `ArchiveReader::folders_decoded_by_offset` counts the folders those two
   decoded by offset and not in order.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
