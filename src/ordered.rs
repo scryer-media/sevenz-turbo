@@ -998,8 +998,9 @@ mod tests {
         let filled = Condvar::new();
         let queued = AtomicIsize::new(0);
         let peak = AtomicIsize::new(0);
-        let heard = AtomicUsize::new(0);
-        let started = AtomicUsize::new(0);
+        // Jobs started and ends heard, counted under one lock so that their
+        // difference is of one moment.
+        let counts = Mutex::new((0usize, 0usize));
         let unheard = AtomicUsize::new(0);
         let mut first = true;
         let mut messages = 0;
@@ -1009,8 +1010,11 @@ mod tests {
             CAP,
             &|| WORKERS,
             |_, tx| {
-                let begun = started.fetch_add(1, Ordering::SeqCst) + 1;
-                unheard.fetch_max(begun - heard.load(Ordering::SeqCst), Ordering::SeqCst);
+                {
+                    let mut counts = counts.lock().unwrap();
+                    counts.0 += 1;
+                    unheard.fetch_max(counts.0 - counts.1, Ordering::SeqCst);
+                }
                 for _ in 0..CAP {
                     if tx.send((), 1).is_err() {
                         return;
@@ -1023,7 +1027,7 @@ mod tests {
             },
             |_, message| {
                 if message.is_none() {
-                    heard.fetch_add(1, Ordering::SeqCst);
+                    counts.lock().unwrap().1 += 1;
                     return Flow::Go;
                 }
                 if std::mem::take(&mut first) {
