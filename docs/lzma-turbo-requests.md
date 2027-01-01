@@ -295,6 +295,40 @@ it leaves out.
 inherits the same gap; the stall tests in `src/codec/lzma_turbo.rs` assert the
 bound that does hold, which is the limit plus those two terms.
 
+### A mapped output block handed over by ownership — outstanding
+
+On macOS arm64 the block-parallel LZMA2 encoder keeps a finished block over
+8 MiB in mapped memory when the sink takes streamed blocks, and gives it to
+`SeqOutStream::write` in slices of about 64 KiB. This crate's sink is a bridge
+to the thread that owns the output, so it copies each slice into a queue
+message, and the writer then copies the message into its 256 KiB output buffer:
+two copies of every packed byte. On other targets, and for smaller blocks,
+`write_buffer` hands over the block's own `Vec` and neither copy is made.
+
+What is wanted is the same hand-over for a mapped block:
+
+```rust
+/// A finished block in the encoder's own storage. Dropping it gives the
+/// storage back to the slot it came from.
+pub struct EncodedBlock { /* private */ }
+impl AsRef<[u8]> for EncodedBlock;
+// Send, and owning its storage: the sink may drop it on another thread.
+
+pub trait SeqOutStream {
+    /// Writes a finished block. The default passes it to `write` in slices,
+    /// as now.
+    fn write_block(&mut self, block: EncodedBlock) -> Result<(), Error>;
+}
+```
+
+The slot waits for its storage before it codes another block, as it waits for
+`write_buffer` to return, so no more blocks are held than now. The bridge would
+queue the block itself, and the writer would pass it to the output in one
+write, which goes around the output buffer.
+
+**Work-around until then.** `ChannelSink::write` in
+`src/codec/lzma_turbo/writer.rs` copies each slice into a recycled buffer.
+
 ### Room to dispatch is the caller's to leave — noted, no change asked for
 
 A run is dispatched only if what is held *plus that run* fits under the limit,
@@ -305,6 +339,42 @@ into a single-threaded one and cost 3.4x before `feed_target` here started
 leaving a run's worth of the limit unspent. It is written down because it is
 not discoverable from the signatures: a limit is not all of itself to spend.
 
+
+### Decoder memory handed from one folder's reader to the next — outstanding
+
+An archive of small files that is not solid has a folder per file, and each
+folder is a new `Lzma2Reader` (or `LzmaReader`). Building one allocates and
+zeroes three buffers, whatever the folder's size: 64 KiB of input buffer, the
+28,544 byte probability table LZMA2 sizes for `lc + lp = 4`, and the
+dictionary. This crate already lowers the dictionary property to what the
+folder unpacks to, so the dictionary is not the declared one; for a 33 KiB
+file it is 48 KiB, and the three together are about 140 KiB allocated, zeroed
+and freed per file. `Lzma2Decoder::reset` keeps its buffers, but the readers
+give no way to reach it, or to take back a decoder or an input buffer. What is
+wanted is a value that holds the three and passes between readers:
+
+```rust
+#[derive(Default)]
+pub struct ReaderMemory { /* dictionary, probability table, input buffer */ }
+impl ReaderMemory {
+    pub fn capacity_bytes(&self) -> u64;
+}
+
+impl<R: Read> Lzma2Reader<R> {
+    pub fn with_memory(inner: R, dict_prop: u8, memory_limit: u64, memory: ReaderMemory)
+        -> io::Result<Self>;
+    pub fn into_memory(self) -> ReaderMemory;
+}
+// And the same pair on `LzmaReader`, which takes `props` and the length.
+```
+
+`memory_limit` has to be held against the capacities kept, not the lengths the
+new stream needs: a buffer that would pass it is freed, and one too short is
+replaced. The bytes a dictionary held for the stream before must stay out of
+reach, as they are for a lent window, whose contents may be anything.
+
+**Work-around until then.** None: every folder builds its decoder afresh. Only
+the dictionary is held down, by the property this crate passes.
 
 ### A run index over a stream this crate has not started decoding
 
