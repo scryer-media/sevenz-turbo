@@ -5,7 +5,9 @@
 
 use super::*;
 #[cfg(feature = "aes256")]
-use crate::{encoder_options::EncoderOptions, encryption::Aes256Sha256Encoder};
+use crate::{encoder_options::EncoderOptions, encryption::InPlaceEncryptor};
+#[cfg(feature = "aes256")]
+use zeroize::Zeroizing;
 
 /// The AES block length: a stored entry under AES is written, and can be
 /// resumed, in whole blocks of this many bytes.
@@ -117,11 +119,12 @@ pub(super) struct OpenStored {
     /// The folder's cipher, under AES, set to continue the chain from where
     /// [`Self::progress`] stands.
     #[cfg(feature = "aes256")]
-    cipher: Option<Box<Aes256Sha256Encoder<Vec<u8>>>>,
+    cipher: Option<Box<InPlaceEncryptor>>,
     /// Plaintext not yet a whole block, under AES; fewer than 16 bytes
-    /// between writes.
+    /// between writes. During one it is also where whole blocks are encrypted
+    /// and written from, so the caller's bytes are copied once.
     #[cfg(feature = "aes256")]
-    pending: Vec<u8>,
+    pending: Zeroizing<Vec<u8>>,
     pub(super) progress: StoredProgress,
 }
 
@@ -150,7 +153,7 @@ impl OpenStored {
                     )
                 })?;
             }
-            Some(Box::new(Aes256Sha256Encoder::new(Vec::new(), &options)?))
+            Some(Box::new(InPlaceEncryptor::new(&options)?))
         } else {
             None
         };
@@ -160,7 +163,7 @@ impl OpenStored {
             #[cfg(feature = "aes256")]
             cipher,
             #[cfg(feature = "aes256")]
-            pending: Vec::new(),
+            pending: Zeroizing::new(Vec::new()),
             progress,
         })
     }
@@ -171,17 +174,14 @@ impl OpenStored {
         #[cfg(feature = "aes256")]
         if let Some(cipher) = &mut self.cipher {
             let mut buf = buf;
-            if self.pending.capacity() < STORED_CHUNK {
-                self.pending
-                    .reserve_exact(STORED_CHUNK - self.pending.len());
-            }
+            reserve_pending(&mut self.pending, buf.len());
             while !buf.is_empty() {
                 let take = (STORED_CHUNK - self.pending.len()).min(buf.len());
                 self.pending.extend_from_slice(&buf[..take]);
                 buf = &buf[take..];
                 let whole = self.pending.len() - self.pending.len() % AES_BLOCK as usize;
                 if whole > 0 && (self.pending.len() == STORED_CHUNK || buf.is_empty()) {
-                    seal(cipher, out, &self.pending[..whole], &mut self.progress)?;
+                    seal(cipher, out, &mut self.pending[..whole], &mut self.progress)?;
                     self.pending.drain(..whole);
                 }
             }
@@ -209,17 +209,18 @@ impl OpenStored {
         #[cfg(feature = "aes256")]
         let aes = match this.cipher.take() {
             Some(mut cipher) => {
-                let tail = std::mem::take(&mut this.pending);
-                let len = this.progress.counted(tail.len())?;
-                cipher.write_all(&tail)?;
-                // The empty write ends the coder, which pads the last block.
-                let _ended: usize = cipher.write(&[])?;
-                let sealed = cipher.get_mut();
-                out.write_all(sealed)?;
+                let tail = &mut this.pending;
                 let progress = &mut this.progress;
-                progress.crc = crc32_combine(progress.crc, crc32_of(&tail), tail.len() as u64);
+                let len = progress.counted(tail.len())?;
+                progress.crc = crc32_combine(progress.crc, crc32_of(tail), tail.len() as u64);
+                // The last block is padded with zeros. There is room for it:
+                // the buffer is never smaller than a block.
+                let padded = tail.len().next_multiple_of(AES_BLOCK as usize);
+                tail.resize(padded, 0);
+                cipher.encrypt(tail)?;
+                out.write_all(tail)?;
                 progress.packed_crc =
-                    crc32_combine(progress.packed_crc, crc32_of(sealed), sealed.len() as u64);
+                    crc32_combine(progress.packed_crc, crc32_of(tail), tail.len() as u64);
                 progress.plaintext_len = len;
                 true
             }
@@ -251,29 +252,45 @@ impl StoredProgress {
     }
 }
 
-/// Encrypts `plain`, whole blocks, and writes it to `out`, advancing
-/// `progress`.
+/// Makes room in `pending` for the next piece of a write of `more` bytes: a
+/// chunk at most, and no more than the write needs, so a small entry does not
+/// pay for a chunk. The old buffer is cleared when it is replaced, which
+/// growing it in place would not do.
+#[cfg(feature = "aes256")]
+fn reserve_pending(pending: &mut Zeroizing<Vec<u8>>, more: usize) {
+    let want = pending
+        .len()
+        .saturating_add(more)
+        .clamp(AES_BLOCK as usize, STORED_CHUNK)
+        .next_power_of_two();
+    if more > 0 && pending.capacity() < want {
+        let mut grown = Zeroizing::new(Vec::with_capacity(want));
+        grown.extend_from_slice(pending);
+        *pending = grown;
+    }
+}
+
+/// Encrypts `blocks`, whole blocks of plaintext, where they lie and writes
+/// them to `out`, advancing `progress`.
 #[cfg(feature = "aes256")]
 fn seal<W: Write>(
-    cipher: &mut Aes256Sha256Encoder<Vec<u8>>,
+    cipher: &mut InPlaceEncryptor,
     out: &mut W,
-    plain: &[u8],
+    blocks: &mut [u8],
     progress: &mut StoredProgress,
 ) -> std::io::Result<()> {
-    debug_assert!(plain.len().is_multiple_of(AES_BLOCK as usize));
-    let len = progress.counted(plain.len())?;
-    cipher.write_all(plain)?;
-    cipher.flush()?;
-    let sealed = cipher.get_mut();
-    debug_assert_eq!(sealed.len(), plain.len());
-    out.write_all(sealed)?;
-    progress.crc = crc32_combine(progress.crc, crc32_of(plain), plain.len() as u64);
-    progress.packed_crc = crc32_combine(progress.packed_crc, crc32_of(sealed), sealed.len() as u64);
+    debug_assert!(blocks.len().is_multiple_of(AES_BLOCK as usize));
+    let len = progress.counted(blocks.len())?;
+    // Before the encryption, which leaves no plaintext to checksum.
+    let crc = crc32_of(blocks);
+    cipher.encrypt(blocks)?;
+    out.write_all(blocks)?;
+    progress.crc = crc32_combine(progress.crc, crc, blocks.len() as u64);
+    progress.packed_crc = crc32_combine(progress.packed_crc, crc32_of(blocks), blocks.len() as u64);
     progress.plaintext_len = len;
     let mut last = [0u8; 16];
-    last.copy_from_slice(&sealed[sealed.len() - 16..]);
+    last.copy_from_slice(&blocks[blocks.len() - 16..]);
     progress.last_block = Some(last);
-    sealed.clear();
     Ok(())
 }
 
@@ -778,5 +795,102 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             .seek(std::io::SeekFrom::Start(end))
             .map_err(|e| Error::io_msg(e, "resume: seek".to_string()))?;
         Ok(writer)
+    }
+}
+
+#[cfg(all(test, feature = "aes256"))]
+mod in_place_tests {
+    use super::*;
+    use crate::{
+        ArchiveReader, Password, encoder_options::AesEncoderOptions,
+        encryption::Aes256Sha256Encoder,
+    };
+
+    fn bytes(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 31) ^ (i >> 7)) as u8).collect()
+    }
+
+    /// However the data is cut into writes, the entry is the ciphertext the
+    /// gathering encoder makes of it, with the checksums of both sides, and
+    /// reads back.
+    #[test]
+    fn encrypting_in_place_writes_the_encoders_ciphertext() {
+        for (len, pieces) in [
+            (1, &[1][..]),
+            (16, &[16]),
+            (1000, &[1, 15, 17, 400]),
+            (STORED_CHUNK, &[STORED_CHUNK]),
+            (3 * STORED_CHUNK + 5, &[3 * STORED_CHUNK + 5]),
+            (
+                3 * STORED_CHUNK + 5,
+                &[7, STORED_CHUNK, 0, 2 * STORED_CHUNK],
+            ),
+        ] {
+            let plain = bytes(len);
+            let mut writer = ArchiveWriter::new(std::io::Cursor::new(Vec::new())).unwrap();
+            writer.set_content_methods(vec![
+                AesEncoderOptions::new(Password::new("in place")).into(),
+                EncoderMethod::COPY.into(),
+            ]);
+            writer
+                .start_stored_entry(ArchiveEntry::new_file("member"))
+                .unwrap();
+            let methods = Arc::clone(&writer.stored.as_ref().unwrap().methods);
+            let Some(EncoderOptions::Aes(options)) = &methods[0].options else {
+                panic!("the first coder is AES");
+            };
+            let mut expected = Vec::new();
+            let mut encoder = Aes256Sha256Encoder::new(&mut expected, options).unwrap();
+            encoder.write_all(&plain).unwrap();
+            let _ended: usize = encoder.write(&[]).unwrap();
+            drop(encoder);
+
+            let mut rest = plain.as_slice();
+            for &piece in pieces.iter().cycle() {
+                if rest.is_empty() {
+                    break;
+                }
+                let (now, later) = rest.split_at(piece.min(rest.len()));
+                writer.write_stored(now).unwrap();
+                rest = later;
+                let progress = writer.stored_progress().unwrap();
+                let done = len - rest.len();
+                let sealed = done - done % AES_BLOCK as usize;
+                assert_eq!(progress.plaintext_len, sealed as u64);
+                assert_eq!(progress.crc, crc32_of(&plain[..sealed]));
+                assert_eq!(progress.packed_crc, crc32_of(&expected[..sealed]));
+            }
+            writer.finish_stored_entry().unwrap();
+            let archive = writer.finish().unwrap().into_inner();
+            let start = SIGNATURE_HEADER_SIZE as usize;
+            assert!(
+                archive[start..start + expected.len()] == expected,
+                "{len} bytes in {pieces:?}"
+            );
+            let mut reader =
+                ArchiveReader::new(std::io::Cursor::new(archive), Password::new("in place"))
+                    .unwrap();
+            assert!(reader.read_file("member").unwrap() == plain);
+        }
+    }
+
+    /// The one buffer is sized by the writes, and never past a chunk.
+    #[test]
+    fn the_buffer_is_no_larger_than_the_writes_need() {
+        let mut pending = Zeroizing::new(Vec::new());
+        reserve_pending(&mut pending, 0);
+        assert_eq!(pending.capacity(), 0);
+        reserve_pending(&mut pending, 1);
+        assert!((AES_BLOCK as usize..4096).contains(&pending.capacity()));
+        pending.extend_from_slice(b"held");
+        reserve_pending(&mut pending, 4000);
+        assert!((4004..STORED_CHUNK).contains(&pending.capacity()));
+        assert_eq!(pending.as_slice(), b"held");
+        reserve_pending(&mut pending, usize::MAX);
+        let full = pending.capacity();
+        assert!((STORED_CHUNK..2 * STORED_CHUNK).contains(&full));
+        reserve_pending(&mut pending, usize::MAX);
+        assert_eq!(pending.capacity(), full);
+        assert_eq!(pending.as_slice(), b"held");
     }
 }
