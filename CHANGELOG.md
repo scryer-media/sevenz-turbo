@@ -554,6 +554,13 @@ arm, and this crate can add a variant without a breaking release.
   when its first 1 MiB looks incompressible. It holds for `stream_block` and
   `prepare_block` with one file, and for the non-solid pushes of
   `ArchiveWriter`. Off by default.
+- LZMA and LZMA2 behind one BCJ or Delta filter read their input as they do
+  without one: the filter works where the bytes are read to, in the encoder's
+  window or the buffer lent to it, with no buffers of its own. On one thread
+  no encoder thread is started for such a folder, and a non-solid push keeps
+  its encoder from one folder to the next. The packed bytes are the same,
+  except that where reads are short LZMA2 can skip other incompressible
+  chunks.
 - What the writer reads ahead of a folder is freed once the encoder has taken
   it, not when the folder ends.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without

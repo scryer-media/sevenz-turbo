@@ -50,7 +50,8 @@ reader, the header parser or its limits, the public API, or the test corpus.
 - The BCJ and delta filters are `lzma-turbo`'s (`lzma_turbo::filters`, behind
   its `filters` feature); `src/codec/filter/bcj.rs` and `delta.rs` are handles
   on them, and `bcj2.rs` is this crate's `Read` and `Write` over
-  `lzma_turbo::filters::bcj2`. The `Read` and `Write` wrappers in `bcj.rs`
+  `lzma_turbo::filters::bcj2`. `pull.rs` is this crate's own too: it filters
+  what an encoder reads, in the encoder's window. The `Read` and `Write` wrappers in `bcj.rs`
   and `delta.rs` come from `lzma-rust2` 0.20.1 (Apache-2.0), itself a port of
   XZ for Java; each file's header records that origin and the changes made
   here (Apache-2.0 section 4(b)). Keep those notices when editing the files,

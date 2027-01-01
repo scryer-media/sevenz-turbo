@@ -1592,6 +1592,67 @@ fn a_solid_push_and_a_filtered_one_store_nothing_whole() {
     }
 }
 
+/// One filter before LZMA or LZMA2 writes the same folders on every route and
+/// at every thread count, which read back here and pass `7zz t`.
+#[test]
+fn a_filtered_folder_is_the_same_on_every_route() {
+    // Calls among text and noise, so that each filter changes something.
+    let mut code = text_bytes(1_900_001, 120);
+    for (i, at) in (0..code.len() - 4).step_by(32).enumerate() {
+        let call = if i % 2 == 0 { 0xE8 } else { 0x94 };
+        code[at..at + 4].copy_from_slice(&[call, i as u8, 0, 0x94]);
+    }
+    let members: Vec<(String, Vec<u8>)> = [
+        ("code.bin", code),
+        ("noise.bin", random_bytes(1_200_003, 121)),
+        // Shorter than any converter looks ahead, and than a read in place.
+        ("three.bin", vec![0xE8, 1, 2]),
+        ("short.bin", random_bytes(61, 122)),
+        ("empty.bin", Vec::new()),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (name.to_string(), bytes))
+    .collect();
+    let filters: [EncoderConfiguration; 3] = [
+        EncoderMethod::BCJ_X86_FILTER.into(),
+        EncoderMethod::BCJ_ARM64_FILTER.into(),
+        encoder_options::DeltaOptions::from_distance(4).into(),
+    ];
+    let coders: [EncoderConfiguration; 3] = [
+        Lzma2Options::from_level(5).into(),
+        Lzma2Options::from_level_mt(1, 3, 1 << 20).into(),
+        encoder_options::LzmaOptions::from_level(1).into(),
+    ];
+    for aes in [false, cfg!(feature = "aes256")] {
+        for (at, coder) in coders.iter().enumerate() {
+            for filter in &filters {
+                let label = format!("coder {at}, {}, aes {aes}", filter.method.name());
+                let write = |push: Push| {
+                    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+                    configure(&mut writer, aes, false);
+                    let mut methods = chain(coder.clone(), aes);
+                    methods.push(filter.clone());
+                    writer.set_content_methods(methods);
+                    push_members(&mut writer, push, &members, |len| len as u64, usize::MAX)
+                        .unwrap();
+                    writer.finish().unwrap().into_inner()
+                };
+                let archive = write(Push::Local);
+                for push in [Push::Send, Push::NonSolid(1), Push::NonSolid(4)] {
+                    // A worker codes a folder on one thread, which cuts LZMA2
+                    // into no blocks.
+                    let same = at != 1 || !matches!(push, Push::NonSolid(4));
+                    let other = write(push);
+                    assert!(!same || other == archive, "{label}: {push:?}");
+                    assert_reads(&other, &members, aes, &label);
+                }
+                assert_reads(&archive, &members, aes, &label);
+                seven_zz_tests(&archive, aes, "filtered");
+            }
+        }
+    }
+}
+
 /// A source that fails while its start is looked at leaves nothing in the
 /// output, so the writer goes on; one that fails later poisons it.
 #[test]

@@ -8,7 +8,8 @@
 //! (public domain). The converters underneath them are not `lzma-rust2`'s:
 //! they are `lzma-turbo`'s port of the public-domain LZMA SDK filters
 //! (`lzma_turbo::filters`), tested against the SDK's own harness. `bcj2.rs`
-//! is this crate's own `Read` and `Write` over `lzma_turbo::filters::bcj2`.
+//! is this crate's own `Read` and `Write` over `lzma_turbo::filters::bcj2`,
+//! and `pull.rs` its own encoding `Read` over the two handles.
 //!
 //! Each of `bcj.rs` and `delta.rs` lists, in its own header, how it has been
 //! modified from the `lzma-rust2` file (Apache-2.0 section 4(b)). Changes
@@ -30,6 +31,8 @@ pub(crate) mod bcj;
 pub(crate) mod bcj2;
 #[allow(dead_code)]
 pub(crate) mod delta;
+#[cfg(feature = "compress")]
+pub(crate) mod pull;
 
 use std::io;
 

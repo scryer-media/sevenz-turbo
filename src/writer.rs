@@ -40,6 +40,7 @@ use crate::{
     ArchiveEntry, AutoFinish, AutoFinisher, ByteWriter, Error,
     archive::*,
     bitset::{BitSet, write_bit_set},
+    codec::filter::pull::FilterReader,
     encoder,
 };
 
@@ -343,8 +344,9 @@ fn exact_folder_size<'a, R: Read>(
 }
 
 /// Whether a folder coded with `methods` from `input` reads ahead to learn its exact size: only
-/// when the coder that meets the data is LZMA2 and pulls `input` itself, the one coder that takes
-/// the size as its window's limit. A threaded LZMA2 coder given a local reader is pushed instead
+/// when the coder that meets the data, at once or behind one filter, is LZMA2 and pulls `input`
+/// itself, the one coder that takes the size as its window's limit. A threaded LZMA2 coder given
+/// a local reader is pushed instead
 /// (see [`PullCoder::drives`](crate::codec::lzma_turbo::writer::PullCoder::drives)) and never
 /// takes the limit. Every other folder streams as [`folder_size`] lets it, with no more buffered
 /// than it needs.
@@ -356,14 +358,13 @@ fn sizes_exactly(
     methods: &Arc<Vec<EncoderConfiguration>>,
     input: &FolderInput<'_>,
 ) -> Result<bool> {
-    let Some(last) = methods.last() else {
-        return Ok(false);
-    };
-    if last.method.id() != EncoderMethod::ID_LZMA2 {
+    if !encoder::DataEnd::of(methods)
+        .is_some_and(|end| end.coder.method.id() == EncoderMethod::ID_LZMA2)
+    {
         return Ok(false);
     }
     let sized = sized_methods(methods, Some(READ_AHEAD));
-    Ok(input.plan(sized.last().expect("same length"))?.is_some())
+    Ok(input.plan(&sized)?.is_some())
 }
 
 /// `entry` as the archive records an entry pushed with no data: a directory,
@@ -1339,10 +1340,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(content_methods.len() - 1);
         let mut bcj2 = None;
         let mut input = wrap(&mut r);
-        let pulled = match content_methods.split_last() {
-            Some((first, _)) => input.plan(first)?,
-            None => None,
-        };
+        let pulled = input.plan(content_methods)?;
 
         let (_, size) = if let Some(pulled) = pulled {
             // Pull into the coder's owned window; the scoped finder can
@@ -1921,10 +1919,10 @@ impl Read for FolderInput<'_> {
 }
 
 impl FolderInput<'_> {
-    fn plan(&self, method: &EncoderConfiguration) -> Result<Option<encoder::PulledCoder>> {
+    fn plan(&self, methods: &[EncoderConfiguration]) -> Result<Option<encoder::PulledCoder>> {
         match self {
-            Self::Local(_) => encoder::FolderCoder::plan(method),
-            Self::Send(_) => encoder::FolderCoder::plan_send(method),
+            Self::Local(_) => encoder::FolderCoder::plan(methods),
+            Self::Send(_) => encoder::FolderCoder::plan_send(methods),
         }
     }
 
@@ -2018,9 +2016,9 @@ impl<R: Read> Read for FolderReadCap<R> {
     }
 }
 
-/// Codes one folder whose data-facing coder pulls `input` directly, locally
-/// or through its scoped workers. The rest of `methods` is built on this
-/// thread as `create_writer` builds a chain. Returns the CRC-32 and length
+/// Codes one folder whose data-facing coder pulls `input` directly, or through
+/// the one filter before it, locally or through its scoped workers. The rest
+/// of `methods` is built on this thread as `create_writer` builds a chain. Returns the CRC-32 and length
 /// of what was read. With `CHECKSUM` disabled, the caller already owns the
 /// checksum and the returned CRC is zero; input length is still counted.
 #[allow(clippy::too_many_arguments)]
@@ -2040,7 +2038,7 @@ fn encode_pulled<const CHECKSUM: bool, W: Write>(
     // `create_writer` builds it, and the counter `create_writer` would put
     // under the pulled coder - the size of what it codes into the next
     // coder - is put there here.
-    let rest = &methods[..methods.len() - 1];
+    let rest = &methods[..methods.len() - 1 - usize::from(pulled.filters())];
     let mut chain: Box<dyn Write + '_> = if rest.is_empty() {
         Box::new(out)
     } else {
@@ -2058,6 +2056,10 @@ fn encode_pulled<const CHECKSUM: bool, W: Write>(
     // The empty write ends every coder after this one.
     chain.write(&[]).map_err(&error)?;
     drop(chain);
+    if pulled.filters() {
+        // What a filter makes is as long as what it is given.
+        more_sizes.push(Rc::new(Cell::new(result.1)));
+    }
     Ok(result)
 }
 
@@ -2188,11 +2190,9 @@ fn encode_entry_coded<const PACK_CRC: bool, O: Write>(
     let mut out = std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
     let methods = folder_methods(content_methods, folder, iv)?;
     let mut bcj2 = None;
-    let pulled = match methods.split_last() {
-        Some((first, _)) => r.plan(first)?,
-        None => None,
-    }
-    .map(|pulled| pulled.with_data_limit(limit));
+    let pulled = r
+        .plan(&methods)?
+        .map(|pulled| pulled.with_data_limit(limit));
 
     let (crc, size) = if let Some(pulled) = pulled {
         encode_pulled::<true, _>(
@@ -2845,24 +2845,32 @@ impl<R: Read> Read for BlockSource<'_, R> {
     }
 }
 
-impl BlockCoding<'_> {
+impl<'a> BlockCoding<'a> {
     /// Codes `head`, then the rest of `r`, through the chain into `out`, and
     /// returns how many bytes went in.
     ///
     /// A one-thread LZMA or LZMA2 coder that meets the data reads it from `r`
     /// into its own window, on this thread; one on threads of its own is lent
-    /// the buffers `r` is read into; any other chain is written into. The
-    /// stream decodes to the same bytes whichever it is. The packed ones can
+    /// the buffers `r` is read into; any other chain is written into. One
+    /// filter before such a coder works on the bytes where they are read to.
+    /// The stream decodes to the same bytes whichever it is. The packed ones can
     /// differ where reads are short: LZMA2's incompressible skip passes over a
     /// chunk only if all of it has been read by then.
     fn code<R: Read, O: Write>(&mut self, head: Vec<u8>, r: &mut R, out: O) -> Result<u64> {
-        let pulled = match self.methods.last() {
-            Some(first) => encoder::FolderCoder::plan(first)?,
-            None => None,
-        };
-        match pulled {
-            Some(pulled) => self.code_pulled(&pulled, head, r, out),
-            None if self.lends() => self.code_lent(head, r, out),
+        if let Some(pulled) = encoder::FolderCoder::plan(self.methods)? {
+            return self.code_pulled(&pulled, head, r, out);
+        }
+        match self.lent_end() {
+            Some(end) => match end.input_filter() {
+                Some(filter) => {
+                    let source = ReadAhead::new(head, r);
+                    let mut filtered = FilterReader::new(source, filter);
+                    let size = self.code_lent(&end, Vec::new(), &mut filtered, out)?;
+                    self.more_sizes.push(Rc::new(Cell::new(size)));
+                    Ok(size)
+                }
+                None => self.code_lent(&end, head, r, out),
+            },
             None => self.code_pushed(head, r, out),
         }
     }
@@ -2904,20 +2912,15 @@ impl BlockCoding<'_> {
         coded.map(|(_, size)| size)
     }
 
-    /// Whether the coder that meets the data may be lent its input. Not where
-    /// the source buffer is a huge page: two of those would hold more than one
-    /// and the coder's own chunks do.
-    fn lends(&self) -> bool {
-        self.methods.last().is_some_and(|first| {
-            matches!(
-                first.method.id(),
-                EncoderMethod::ID_LZMA | EncoderMethod::ID_LZMA2
-            )
-        }) && !self
-            .methods
-            .iter()
-            .any(|mc| mc.method.id() == EncoderMethod::ID_BCJ2)
-            && !input_buffer::InputBuffer::is_huge(self.folder, self.methods)
+    /// The end of the chain that meets the data, if its coder may be lent its
+    /// input. Not where the source buffer is a huge page: two of those would
+    /// hold more than one and the coder's own chunks do.
+    fn lent_end(&self) -> Option<encoder::DataEnd<'a>> {
+        let bcj2 = |mc: &EncoderConfiguration| mc.method.id() == EncoderMethod::ID_BCJ2;
+        let methods = self.methods;
+        encoder::DataEnd::of(methods).filter(|_| {
+            !methods.iter().any(bcj2) && !input_buffer::InputBuffer::is_huge(self.folder, methods)
+        })
     }
 
     /// [`Self::code`] by reading `r` into two buffers of [`SOURCE_READ_LEN`]
@@ -2925,12 +2928,20 @@ impl BlockCoding<'_> {
     /// thread fills the other. Two hold what one and the four chunks the coder
     /// would copy it into do, and leave the coder a whole read to work on
     /// during the next. Each is filled across short reads and from one file of
-    /// the block into the next, so only the last is lent part full.
-    fn code_lent<R: Read, O: Write>(&mut self, head: Vec<u8>, r: &mut R, out: O) -> Result<u64> {
+    /// the block into the next, so only the last is lent part full. `r` yields
+    /// what the coder of `end` is given: filtered already, if a filter meets
+    /// the data first.
+    fn code_lent<R: Read, O: Write>(
+        &mut self,
+        end: &encoder::DataEnd<'_>,
+        head: Vec<u8>,
+        r: &mut R,
+        out: O,
+    ) -> Result<u64> {
         let caller = self.caller;
         let entries = self.entries;
         let encode = |e| Error::io_msg(e, format!("{caller}: encode:{}", entries_names(entries)));
-        let (first, rest) = self.methods.split_last().expect("a chain has a coder");
+        let encoder::DataEnd { coder, rest, .. } = end;
         // `create_writer`, but for the last coder's type.
         let inner = CountingWriter::new(ArchiveWriter::<std::io::Cursor<Vec<u8>>>::create_writer(
             rest,
@@ -2942,7 +2953,7 @@ impl BlockCoding<'_> {
         if !rest.is_empty() {
             self.more_sizes.push(inner.counting());
         }
-        let mut w = encoder::add_encoder(inner, first)?;
+        let mut w = encoder::add_encoder(inner, coder)?;
         let mut size = head.len() as u64;
         match w.lending() {
             Some(coder) => coder.lend(head),
@@ -3083,16 +3094,35 @@ mod block_source_tests {
             (vec![lzma2(fits)], true),
             (vec![lzma2(cut)], false),
             (vec![EncoderMethod::COPY.into()], false),
+            // One filter is read through; two are written into.
+            (vec![lzma2(Lzma2Options::from_level(3)), x86()], true),
+            (vec![lzma2(Lzma2Options::from_level(5)), delta(4)], true),
+            (vec![LzmaOptions::from_level(3).into(), arm64()], true),
+            (
+                vec![lzma2(Lzma2Options::from_level(1)), delta(1), x86()],
+                false,
+            ),
         ];
         #[cfg(feature = "aes256")]
-        chains.push((
-            vec![
-                crate::encoder_options::AesEncoderOptions::new(Password::new("block")).into(),
-                lzma2(Lzma2Options::from_level(3)),
-            ],
-            true,
-        ));
+        for filter in [None, Some(x86())] {
+            let aes = crate::encoder_options::AesEncoderOptions::new(Password::new("block"));
+            let mut chain = vec![aes.into(), lzma2(Lzma2Options::from_level(3))];
+            chain.extend(filter);
+            chains.push((chain, true));
+        }
         chains
+    }
+
+    fn x86() -> EncoderConfiguration {
+        EncoderMethod::BCJ_X86_FILTER.into()
+    }
+
+    fn arm64() -> EncoderConfiguration {
+        EncoderMethod::BCJ_ARM64_FILTER.into()
+    }
+
+    fn delta(distance: u32) -> EncoderConfiguration {
+        crate::encoder_options::DeltaOptions::from_distance(distance).into()
     }
 
     fn entries(parts: &[&[u8]], declared: bool) -> Vec<ArchiveEntry> {
@@ -3166,12 +3196,16 @@ mod block_source_tests {
             vec![cut().into()],
             vec![Lzma2Options::from_level_mt(5, 2, 1 << 20).into()],
             vec![EncoderMethod::COPY.into(), cut().into()],
+            vec![cut().into(), arm64()],
+            vec![cut().into(), delta(2)],
         ];
         #[cfg(feature = "aes256")]
-        chains.push(vec![
-            crate::encoder_options::AesEncoderOptions::new(Password::new("block")).into(),
-            cut().into(),
-        ]);
+        for filter in [None, Some(x86())] {
+            let aes = crate::encoder_options::AesEncoderOptions::new(Password::new("block"));
+            let mut chain = vec![aes.into(), cut().into()];
+            chain.extend(filter);
+            chains.push(chain);
+        }
         let whole = [bytes.as_slice()];
         let halves = [&bytes[..split], &bytes[split..]];
         // Files that end in the middle of a buffer, and several in one.
@@ -3425,11 +3459,11 @@ mod block_source_tests {
             &bytes[100_003..100_004],
             &bytes[100_004..],
         ];
-        let encrypted = methods.len() > 1;
+        let encrypted = methods[0].method.id() == EncoderMethod::ID_AES256_SHA256;
         let methods = Arc::new(methods.to_vec());
         if declared {
             let sized = sized_methods(&methods, Some(bytes.len() as u64));
-            let plan = encoder::FolderCoder::plan(sized.last().unwrap()).unwrap();
+            let plan = encoder::FolderCoder::plan(&sized).unwrap();
             assert_eq!(plan.is_some(), pulls, "{what}");
         }
         let (packed, sizes, crc) = pushed(&methods, &parts, declared);
@@ -4028,9 +4062,7 @@ mod header_coder_tests {
                     writer.flush().unwrap();
                     let _ = writer.write(&[]).unwrap();
                 }
-                let pulled = encoder::FolderCoder::plan(methods.last().unwrap())
-                    .unwrap()
-                    .unwrap();
+                let pulled = encoder::FolderCoder::plan(&methods).unwrap().unwrap();
                 let mut new = Vec::new();
                 let mut new_sizes = Vec::new();
                 let (crc, size) = encode_pulled::<true, _>(
@@ -4132,6 +4164,11 @@ mod folder_size_tests {
             encoder_options::{Lzma2Options, LzmaOptions},
         };
 
+        let filtered = |coder: EncoderConfiguration| {
+            let filter = EncoderMethod::BCJ_X86_FILTER.into();
+            let input = &FolderInput::Local(&mut std::io::empty());
+            sizes_exactly(&Arc::new(vec![coder, filter]), input).unwrap()
+        };
         let methods = |mc: EncoderConfiguration| Arc::new(vec![mc]);
         let local = |mc: EncoderConfiguration| {
             sizes_exactly(&methods(mc), &FolderInput::Local(&mut std::io::empty())).unwrap()
@@ -4145,6 +4182,8 @@ mod folder_size_tests {
         assert!(send(one_thread()));
         assert!(!local(threaded()));
         assert!(send(threaded()));
+        assert!(filtered(one_thread()));
+        assert!(!filtered(threaded()));
         for mc in [
             EncoderConfiguration::new(EncoderMethod::COPY),
             LzmaOptions::from_level(5).into(),

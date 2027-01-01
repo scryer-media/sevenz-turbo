@@ -11,6 +11,7 @@
 //! - `Delta` is a handle on `lzma_turbo::filters::delta::Delta` instead of
 //!   `lzma-rust2`'s ring-buffer implementation (see below), and clamps the
 //!   distance to the 1..=256 range a 7z property byte can express;
+//! - `Delta::encode` is visible to the module's other filters;
 //! - `crate::Result` is `std::io::Result`, and the `encoder` feature (and the
 //!   tests' `encoder` + `std` gate) is `compress`.
 //!
@@ -50,7 +51,7 @@ impl Delta {
     }
 
     #[cfg(feature = "compress")]
-    fn encode(&mut self, buf: &mut [u8]) {
+    pub(super) fn encode(&mut self, buf: &mut [u8]) {
         self.0.encode(buf);
     }
 }

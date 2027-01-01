@@ -29,12 +29,14 @@
 //!                        [--threads N] [--password P] [--memory-limit BYTES]
 //!                        [--no-verify] [--digest]
 //! decode-bench op encode --input DIR --out FILE [--level L] [--threads N]
-//!                        [--non-solid] [--password P] [--filter bcj2]
+//!                        [--non-solid] [--password P] [--filter FILTER]
 //!                        [--engine turbo|upstream] [--encode-memory-limit BYTES]
 //!                        [--store-incompressible]
 //! decode-bench op tree   --input PATH --out FILE [--route ROUTE] [--level L] [--store]
 //!                        [--threads N] [--password P]
 //!                        [--store-incompressible] [--encode-memory-limit BYTES]
+//!                        [--filter FILTER]
+//!                        FILTER: x86|arm64|delta4, and bcj2 with encode
 //!                        ROUTE: solid|non-solid|stored|streamed|mixed|compress
 //! ```
 //!
@@ -250,7 +252,8 @@ struct Opts {
     engine: String,
     level: u32,
     non_solid: bool,
-    /// The filter an encode puts before LZMA2: "" for none, or "bcj2".
+    /// The filter an encode puts before LZMA2: "" for none, or one
+    /// that [`filter_before`] names.
     filter: String,
     /// The crate helper `op tree` adds the source with; "" for `solid`.
     route: String,
@@ -419,8 +422,8 @@ fn parse(kind: &str, args: &[String]) -> Opts {
             }
             "--filter" => {
                 opts.filter = value();
-                if opts.filter != "bcj2" {
-                    usage("--filter takes bcj2");
+                if filter_before(&opts.filter).is_none() {
+                    usage("--filter takes x86, arm64, delta4 or bcj2");
                 }
             }
             other => usage(&format!("unknown option {other}")),
@@ -2002,6 +2005,28 @@ impl Read for LazyFile {
     }
 }
 
+/// The filter `--filter` names.
+fn filter_before(name: &str) -> Option<sevenz_turbo::EncoderConfiguration> {
+    use sevenz_turbo::{EncoderMethod, encoder_options::DeltaOptions};
+
+    Some(match name {
+        "x86" => EncoderMethod::BCJ_X86_FILTER.into(),
+        "arm64" => EncoderMethod::BCJ_ARM64_FILTER.into(),
+        "delta4" => DeltaOptions::from_distance(4).into(),
+        "bcj2" => EncoderMethod::BCJ2_FILTER.into(),
+        _ => return None,
+    })
+}
+
+/// `--filter` as the JSON names it.
+fn filter_name(opts: &Opts) -> &str {
+    if opts.filter.is_empty() {
+        "none"
+    } else {
+        &opts.filter
+    }
+}
+
 /// The largest solid block the crate's own `push_source_path` builds.
 const MAX_SOLID_BLOCK: u64 = 4 << 30;
 
@@ -2011,7 +2036,8 @@ const MAX_SOLID_BLOCK: u64 = 4 << 30;
 /// `--filter bcj2` writes the BCJ2 chain 7zz writes for `-mf=BCJ2`: BCJ2
 /// first, its main stream into LZMA2 at `--level`, and its call and jump
 /// streams into the crate's own LZMA side coders. The crate does not combine
-/// BCJ2 with AES, so the two are refused together.
+/// BCJ2 with AES, so the two are refused together. `--filter x86`, `arm64` and
+/// `delta4` put that one filter before LZMA2.
 ///
 /// The members are walked once, before encoding, and that walk is where the
 /// reported file and byte counts come from: there is no second pass over the
@@ -2042,13 +2068,10 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
         methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
     }
     methods.push(lzma2.into());
-    let bcj2 = opts.filter == "bcj2";
-    if bcj2 {
-        if opts.password.is_some() {
-            return Err("--filter bcj2 cannot be combined with --password".into());
-        }
-        methods.push(sevenz_turbo::EncoderMethod::BCJ2_FILTER.into());
+    if opts.filter == "bcj2" && opts.password.is_some() {
+        return Err("--filter bcj2 cannot be combined with --password".into());
     }
+    methods.extend(filter_before(&opts.filter));
 
     let members = source_members(input)?;
     let files = members.len() as u64;
@@ -2127,7 +2150,7 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
         ("dictionary", Json::Int(u64::from(dict))),
         ("block_size", Json::Int(if threads > 1 { block } else { 0 })),
         ("solid", Json::Bool(!opts.non_solid)),
-        ("filter", str(if bcj2 { "bcj2" } else { "none" })),
+        ("filter", str(filter_name(opts))),
         (
             "store_incompressible",
             Json::Bool(opts.store_incompressible),
@@ -2177,6 +2200,16 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
             "--store-incompressible goes with --route streamed, mixed or non-solid, without --store",
         );
     }
+    if !opts.filter.is_empty()
+        && (opts.filter == "bcj2"
+            || opts.store
+            || opts.store_incompressible
+            || matches!(route, "stored" | "compress"))
+    {
+        usage(
+            "tree takes --filter x86, arm64 or delta4 where it codes, without --store-incompressible",
+        );
+    }
     if opts.encode_memory_limit.is_some() && !matches!(route, "streamed" | "mixed") {
         // The other routes store, or code on one thread.
         usage("--encode-memory-limit goes with --route streamed or mixed");
@@ -2204,6 +2237,7 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
             options.set_store_incompressible(opts.store_incompressible);
             options.into()
         });
+        methods.extend(filter_before(&opts.filter));
         writer.set_content_methods(methods);
         match route {
             "solid" => {
@@ -2229,6 +2263,7 @@ fn tree(opts: &Opts) -> Result<Fields, String> {
         ("engine", str("sevenz-turbo")),
         ("route", str(route)),
         ("store", Json::Bool(opts.store || route == "stored")),
+        ("filter", str(filter_name(opts))),
         (
             "store_incompressible",
             Json::Bool(opts.store_incompressible),
@@ -2306,7 +2341,12 @@ fn post_members(opts: &Opts, members: &[Member], out: &Path, mixed: bool) -> Res
         let source = File::open(&member.path).map_err(|e| e.to_string())?;
         blocks.push(
             stream_block(
-                std::sync::Arc::new(chain(options.into())),
+                std::sync::Arc::new(
+                    chain(options.into())
+                        .into_iter()
+                        .chain(filter_before(&opts.filter))
+                        .collect(),
+                ),
                 vec![entry(member)],
                 vec![SourceReader::new(source)],
                 BlockIv::Random,
@@ -2359,7 +2399,7 @@ fn store_members(
 /// The same encode through upstream `sevenz-rust2` 0.22.2, the secondary
 /// reference, for what it can write: LZMA2 at `--level` from the same xz
 /// preset table, solid or not, AES-256 with an encrypted header. It has no
-/// BCJ2 encoder, so `--filter bcj2` is refused.
+/// BCJ2 encoder, and no other filter is set up here, so `--filter` is refused.
 ///
 /// Solid, it is `push_archive_entries` under the same 4 GiB block rule, with
 /// LZMA2's own multi-threaded encoder at the crate's block size when
@@ -2375,8 +2415,8 @@ fn encode_upstream(opts: &Opts) -> Result<Fields, String> {
 
     use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 
-    if opts.filter == "bcj2" {
-        return Err("sevenz-rust2 0.22.2 has no BCJ2 encoder".into());
+    if !opts.filter.is_empty() {
+        return Err("--filter goes with --engine turbo".into());
     }
     let input = opts
         .input
@@ -2942,6 +2982,55 @@ mod tests {
                 "{route}"
             );
             assert_eq!(reader.read_file("noise.bin").unwrap(), noise);
+        }
+    }
+
+    /// Every encode that takes one filter puts it before LZMA2, and the
+    /// members read back.
+    #[test]
+    fn a_filtered_encode_writes_the_filter_and_round_trips() {
+        let scratch = Scratch::new("encode-filter");
+        let input = scratch.0.join("src");
+        std::fs::create_dir_all(&input).unwrap();
+        let code: Vec<u8> = (0u32..60_000)
+            .flat_map(|i| ((i % 977).wrapping_mul(0x0100_0501) ^ 0x9400_00E8).to_le_bytes())
+            .collect();
+        std::fs::write(input.join("code.bin"), &code).unwrap();
+        for filter in ["x86", "arm64", "delta4"] {
+            for (route, threads) in [
+                ("solid", 1),
+                ("non-solid", 1),
+                ("streamed", 4),
+                ("encode", 1),
+                ("encode", 4),
+            ] {
+                let out = scratch.0.join(format!("{filter}-{route}-{threads}.7z"));
+                let mut opts = Opts {
+                    input: Some(input.clone()),
+                    out: Some(out.clone()),
+                    level: 3,
+                    threads,
+                    filter: filter.into(),
+                    ..Opts::default()
+                };
+                if route == "encode" {
+                    encode(&opts).unwrap();
+                } else {
+                    opts.route = route.into();
+                    super::tree(&opts).unwrap();
+                }
+                let mut reader =
+                    sevenz_turbo::ArchiveReader::open(&out, sevenz_turbo::Password::empty())
+                        .unwrap();
+                let coders = reader.archive().block_coders(0);
+                assert_eq!(coders.len(), 2, "{filter} {route}");
+                assert_eq!(
+                    coders[1].encoder_method_id(),
+                    super::filter_before(filter).unwrap().method.id(),
+                    "{filter} {route}"
+                );
+                assert_eq!(reader.read_file("code.bin").unwrap(), code);
+            }
         }
     }
 
