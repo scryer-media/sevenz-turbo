@@ -1489,7 +1489,8 @@ fn a_non_solid_push_stores_what_does_not_compress() {
     .into_iter()
     .map(|(name, bytes, stored)| ((name.to_string(), bytes), stored))
     .unzip();
-    let sizes: [(&str, fn(usize) -> u64, usize); 5] = [
+    type Sized = (&'static str, fn(usize) -> u64, usize);
+    let sizes: [Sized; 5] = [
         ("declared", |len| len as u64, usize::MAX),
         ("declared, short reads", |len| len as u64, 70_001),
         ("undeclared", |_| 0, usize::MAX),
