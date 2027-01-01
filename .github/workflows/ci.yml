@@ -414,6 +414,30 @@ jobs:
           RESULTS: ${{ toJSON(needs) }}
         run: python3 -c 'import json, os; assert all(job["result"] == "success" for job in json.loads(os.environ["RESULTS"]).values()), os.environ["RESULTS"]'
 
+  # fuzz/ is its own workspace, so no lane above builds it. This one keeps the
+  # targets building and runs each once over its fixed inputs: every input
+  # under fuzz/regressions and the header of every committed archive. Running
+  # the fuzzers themselves is the `fuzz` workflow's job.
+  fuzz:
+    name: fuzz
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly-2026-09-01
+      - run: cargo +"$RUST_TOOLCHAIN" fmt --manifest-path fuzz/Cargo.toml --check
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      - run: .github/scripts/fuzz.sh build
+      - run: .github/scripts/fuzz.sh replay
+
   sdk-functional:
     name: sdk-functional-${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
@@ -733,7 +757,7 @@ jobs:
   ci-complete:
     name: ci-complete
     if: always()
-    needs: [hygiene, fmt, clippy, clippy-providers, docs, test, bzip2-conformance, unsafe-complete, sdk-functional, unthreaded, wasm, wasm-portable, msrv, package, check-android]
+    needs: [hygiene, fmt, clippy, clippy-providers, docs, test, bzip2-conformance, unsafe-complete, fuzz, sdk-functional, unthreaded, wasm, wasm-portable, msrv, package, check-android]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     steps:

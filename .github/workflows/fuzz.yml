@@ -1,0 +1,98 @@
+name: fuzz
+
+# Runs the fuzz targets under fuzz/ for a bounded time: briefly on a pull
+# request that touches what they exercise, and for longer every day on main,
+# where the corpus each target grows is minimised and kept for the next run.
+#
+# How long a fuzzer takes to reach an input is not reproducible, so this
+# workflow is not part of the required `ci-complete` gate. The `fuzz` lane of
+# `ci.yml` is: it builds the targets and replays their fixed inputs.
+#
+# A failing run says only which target failed. A failure on a crafted archive
+# is a security report (SECURITY.md) and this log is public, so the input and
+# the trace stay out of it.
+on:
+  pull_request:
+    paths:
+      - src/**
+      - fuzz/**
+      - tests/resources/**
+      - Cargo.toml
+      - Cargo.lock
+      - .github/scripts/fuzz.sh
+      - .github/workflows/fuzz.yml
+  schedule:
+    - cron: '41 9 * * *'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds to fuzz each target
+        default: '1800'
+
+concurrency:
+  group: sevenz-turbo-fuzz-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  plan:
+    name: fuzz-plan
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: List the fuzz targets
+        id: plan
+        run: echo "targets=$(.github/scripts/fuzz.sh targets)" >> "$GITHUB_OUTPUT"
+
+  run:
+    name: fuzz-${{ matrix.target }}
+    needs: plan
+    runs-on: ubuntu-26.04
+    # A pull request's run ends within 15 minutes whatever the fuzzer is doing.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 15 || 90 }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    env:
+      FUZZ_TARGET: ${{ matrix.target }}
+      FUZZ_SECONDS: ${{ inputs.seconds || (github.event_name == 'pull_request' && '120' || '1800') }}
+      FUZZ_WITHHOLD: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1
+        with:
+          toolchain: nightly-2026-09-01
+      - run: cargo install cargo-fuzz --version 0.13.2 --locked
+      # Every run starts from the newest corpus main has saved. Only a run on
+      # main saves one, so a pull request cannot change what later runs start
+      # from.
+      - name: Restore the corpus
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ matrix.target }}-
+      - name: Fuzz
+        run: .github/scripts/fuzz.sh run "$FUZZ_TARGET" "$FUZZ_SECONDS"
+      - name: Minimise the corpus
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        run: .github/scripts/fuzz.sh prune "$FUZZ_TARGET"
+      - name: Save the corpus
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
