@@ -34,9 +34,7 @@ use std::thread::{JoinHandle, ThreadId};
 use crate::archive::EncoderMethod;
 use crate::block::Block;
 use crate::codec::lzma_turbo::MT_MIN_BLOCK_BYTES;
-use crate::decoder::{
-    BufferedInput, DecodeOptions, DecodeRead, INPUT_BUF_SIZE, ReadOnly, add_decoder,
-};
+use crate::decoder::{DecodeOptions, DecodeRead, PackInput, ReadOnly, add_decoder};
 use crate::{Error, Password};
 
 /// Bytes a stage hands on at a time.
@@ -212,7 +210,8 @@ fn offload_plan_with(
     // property. Benchmark that SDK pipeline against our T2, or disable its
     // mixer with -mmtf=off for a serial control. Never relax this guard to fix
     // a mismatched T1 wall-time comparison; see docs/benchmarking.md.
-    if cfg!(target_arch = "wasm32") || threads < 2 || count > 64 {
+    // A lone coder is the top one, which is never given a thread.
+    if cfg!(target_arch = "wasm32") || threads < 2 || !(2..=64).contains(&count) {
         return 0;
     }
     let size = |index: usize| block.get_unpack_size_at_index(index);
@@ -307,10 +306,11 @@ fn plan_pipes(block: &Block, offload: u64) -> usize {
 
 /// Where a coder's input comes from while a chain is being assembled.
 pub(crate) enum Stage<'r> {
-    /// A pack stream, read on the caller's thread.
-    Leaf(Box<dyn Read + 'r>),
-    /// A complete pack stream with its own cursor, safe to move to a worker.
-    OwnedLeaf(Box<dyn Read + Send>),
+    /// A pack stream, read on the caller's thread, and its length.
+    Leaf(Box<dyn Read + 'r>, u64),
+    /// A complete pack stream with its own cursor, safe to move to a worker,
+    /// and its length.
+    OwnedLeaf(Box<dyn Read + Send>, u64),
     /// A coder on the caller's thread.
     Here(Box<dyn DecodeRead + 'r>),
     /// The pipe a coder on a thread of its own writes.
@@ -322,6 +322,13 @@ pub(crate) enum Stage<'r> {
 /// worth starting workers for. A filter reads the coder's output in order, as
 /// the block's reader does when the coder is on top.
 fn parallel_bzip2_coder(block: &Block) -> Option<usize> {
+    if !block
+        .coders
+        .iter()
+        .any(|coder| coder.encoder_method_id() == EncoderMethod::ID_BZIP2)
+    {
+        return None;
+    }
     let mut stream = 0u64;
     let mut first_in = Vec::with_capacity(block.coders.len());
     for coder in &block.coders {
@@ -730,8 +737,8 @@ impl<'r> Pipeline<'r> {
     /// The input for a coder on the caller's thread.
     pub(crate) fn here(&mut self, stage: Stage<'r>) -> Box<dyn Read + 'r> {
         match stage {
-            Stage::Leaf(reader) => reader,
-            Stage::OwnedLeaf(reader) => reader,
+            Stage::Leaf(reader, _) => reader,
+            Stage::OwnedLeaf(reader, _) => reader,
             Stage::Here(reader) => reader,
             Stage::There(pipe) => Box::new(CallerInput {
                 inner: Rc::clone(self.inner()),
@@ -764,16 +771,12 @@ impl<'r> Pipeline<'r> {
         let pipe = match stage {
             // CLockedSequentialInStreamMT::Read feeds SDK coders directly.
             // A complete positional source likewise needs no caller-fed
-            // input pipe. Its 64 KiB buffer fits within the conservative
-            // input-pipe reservation retained by Chain::with_serial_coder.
-            Stage::OwnedLeaf(source) => {
-                return Ok(Box::new(io::BufReader::with_capacity(
-                    INPUT_BUF_SIZE,
-                    source,
-                )));
-            }
+            // input pipe. Its buffer, 64 KiB at most, fits within the
+            // conservative input-pipe reservation retained by
+            // Chain::with_serial_coder.
+            Stage::OwnedLeaf(source, len) => return Ok(Box::new(PackInput::new(source, len))),
             Stage::There(pipe) => pipe,
-            Stage::Leaf(source) => {
+            Stage::Leaf(source, _) => {
                 let pipe = self.new_pipe();
                 self.inner().feeds.borrow_mut().push(Feed {
                     source,
@@ -1117,12 +1120,8 @@ impl<'r> Chain<'r> {
             // pack buffer as the ordinary construction below. Declared
             // lengths and CRCs remain checked by the enclosing readers.
             let stage = match input {
-                Stage::Leaf(source) => Stage::Here(Box::new(BufferedInput(
-                    io::BufReader::with_capacity(INPUT_BUF_SIZE, source),
-                ))),
-                Stage::OwnedLeaf(source) => Stage::Here(Box::new(BufferedInput(
-                    io::BufReader::with_capacity(INPUT_BUF_SIZE, source),
-                ))),
+                Stage::Leaf(source, len) => Stage::Here(Box::new(PackInput::new(source, len))),
+                Stage::OwnedLeaf(source, len) => Stage::Here(Box::new(PackInput::new(source, len))),
                 stage => stage,
             };
             return Ok(match stage {
@@ -1173,13 +1172,11 @@ impl<'r> Chain<'r> {
                 Err(_) => self.offload = 0,
             }
         }
-        // A pack stream read on this thread is buffered, for a coder that
-        // reads it in small pieces: see `INPUT_BUF_SIZE`.
+        // A pack stream read on this thread is buffered where the coder reads
+        // it in small pieces: see `PackInput`.
         let input: Box<dyn Read + 'r> = match input {
-            Stage::Leaf(source) => Box::new(io::BufReader::with_capacity(INPUT_BUF_SIZE, source)),
-            Stage::OwnedLeaf(source) => {
-                Box::new(io::BufReader::with_capacity(INPUT_BUF_SIZE, source))
-            }
+            Stage::Leaf(source, len) => Box::new(PackInput::new(source, len)),
+            Stage::OwnedLeaf(source, len) => Box::new(PackInput::new(source, len)),
             stage => self.pipeline.here(stage),
         };
         let decoder = add_decoder(input, len, coder, password, opts)?;
@@ -1205,7 +1202,7 @@ mod tests {
     fn a_copying_stage_passes_its_input_through() {
         let input = data(10 << 20 | 12345);
         let mut pipeline = Pipeline::default();
-        let leaf = Stage::Leaf(Box::new(io::Cursor::new(input.clone())));
+        let leaf = Stage::Leaf(Box::new(io::Cursor::new(input.clone())), input.len() as u64);
         let stage_input = pipeline.there(leaf).unwrap();
         let stage = pipeline.spawn(stage_input).unwrap();
         let second = pipeline.there(stage).unwrap();
@@ -1279,7 +1276,7 @@ mod tests {
     fn a_reader_dropped_half_way_stops_its_stages() {
         let input = data(8 << 20);
         let mut pipeline = Pipeline::default();
-        let leaf = Stage::Leaf(Box::new(io::Cursor::new(input)));
+        let leaf = Stage::Leaf(Box::new(io::Cursor::new(input)), 8 << 20);
         let stage_input = pipeline.there(leaf).unwrap();
         let stage = pipeline.spawn(stage_input).unwrap();
         let mut reader = pipeline.here(stage);
@@ -1695,7 +1692,7 @@ mod tests {
         let password = Password::empty();
         let mut out = Vec::new();
         let build = || {
-            let lower = chain.add(block, Stage::Leaf(packed), 1, &password, &opts)?;
+            let lower = chain.add(block, Stage::Leaf(packed, u64::MAX), 1, &password, &opts)?;
             let top = chain.add(block, lower, 0, &password, &opts)?;
             Ok::<_, Error>(chain.pipeline.top(top))
         };
@@ -1842,7 +1839,7 @@ mod tests {
     #[test]
     fn a_stage_read_while_it_is_built_fails_and_does_not_hang() {
         let mut pipeline = Pipeline::default();
-        let leaf = Stage::Leaf(Box::new(io::Cursor::new(data(100))));
+        let leaf = Stage::Leaf(Box::new(io::Cursor::new(data(100))), 100);
         let mut input = pipeline.there(leaf).unwrap();
         let error = input.read(&mut [0u8; 8]).unwrap_err();
         assert!(format!("{error:?}").contains("Internal"), "{error:?}");
@@ -2176,9 +2173,10 @@ mod tests {
         let good = 3 * PIPE_CHUNK + 777;
         let mut pipeline = Pipeline::default();
         let input = pipeline
-            .there(Stage::OwnedLeaf(Box::new(WorkerSource(FailsAfter {
-                good,
-            }))))
+            .there(Stage::OwnedLeaf(
+                Box::new(WorkerSource(FailsAfter { good })),
+                u64::MAX,
+            ))
             .unwrap();
         assert!(
             pipeline.inner.is_none(),
@@ -2280,7 +2278,10 @@ mod tests {
     fn dropping_an_owned_pack_pipeline_joins_its_worker() {
         let mut pipeline = Pipeline::default();
         let input = pipeline
-            .there(Stage::OwnedLeaf(Box::new(io::Cursor::new(data(8 << 20)))))
+            .there(Stage::OwnedLeaf(
+                Box::new(io::Cursor::new(data(8 << 20))),
+                8 << 20,
+            ))
             .unwrap();
         let stage = pipeline.spawn(input).unwrap();
         let mut reader = pipeline.here(stage);
@@ -2649,7 +2650,7 @@ mod tests {
     fn dropping_a_fed_chain_part_way_joins_its_stages() {
         for read in [1, PIPE_CHUNK + 5] {
             let mut pipeline = Pipeline::default();
-            let leaf = Stage::Leaf(Box::new(Endless(7)));
+            let leaf = Stage::Leaf(Box::new(Endless(7)), u64::MAX);
             let input = pipeline.there(leaf).unwrap();
             let stage = pipeline.spawn(input).unwrap();
             let input = pipeline.there(stage).unwrap();

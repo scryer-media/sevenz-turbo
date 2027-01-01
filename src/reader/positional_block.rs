@@ -183,7 +183,7 @@ impl PositionalBlockDecoder {
             archive: &self.archive,
             password: &self.password,
             source: &mut cursor,
-            limits: self.limits,
+            limits: std::borrow::Cow::Owned(self.limits),
             on_sub_stream_complete: self
                 .on_sub_stream_complete
                 .as_mut()

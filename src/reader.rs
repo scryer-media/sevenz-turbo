@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     fs::File,
@@ -3381,7 +3382,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             archive: &self.archive,
             password: &self.password,
             source: &mut self.source,
-            limits: self.limits.clone(),
+            limits: Cow::Borrowed(&self.limits),
             on_sub_stream_complete: self
                 .on_sub_stream_complete
                 .as_mut()
@@ -3728,7 +3729,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // coders, so one that fits itself to what the limit leaves sees them.
         let mut chain = Chain::with_serial_coder(block, &mut opts, serial_coder);
         let opts = &opts;
-        let mut stage = Stage::Leaf(Box::new(BoundedReader::new(source, pack_size)));
+        let mut stage = Stage::Leaf(Box::new(BoundedReader::new(source, pack_size)), pack_size);
         for (index, coder) in block.ordered_coder_iter() {
             if coder.num_in_streams() != 1 || coder.num_out_streams() != 1 {
                 return Err(Error::unsupported(
@@ -3767,6 +3768,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// offset: the pack stream at `pack` (its offset and length) when the coder
     /// is the first of the chain, or that stream decrypted when AES alone is
     /// below it. What it reads under anything else is not in the archive.
+    ///
+    /// None for a coder too small to decode in parallel, which reads its input
+    /// through the chain.
     fn lzma2_packed_input(
         block: &Block,
         (offset, len): (u64, u64),
@@ -3777,6 +3781,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let is = |coder: &Coder, method| coder.encoder_method_id() == method;
         let lzma2 = |coder: &&Coder| is(coder, EncoderMethod::ID_LZMA2);
         if block.coders.iter().filter(lzma2).count() != 1 {
+            return None;
+        }
+        let unpacked = crate::pipeline::parallel_lzma2_coder(block)
+            .map(|index| block.get_unpack_size_at_index(index))?;
+        if unpacked <= crate::codec::lzma_turbo::MT_MIN_BLOCK_BYTES {
             return None;
         }
         let mut chain = block.ordered_coder_iter();
@@ -4075,6 +4084,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
             .iter()
             .position(|&i| i == in_stream_index as u64);
         if let Some(index) = index {
+            let (start, end) = sources[index].bounds;
+            let size = end - start;
             if opts.input_complete
                 && opts.threads > 1
                 && !opts.adaptive_lzma2
@@ -4083,13 +4094,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 // Every pack stream gets an independent cursor, including
                 // those consumed inline. Never mix positional worker reads
                 // with the caller's shared seek/read cursor on this graph.
-                let (start, end) = sources[index].bounds;
-                let size = end - start;
                 let mut cursor = ReadAtCursor::new(Arc::clone(positional));
                 cursor.seek(SeekFrom::Start(start))?;
-                return Ok(Stage::OwnedLeaf(Box::new(BoundedReader::new(cursor, size))));
+                return Ok(Stage::OwnedLeaf(
+                    Box::new(BoundedReader::new(cursor, size)),
+                    size,
+                ));
             }
-            return Ok(Stage::Leaf(Box::new(sources[index].clone())));
+            return Ok(Stage::Leaf(Box::new(sources[index].clone()), size));
         }
 
         let bp = block
@@ -4325,7 +4337,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             archive: &self.archive,
             password: &self.password,
             source: &mut self.source,
-            limits: self.limits.clone(),
+            limits: Cow::Borrowed(&self.limits),
             on_sub_stream_complete: self
                 .on_sub_stream_complete
                 .as_mut()
@@ -4820,7 +4832,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     archive: &self.archive,
                     password: &self.password,
                     source: &mut self.source,
-                    limits: self.limits.clone(),
+                    limits: Cow::Borrowed(&self.limits),
                     on_sub_stream_complete: self.on_sub_stream_complete.as_mut().map(|hook| {
                         &mut **hook as &mut (dyn FnMut(SubStreamCompletion) + Send + '_)
                     }),
@@ -5293,7 +5305,8 @@ pub struct BlockDecoder<'a, R: Read + Seek> {
     archive: &'a Archive,
     password: &'a Password,
     source: &'a mut R,
-    limits: ArchiveLimits,
+    /// Borrowed where a reader or a folder worker already holds them.
+    limits: Cow<'a, ArchiveLimits>,
     #[allow(clippy::type_complexity)]
     on_sub_stream_complete: Option<&'a mut (dyn FnMut(SubStreamCompletion) + Send + 'a)>,
 }
@@ -5340,6 +5353,25 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
         password: &'a Password,
         source: &'a mut R,
         limits: ArchiveLimits,
+    ) -> Self {
+        Self::under_limits(
+            thread_count,
+            block_index,
+            archive,
+            password,
+            source,
+            Cow::Owned(limits),
+        )
+    }
+
+    /// [`BlockDecoder::with_limits`], for limits that may be borrowed.
+    fn under_limits(
+        thread_count: u32,
+        block_index: usize,
+        archive: &'a Archive,
+        password: &'a Password,
+        source: &'a mut R,
+        limits: Cow<'a, ArchiveLimits>,
     ) -> Self {
         let thread_count = thread_count.clamp(1, 256);
         Self {
@@ -5477,7 +5509,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
         let splits = if verify_checksums {
             Self::file_boundaries(archive, block_index)?
         } else {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         };
         let opts = DecodeOptions {
             limits: &limits,
@@ -5765,7 +5797,10 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
     /// # Errors
     /// Sizes that sum past `u64::MAX`, which a caller's own [`Archive`] can
     /// hold whatever the parser refuses.
-    fn file_boundaries(archive: &Archive, block_index: usize) -> Result<Vec<u64>, Error> {
+    fn file_boundaries(
+        archive: &Archive,
+        block_index: usize,
+    ) -> Result<Cow<'static, [u64]>, Error> {
         let block = &archive.blocks[block_index];
         // The workers checksum what the LZMA2 coder produces. That is the
         // block's output only when LZMA2 *is* the block's coder: a filter
@@ -5795,7 +5830,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
                         .any(|pair| pair.out_index == index as u64)
             });
         if block.coders.len() != 1 && stored_chain(block).is_none() && !bzip2_output {
-            return Ok(Vec::new());
+            return Ok(Cow::Borrowed(&[]));
         }
         let files = &archive.files[block_file_range(archive, block_index)];
         let mut offsets = Vec::new();
@@ -5815,16 +5850,16 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
         if !wanted {
             // Nothing in this block is checked, so there is nothing to compute
             // and no reason to make the workers do it.
-            return Ok(Vec::new());
+            return Ok(Cow::Borrowed(&[]));
         }
         if offsets.is_empty() {
             // One stream: its range is the whole block, which a worker
             // checksums without being given any interior point. The plan still
             // has to be asked for, and an offset past the end of the stream is
             // how it is asked for with no point inside it.
-            return Ok(vec![u64::MAX]);
+            return Ok(Cow::Borrowed(&[u64::MAX]));
         }
-        Ok(offsets)
+        Ok(Cow::Owned(offsets))
     }
 }
 
@@ -6421,7 +6456,7 @@ impl FolderWorker<'_> {
                 pending.push(completion);
             }
         };
-        let mut decoder = BlockDecoder::with_limits(
+        let mut decoder = BlockDecoder::under_limits(
             // A ceiling below the plan's share narrows this folder's own
             // coder too: one folder at a time, on no more threads than that.
             self.threads.min(self.ceiling.threads()),
@@ -6429,7 +6464,7 @@ impl FolderWorker<'_> {
             self.archive,
             self.password,
             &mut cursor,
-            self.limits.clone(),
+            Cow::Borrowed(&self.limits),
         )
         .with_verify_checksums(self.verify_checksums);
         decoder.on_sub_stream_complete = Some(&mut hook);

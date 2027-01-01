@@ -47,9 +47,9 @@ use crate::{Password, archive::EncoderMethod, block::Coder, error::Error};
 /// BCJ filters a few kilobytes, and straight off a pack stream every one of
 /// those calls is a read system call: a PPMd block of 15 MB took 15 million
 /// of them, and spent as long in the kernel as decoding. 7-Zip's filter
-/// coders read at least this much at a time. A `BufReader` of this size hands
-/// a read at least as large as itself straight through, so a coder that
-/// already reads in large pieces underneath one costs no second copy.
+/// coders read at least this much at a time. [`PackInput`] hands a read at
+/// least this large straight through, so a coder that already reads in large
+/// pieces costs no second copy, and no buffer.
 pub(crate) const INPUT_BUF_SIZE: usize = 64 << 10;
 
 /// Everything a coder needs that is not in the archive: the caller's limits,
@@ -283,37 +283,97 @@ impl<R: Read> Read for ReadOnly<R> {
 
 impl<R: Read> DecodeRead for ReadOnly<R> {}
 
-/// Pushes from the pack buffer already charged by the chain's input estimate.
-/// COPY needs no second output allocation when this is its source.
-pub(crate) struct BufferedInput<R>(pub(crate) std::io::BufReader<R>);
+/// A pack stream as the coder at the bottom of a chain reads it: a read of
+/// [`INPUT_BUF_SIZE`] bytes, or of everything the stream has left, goes
+/// straight into the coder's own buffer, and a smaller one is served from a
+/// buffer of this reader's.
+///
+/// That buffer is allocated by the first read that needs it, and holds no more
+/// than the stream has left then. An LZMA or LZMA2 coder reads
+/// [`INPUT_BUF_SIZE`] at a time and never makes one, which an archive of many
+/// small folders would otherwise pay for once a folder. The memory model
+/// charges every chain the full size all the same.
+pub(crate) struct PackInput<R> {
+    input: R,
+    /// What `input` has still to give.
+    left: u64,
+    buffer: Vec<u8>,
+    /// The bytes of `buffer` read and not yet handed on.
+    start: usize,
+    end: usize,
+}
 
-impl<R: Read> Read for BufferedInput<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+impl<R: Read> PackInput<R> {
+    /// `left` is the length of the pack stream `input` reads, which ends there.
+    pub(crate) fn new(input: R, left: u64) -> Self {
+        Self {
+            input,
+            left,
+            buffer: Vec::new(),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// The most one read of the stream can use.
+    fn piece(&self) -> usize {
+        usize::try_from(self.left).map_or(INPUT_BUF_SIZE, |left| left.min(INPUT_BUF_SIZE))
+    }
+
+    /// Reads into the buffer, which is empty. It stays so at the end of the
+    /// stream, and after an error.
+    fn fill(&mut self) -> std::io::Result<()> {
+        let piece = self.piece();
+        if self.buffer.len() < piece {
+            self.buffer = vec![0; piece];
+        }
+        self.start = 0;
+        self.end = 0;
+        self.end = self.input.read(&mut self.buffer[..piece])?;
+        self.left = self.left.saturating_sub(self.end as u64);
+        Ok(())
     }
 }
 
-impl<R: Read> DecodeRead for BufferedInput<R> {
-    fn push(&mut self, max: usize, sink: &mut dyn FnMut(&[u8])) -> Option<std::io::Result<usize>> {
-        use std::io::BufRead;
+impl<R: Read> Read for PackInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.start == self.end {
+            if buf.len() >= self.piece() {
+                let size = self.input.read(buf)?;
+                self.left = self.left.saturating_sub(size as u64);
+                return Ok(size);
+            }
+            self.fill()?;
+        }
+        let size = buf.len().min(self.end - self.start);
+        buf[..size].copy_from_slice(&self.buffer[self.start..self.start + size]);
+        self.start += size;
+        Ok(size)
+    }
+}
 
+/// Pushes from the buffer the chain's input estimate already charges. COPY
+/// needs no second output allocation when this is its source.
+impl<R: Read> DecodeRead for PackInput<R> {
+    fn push(&mut self, max: usize, sink: &mut dyn FnMut(&[u8])) -> Option<std::io::Result<usize>> {
         if max == 0 {
             return Some(Ok(0));
         }
-        let size = loop {
-            match self.0.fill_buf() {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+        while self.start == self.end {
+            match self.fill() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Some(Err(error)),
-                Ok(bytes) => {
-                    let size = bytes.len().min(max);
-                    if size != 0 {
-                        sink(&bytes[..size]);
-                    }
-                    break size;
-                }
+                Ok(()) => break,
             }
-        };
-        self.0.consume(size);
+        }
+        let size = max.min(self.end - self.start);
+        if size != 0 {
+            sink(&self.buffer[self.start..self.start + size]);
+            self.start += size;
+        }
         Some(Ok(size))
     }
 }
@@ -1280,8 +1340,8 @@ mod budget_tests {
 
 #[cfg(test)]
 mod copy_push_tests {
-    use super::{BufferedInput, CopyReader, DecodeRead, PUSH_BUFFER_BYTES};
-    use std::io::{self, BufReader, Read};
+    use super::{CopyReader, DecodeRead, INPUT_BUF_SIZE, PUSH_BUFFER_BYTES, PackInput};
+    use std::io::{self, Read};
 
     #[test]
     fn buffered_copy_push_uses_the_charged_input_buffer_and_one_cursor() {
@@ -1299,15 +1359,17 @@ mod copy_push_tests {
                 self.bytes.read(bytes)
             }
         }
-        let payload: Vec<_> = (0..173).collect();
-        let mut reader = BufferedInput(BufReader::with_capacity(
-            64,
+        let payload: Vec<u8> = (0..INPUT_BUF_SIZE * 2 + 173)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        let mut reader = PackInput::new(
             Input {
                 bytes: io::Cursor::new(payload.clone()),
                 interrupt: true,
                 destination: 0,
             },
-        ));
+            payload.len() as u64,
+        );
         assert_eq!(
             reader
                 .push(0, &mut |_| panic!("empty push"))
@@ -1315,7 +1377,8 @@ mod copy_push_tests {
                 .unwrap(),
             0
         );
-        assert!(reader.0.get_ref().interrupt);
+        assert!(reader.input.interrupt);
+        assert_eq!(reader.buffer.capacity(), 0);
         let mut actual = Vec::new();
         let mut address = 0;
         assert_eq!(
@@ -1328,13 +1391,13 @@ mod copy_push_tests {
                 .unwrap(),
             13
         );
-        assert_eq!(address, reader.0.get_ref().destination);
+        assert_eq!(address, reader.input.destination);
         let mut middle = [0; 7];
         reader.read_exact(&mut middle).unwrap();
         actual.extend_from_slice(&middle);
         while reader
             .push(usize::MAX, &mut |bytes| {
-                assert!(bytes.len() <= 64);
+                assert!(bytes.len() <= INPUT_BUF_SIZE);
                 actual.extend_from_slice(bytes);
             })
             .unwrap()
@@ -1342,8 +1405,58 @@ mod copy_push_tests {
             != 0
         {}
         assert_eq!(actual, payload);
-        assert_eq!(reader.0.capacity(), 64);
+        assert_eq!(reader.buffer.capacity(), INPUT_BUF_SIZE);
         assert_eq!(reader.read(&mut middle).unwrap(), 0);
+    }
+
+    /// A read as large as the buffer would be, or as what the stream has
+    /// left, allocates nothing, and neither does the one that finds its end.
+    #[test]
+    fn pack_input_allocates_only_for_reads_that_need_a_buffer() {
+        let payload: Vec<u8> = (0..INPUT_BUF_SIZE * 2 + 173)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        let open = |len: usize| PackInput::new(&payload[..len], len as u64);
+
+        // LZMA and LZMA2: the same full buffer every time.
+        for len in [0, 1, 173, INPUT_BUF_SIZE, payload.len()] {
+            let mut reader = open(len);
+            let mut buf = vec![0; INPUT_BUF_SIZE];
+            let mut out = Vec::new();
+            loop {
+                let size = reader.read(&mut buf).unwrap();
+                if size == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..size]);
+            }
+            assert_eq!(out, payload[..len]);
+            assert_eq!(reader.buffer.capacity(), 0);
+        }
+
+        // A small stream read whole, then asked for more in a small piece.
+        let mut reader = open(173);
+        let mut whole = [0; 173];
+        assert_eq!(reader.read(&mut whole).unwrap(), 173);
+        assert_eq!(whole, payload[..173]);
+        assert_eq!(reader.read(&mut whole[..1]).unwrap(), 0);
+        assert_eq!(reader.buffer.capacity(), 0);
+
+        // Small reads share one buffer, no longer than the stream.
+        for (len, most) in [(173, 173), (payload.len(), INPUT_BUF_SIZE)] {
+            let mut reader = open(len);
+            let mut out = Vec::new();
+            let mut piece = [0; 7];
+            loop {
+                let size = reader.read(&mut piece).unwrap();
+                if size == 0 {
+                    break;
+                }
+                out.extend_from_slice(&piece[..size]);
+            }
+            assert_eq!(out, payload[..len]);
+            assert_eq!(reader.buffer.len(), most);
+        }
     }
 
     #[test]
