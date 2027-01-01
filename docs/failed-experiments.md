@@ -212,6 +212,42 @@ The feed rules in `docs/design-rules.md` are what is left of most of these.
   each worker reading its own span: the copy out of the page cache is most of
   its time.
 
+## Folder delivery and extraction
+
+- **Handing decoded pieces to the callback to keep**
+  (`for_each_entries_unordered_owned`, and `take_rest` on an entry), so that a
+  consumer need not copy them. Instructions retired against copying, in the
+  same binary, interleaved on a loaded machine. Unordered at 1, 4 and 8
+  threads: `tree_nonsolid` and `tree_solid` 1.000x, `store_multi` 1.07x, 0.91x
+  and 1.09x, `aes_store_multi` 1.03x, 0.95x and 0.94x. `mt.7z`, unordered and
+  by folder: 0.997x at one thread for 1.09-1.12x the peak memory, 1.000x at
+  four. `mixed` and `mixed_aes` by folder: 1.000x, for 1.34x the peak memory at
+  one thread. The copy is too small a share of the decode, and the folder route
+  holds more. Not shipped; the pieces come from `FolderWorker` in
+  `src/reader.rs`.
+- **Skipping the seek before a BCJ2 pack-stream read when the source is already
+  there.** It would save at most about 16 `lseek` calls per MiB, and would
+  break a caller that shares the file offset through `&File` or `try_clone`:
+  the reader cannot see the offset move. `SharedBoundedReader` in
+  `src/reader.rs` (reasoned, not measured).
+- **A kernel file-to-file copy for stored members.** `std` specialises
+  `io::copy` for it on Linux only, the CRC still needs every byte in user
+  space, and the member would be on disk before its checksum is known.
+  `src/util/decompress.rs` (reasoned, not measured).
+- **Reusing whole 1 MiB pieces across the folders a worker decodes**, instead
+  of allocating and zeroing one for each piece. Instructions retired,
+  interleaved on a loaded machine, at 4 and 8 threads: `store_multi` unordered
+  0.986x and 0.984x, ordered 1.003x and 0.981x; `tree_nonsolid`, `mt.7z` and
+  `aes_store_multi` 1.000x on both walks. A reused piece also hands a
+  caller's `ReadAt` a buffer holding another member's bytes, where a fresh one
+  holds zeros. `FolderWorker::decode` in `src/reader.rs`.
+- **Queueing a small folder's messages in one batch on the unordered walk**, so
+  a worker takes the queue lock once per folder. Instructions retired at 1, 4
+  and 8 threads: `tree_nonsolid` 1.000x, 0.997x and 0.996x, `mixed` 1.000x,
+  0.997x and 0.998x, `store_multi` 0.993x, 0.840x and 0.899x. It pays only for
+  many small stored folders, and a small folder's `Begin` would reach the
+  callback when the folder is done rather than when it starts. `src/ordered.rs`.
+
 ## CRC
 
 - **Checksumming on another thread for pipelined chains.** It would cost a pipe
