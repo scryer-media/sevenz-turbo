@@ -521,6 +521,8 @@ arm, and this crate can add a variant without a breaking release.
   that have ended.
 - Admitting many folders through `PositionalLzma2Folder` counts an archive's
   coders once.
+- The Delta filter no longer corrupts its output when the next coder or the
+  output accepts only part of a write.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.
