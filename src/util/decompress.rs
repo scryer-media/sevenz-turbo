@@ -565,18 +565,27 @@ fn replace_file(
     Ok(dir.open_with(path, &options)?.into_std())
 }
 
+/// Gives `file` the times `entry` has, and leaves alone the ones it does not.
 pub(crate) fn set_extract_times(file: &std::fs::File, entry: &ArchiveEntry) {
+    // A time the archive does not give is zero. Windows refuses a zero time,
+    // and every other time of the same call with it.
+    //
     // The platform's `SystemTime` cannot hold every file time (Windows stops
     // at 2^63); a time it cannot hold is left unset rather than panicking.
+    let given = |time: NtTime| {
+        (time != NtTime::NT_TIME_EPOCH)
+            .then(|| time.checked_system_time())
+            .flatten()
+    };
     let mut file_times = FileTimes::new();
-    if let Some(time) = entry.access_date().checked_system_time() {
+    if let Some(time) = given(entry.access_date()) {
         file_times = file_times.set_accessed(time);
     }
-    if let Some(time) = entry.last_modified_date().checked_system_time() {
+    if let Some(time) = given(entry.last_modified_date()) {
         file_times = file_times.set_modified(time);
     }
     #[cfg(any(windows, target_os = "macos"))]
-    if let Some(time) = entry.creation_date().checked_system_time() {
+    if let Some(time) = given(entry.creation_date()) {
         file_times = file_times.set_created(time);
     }
     let _ = file.set_times(file_times);
@@ -585,6 +594,40 @@ pub(crate) fn set_extract_times(file: &std::fs::File, entry: &ArchiveEntry) {
 #[cfg(test)]
 mod confinement_tests {
     use super::*;
+
+    /// An entry that gives one time sets that one and no other.
+    #[test]
+    fn only_the_times_an_entry_gives_are_set() {
+        let before = NtTime::new(132_000_000_000_000_000);
+        let given = NtTime::new(133_000_000_000_000_000);
+        let [before_time, given_time] =
+            [before, given].map(|time| time.checked_system_time().unwrap());
+        for modified in [true, false] {
+            let file = tempfile::tempfile().unwrap();
+            file.set_times(
+                FileTimes::new()
+                    .set_accessed(before_time)
+                    .set_modified(before_time),
+            )
+            .unwrap();
+            let mut entry = ArchiveEntry::new_file("file");
+            if modified {
+                entry.has_last_modified_date = true;
+                entry.last_modified_date = given;
+            } else {
+                entry.has_access_date = true;
+                entry.access_date = given;
+            }
+            set_extract_times(&file, &entry);
+            let meta = file.metadata().unwrap();
+            let want = if modified {
+                (given_time, before_time)
+            } else {
+                (before_time, given_time)
+            };
+            assert_eq!((meta.modified().unwrap(), meta.accessed().unwrap()), want);
+        }
+    }
 
     #[test]
     fn normal_files_replace_entries_and_nested_directories_work() {

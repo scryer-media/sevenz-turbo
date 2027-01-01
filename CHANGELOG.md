@@ -530,6 +530,9 @@ arm, and this crate can add a variant without a breaking release.
   output accepts only part of a write.
 - `ArchiveReader::extract_to` writes files straight from the decoder's output
   instead of through a small copy buffer.
+- Extraction sets only the file times an entry has. On Windows an entry
+  without a creation or access time lost its modification time too, and
+  elsewhere the missing times were set to 1601.
 - On Unix, `ArchiveReader::extract_to` keeps the last directory open across
   consecutive files in it, and checks before each file that its path still
   names the same directories.
