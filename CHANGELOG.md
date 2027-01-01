@@ -530,6 +530,9 @@ arm, and this crate can add a variant without a breaking release.
 - `stream_block` and `prepare_block` read a one-thread LZMA or LZMA2 block's
   sources straight into the encoder on the calling thread, without an encoder
   thread or staging buffers.
+- On Unix, `ArchiveReader::extract_to` keeps the last directory open across
+  consecutive files in it, and checks before each file that its path still
+  names the same directories.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without
   losing input already read.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
