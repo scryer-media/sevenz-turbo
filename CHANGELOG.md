@@ -582,6 +582,12 @@ arm, and this crate can add a variant without a breaking release.
   remain too.
 - `ArchiveReader::folders_decoded_by_offset` counts the folders those two
   decoded by offset and not in order.
+- The WebAssembly `compress` export works again: it failed with a write error
+  for every archive.
+- The WebAssembly `decompress` exports collect each member in a `Uint8Array`
+  as it is decoded, instead of first in the module's own memory.
+- Writing a folder of less than 512 KiB reads its source through a buffer of
+  about its size instead of 1 MiB.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.

@@ -549,8 +549,9 @@ jobs:
         run: cargo test --doc --no-fail-fast --locked -p wasm-conformance
 
   # The crate with nothing delegated to a host, on every wasm target that runs
-  # a program on its own: WASI 0.1 and 0.2 under wasmtime, Emscripten under
-  # Node. `examples/wasm_portable_check.rs` extracts every .7z fixture and
+  # a program on its own: WASI 0.1 (also with `simd128`, which has name code
+  # of its own) and 0.2 under wasmtime, Emscripten under Node.
+  # `examples/wasm_portable_check.rs` extracts every .7z fixture and
   # writes and reads back an archive with each method, and each target's
   # report must equal the native one byte for byte. The host-delegation
   # harness above stays wasip1-only: its raw `host` imports are a core-module
@@ -632,6 +633,7 @@ jobs:
           }
           build native "" ""
           build wasip1 wasm32-wasip1 ""
+          build wasip1-simd128 wasm32-wasip1 "-C target-feature=+simd128"
           build wasip2 wasm32-wasip2 ""
           # The host filesystem through Node, a heap that grows past the fixed
           # 16 MiB default, and a 1 MiB stack in place of the 64 KiB default.
@@ -661,9 +663,9 @@ jobs:
               echo "::error::wasm lane $lane diverged from the native run"
             fi
           }
-          for lane in wasip1 wasip2; do
+          for lane in wasip1 wasip1-simd128 wasip2; do
             wasmtime run --dir "$fixtures::/fixtures" \
-              "$lanes/$lane/wasm32-$lane/$ex.wasm" /fixtures > "$reports/$lane.txt" || true
+              "$lanes/$lane/wasm32-${lane%-simd128}/$ex.wasm" /fixtures > "$reports/$lane.txt" || true
             compare "$lane"
           done
           node "$lanes/emscripten/wasm32-unknown-emscripten/$ex.js" "$fixtures" \

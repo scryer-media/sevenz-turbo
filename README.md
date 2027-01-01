@@ -353,6 +353,9 @@ RustCrypto, since AWS-LC needs C:
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown --no-default-features --features=default_wasm
 ```
 
+Adding `-C target-feature=+simd128` to `RUSTFLAGS` makes file names faster,
+in a runtime that has WebAssembly SIMD.
+
 With `util`, the module exports `decompress`, and `compress` as well when
 the `compress` feature is on. These `wasm-bindgen` exports, and
 `ArchiveLimits` as a JavaScript class, exist on `wasm32-unknown-unknown`
@@ -368,7 +371,8 @@ cargo build --target wasm32-wasip2 --no-default-features --features=aes256,nativ
 
 CI builds
 [`examples/wasm_portable_check.rs`](examples/wasm_portable_check.rs) with
-that feature set for all three targets, extracts every test archive and
+that feature set for all three targets, and for `wasm32-wasip1` with
+`simd128` too, extracts every test archive and
 writes and reads back one per method, and requires each report to equal the
 native one byte for byte.
 

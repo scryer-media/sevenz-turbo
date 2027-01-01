@@ -515,6 +515,14 @@ beat 0.31.9 in 71 of 72 comparisons and the initial change in 69 of 72.
 Compressed-header creation stayed close across all three builds. These
 figures isolate metadata work and say nothing about file payload throughput.
 
+## WebAssembly small folders
+
+On 2027-01-01, an Apple M5 Max ran `866ce71` and the 0.32.0 changes in Wasmtime
+47.0.3, built with Rust 1.97.1 in release mode for `wasm32-wasip1`. Writing
+4,096 stored files of 1,000 bytes, a folder each, took 32.9 ms before and
+15.7 ms after, where each folder no longer clears a 1 MiB buffer. Both builds
+wrote identical archives; other work was running on the machine.
+
 ## Differential extraction
 
 Throughput is only interesting if the bytes are right. `tests/differential_7zz_tests.rs`
