@@ -211,14 +211,31 @@ callback can hand the name to a Windows host.
   three run under a counting global allocator that fails the run
   if one archive allocates more than 256 MiB — far above what the limits allow
   the archive, low enough that a count believed without a bound trips it long
-  before the machine notices. To run them:
+  before the machine notices. `writer_state` builds a writer's saved state
+  from the bytes and resumes it.
+
+  `.github/scripts/fuzz.sh` runs them, locally and in CI:
 
   ```
-  cargo +nightly fuzz run header -- -max_total_time=600
-  cargo +nightly fuzz run folder_graph -- -max_total_time=600
-  cargo +nightly fuzz run unordered -- -max_total_time=600
-  cargo +nightly fuzz run writer_state -- -max_total_time=600
+  .github/scripts/fuzz.sh replay
+  .github/scripts/fuzz.sh run header 600
   ```
+
+  `replay` runs every target once over its fixed inputs: the files under
+  `fuzz/regressions/<target>/` and, for `header` and `unordered`, the header
+  of every archive under `tests/resources`. The `fuzz` lane of the `ci`
+  workflow builds the targets and replays on every pull request, and is part
+  of the required gate. An input that once failed is added to
+  `fuzz/regressions/<target>/` in the change that fixes it.
+
+  `run` fuzzes one target for a number of seconds. The `fuzz` workflow does
+  that for every target: 120 seconds on a pull request that touches the
+  sources, the targets or the fixtures, and 1800 seconds every day on `main`,
+  where each target's corpus is then minimised and kept for the next run. A
+  failing run there names the target and nothing else, because its log is
+  public. Its output and input are uploaded as the artifact
+  `fuzz-failure-<target>`, encrypted with `age` to a key whose private half
+  the maintainer holds.
 
 - **The differential matrix** (`tests/differential_7zz_tests.rs`) is what says
   the defaults changed nothing: every case is decoded by `7zz` and by this

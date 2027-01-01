@@ -99,11 +99,9 @@ pub fn exercise(bytes: Vec<u8>) {
     use sevenz_turbo::{ArchiveEntry, ArchiveReader, Password};
 
     reset_peak();
-    if let Ok(mut reader) = ArchiveReader::with_limits(
-        std::io::Cursor::new(bytes),
-        Password::empty(),
-        limits(),
-    ) {
+    if let Ok(mut reader) =
+        ArchiveReader::with_limits(std::io::Cursor::new(bytes), Password::empty(), limits())
+    {
         let _ = reader.for_each_entries(&mut |_: &ArchiveEntry, rd: &mut dyn std::io::Read| {
             // Bounded: a run that decodes forever is a hang, and the point of
             // the limits is that it cannot.
