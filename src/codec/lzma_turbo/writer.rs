@@ -8,9 +8,10 @@
 //! feeds, and its output comes back over a second bounded queue that the
 //! writer drains into the inner sink on every write, and while it waits for
 //! room in the first. Memory is bounded by the input queue's depth times the
-//! chunk size and by the output queue's cap (or one finished block), plus
-//! whatever the encoder itself holds (its dictionary, and for block-parallel
-//! LZMA2 one block per thread).
+//! chunk size (or by the buffers a caller lends instead: see
+//! [`LzmaTurboWriter::lend`]) and by the output queue's cap (or one finished
+//! block), plus whatever the encoder itself holds (its dictionary, and for
+//! block-parallel LZMA2 one block per thread).
 //!
 //! Where a thread cannot be started - `wasm32-unknown-unknown` has none - the
 //! adapter drives `lzma-turbo`'s push encoders on the caller's thread instead:
@@ -228,6 +229,14 @@ struct Bridge {
     changed: Condvar,
 }
 
+/// Input on its way to the encoder.
+struct InputChunk {
+    bytes: Vec<u8>,
+    /// The caller's own buffer, given to [`LzmaTurboWriter::lend`]: it goes
+    /// back through [`Queues::returned`] and not among the writer's chunks.
+    lent: bool,
+}
+
 struct OutputChunk {
     bytes: Vec<u8>,
     written: usize,
@@ -239,7 +248,13 @@ struct OutputChunk {
 #[derive(Default)]
 struct Queues {
     /// At most `INPUT_DEPTH` chunks.
-    input: VecDeque<Vec<u8>>,
+    input: VecDeque<InputChunk>,
+    /// Buffers lent to the encoder that it has not read to their end.
+    lent: usize,
+    /// Lent buffers it has read, oldest first, for the caller to fill again.
+    /// Here and not in a channel, so that the writer can wait for one and for
+    /// output.
+    returned: VecDeque<Vec<u8>>,
     /// `finish` has sent the last chunk.
     input_closed: bool,
     /// Held to at most `OUTPUT_CAP` bytes, except that one message larger
@@ -320,6 +335,8 @@ struct ChannelSource {
     /// again.
     spent: Sender<Vec<u8>>,
     pending: Vec<u8>,
+    /// Whether `pending` is a lent buffer.
+    lent: bool,
     pos: usize,
 }
 
@@ -340,7 +357,15 @@ impl SeqInStream for ChannelSource {
                     // until the next read asks for another chunk.
                     let spent = core::mem::take(&mut self.pending);
                     self.pos = 0;
-                    let _ = self.spent.send(spent);
+                    if self.lent {
+                        let mut q = self.bridge.lock();
+                        q.lent -= 1;
+                        q.returned.push_back(spent);
+                        drop(q);
+                        self.bridge.changed.notify_all();
+                    } else {
+                        let _ = self.spent.send(spent);
+                    }
                 }
                 return Ok(n);
             }
@@ -357,7 +382,8 @@ impl SeqInStream for ChannelSource {
             };
             drop(q);
             self.bridge.changed.notify_all();
-            self.pending = chunk;
+            self.pending = chunk.bytes;
+            self.lent = chunk.lent;
             self.pos = 0;
         }
     }
@@ -503,6 +529,7 @@ impl<W: Write> LzmaTurboWriter<W> {
                         bridge: Arc::clone(&theirs),
                         spent: spent_tx,
                         pending: Vec::new(),
+                        lent: false,
                         pos: 0,
                     };
                     let mut sink = ChannelSink {
@@ -568,6 +595,111 @@ impl<W: Write> LzmaTurboWriter<W> {
             bridge.0.changed.notify_all();
             write_out(inner, spare, chunk)?;
         }
+    }
+
+    /// Whether [`Self::lend`] takes buffers: only an encoder on its own thread
+    /// does. One that runs inside `write` has nothing to gain from them.
+    pub(crate) fn lends(&self) -> bool {
+        matches!(self.state, State::Streaming { .. })
+    }
+
+    /// Compresses `bytes` as `write` does, but out of the caller's own buffer
+    /// instead of a copy of it. [`Self::take_back`] returns the buffer.
+    ///
+    /// # Errors
+    ///
+    /// As `write`.
+    pub(crate) fn lend(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if !self.lends() {
+            return self.write_all(&bytes);
+        }
+        self.queue(InputChunk { bytes, lent: true })?;
+        self.drain()
+    }
+
+    /// Waits until the encoder holds at most `most` lent buffers, writing its
+    /// output meanwhile, and returns the first it has read, if there is one.
+    /// A buffer comes back with the length it was lent with.
+    ///
+    /// # Errors
+    ///
+    /// As `write`.
+    pub(crate) fn take_back(&mut self, most: usize) -> io::Result<Option<Vec<u8>>> {
+        let State::Streaming {
+            bridge,
+            spare,
+            worker,
+            ..
+        } = &mut self.state
+        else {
+            return Ok(None);
+        };
+        let inner = self.inner.as_mut().expect("open");
+        loop {
+            let mut q = bridge.0.lock();
+            let out = loop {
+                if q.lent <= most {
+                    return Ok(q.returned.pop_front());
+                }
+                if q.encoder_gone {
+                    drop(q);
+                    return Err(Self::worker_error(worker));
+                }
+                if let Some(out) = take_output(&mut q) {
+                    break out;
+                }
+                q = bridge.0.wait(q);
+            };
+            drop(q);
+            bridge.0.changed.notify_all();
+            write_out(inner, spare, out)?;
+        }
+    }
+
+    /// Queues `chunk` for the encoder thread, writing its output while there
+    /// is no room.
+    fn queue(&mut self, chunk: InputChunk) -> io::Result<()> {
+        let State::Streaming {
+            bridge,
+            worker,
+            spare,
+            ..
+        } = &mut self.state
+        else {
+            unreachable!("only a writer with an encoder thread queues")
+        };
+        let inner = self.inner.as_mut().expect("open");
+        let mut waiting = Some(chunk);
+        while let Some(chunk) = waiting.take() {
+            let mut q = bridge.0.lock();
+            let out = loop {
+                if q.encoder_gone {
+                    drop(q);
+                    return Err(Self::worker_error(worker));
+                }
+                if let Some(out) = take_output(&mut q) {
+                    waiting = Some(chunk);
+                    break Some(out);
+                }
+                if q.input.len() < INPUT_DEPTH {
+                    // Counted as it is queued, so that a buffer that never
+                    // was is not waited for.
+                    q.lent += usize::from(chunk.lent);
+                    q.input.push_back(chunk);
+                    break None;
+                }
+                q = bridge.0.wait(q);
+            };
+            drop(q);
+            bridge.0.changed.notify_all();
+            if let Some(out) = out {
+                write_out(inner, spare, out)?;
+            }
+        }
+        Ok(())
     }
 
     /// The error a worker that has stopped early holds.
@@ -641,17 +773,14 @@ impl<W: Write> Write for LzmaTurboWriter<W> {
             State::Streaming { .. } => {
                 for chunk in buf.chunks(CHUNK) {
                     let State::Streaming {
-                        bridge,
-                        worker,
                         spent,
-                        spare,
                         #[cfg(test)]
                         input_allocs,
+                        ..
                     } = &mut self.state
                     else {
                         unreachable!()
                     };
-                    let inner = self.inner.as_mut().expect("open");
                     let mut buf = spent.try_recv().unwrap_or_else(|_| {
                         #[cfg(test)]
                         {
@@ -663,30 +792,10 @@ impl<W: Write> Write for LzmaTurboWriter<W> {
                     buf.extend_from_slice(chunk);
                     // Prepare the next chunk while the encoder is busy, then
                     // queue it, draining output while waiting for input space.
-                    let mut buf = Some(buf);
-                    while let Some(chunk) = buf.take() {
-                        let mut q = bridge.0.lock();
-                        let out = loop {
-                            if q.encoder_gone {
-                                drop(q);
-                                return Err(Self::worker_error(worker));
-                            }
-                            if let Some(out) = take_output(&mut q) {
-                                buf = Some(chunk);
-                                break Some(out);
-                            }
-                            if q.input.len() < INPUT_DEPTH {
-                                q.input.push_back(chunk);
-                                break None;
-                            }
-                            q = bridge.0.wait(q);
-                        };
-                        drop(q);
-                        bridge.0.changed.notify_all();
-                        if let Some(out) = out {
-                            write_out(inner, spare, out)?;
-                        }
-                    }
+                    self.queue(InputChunk {
+                        bytes: buf,
+                        lent: false,
+                    })?;
                     self.drain()?;
                 }
             }
@@ -1294,6 +1403,99 @@ mod tests {
         assert_eq!(inline.finish().expect("finish"), packed);
     }
 
+    /// Two buffers, lent in turn, carry a whole stream: the encoder reads
+    /// them where they are and gives the same two back, and the bytes are
+    /// those of a stream written into it.
+    #[cfg(not(any(sevenz_turbo_unthreaded, target_family = "wasm")))]
+    #[test]
+    fn lent_buffers_come_back_and_code_the_same_stream() {
+        let len = 1 << 20;
+        let data = sample(9 * len + 777);
+        let coder = Coder::Lzma2 {
+            block_size: 2 << 20,
+            threads: 3,
+        };
+        let mut w = LzmaTurboWriter::new(Vec::new(), &props(), coder).expect("writer");
+        assert!(w.lends());
+        let mut seen = Vec::new();
+        let mut buf = vec![0; len];
+        for piece in data.chunks(len) {
+            if !seen.contains(&buf.as_ptr()) {
+                seen.push(buf.as_ptr());
+            }
+            buf[..piece.len()].copy_from_slice(piece);
+            buf.truncate(piece.len());
+            w.lend(std::mem::take(&mut buf)).expect("lend");
+            buf = match w.take_back(1).expect("take back") {
+                Some(buf) => buf,
+                None => {
+                    assert_eq!(seen.len(), 1, "a third buffer was needed");
+                    vec![0; len]
+                }
+            };
+        }
+        drop(buf);
+        drop(w.take_back(0).expect("all back"));
+        let packed = w.finish().expect("finish");
+
+        let mut written = LzmaTurboWriter::new(Vec::new(), &props(), coder).expect("writer");
+        written.write_all(&data).expect("write");
+        assert_eq!(written.finish().expect("finish"), packed);
+        assert_eq!(decode_lzma2(&packed, data.len()), data);
+    }
+
+    /// A buffer that output failed before it was queued is not lent: the
+    /// writer does not wait for it to come back.
+    #[cfg(not(any(sevenz_turbo_unthreaded, target_family = "wasm")))]
+    #[test]
+    fn a_buffer_that_was_never_queued_is_not_waited_for() {
+        use std::{cell::Cell, io, rc::Rc};
+
+        use super::InputChunk;
+
+        struct FailsOnce(Rc<Cell<bool>>);
+        impl Write for FailsOnce {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0.take() {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let fail = Rc::new(Cell::new(false));
+        let coder = Coder::Lzma2 {
+            block_size: 1 << 18,
+            threads: 2,
+        };
+        let mut w =
+            LzmaTurboWriter::new(FailsOnce(Rc::clone(&fail)), &props(), coder).expect("writer");
+        // Not `lend`, which would write out what is waited for below.
+        w.queue(InputChunk {
+            bytes: sample(1 << 20),
+            lent: true,
+        })
+        .expect("queue");
+        let State::Streaming { bridge, .. } = &w.state else {
+            panic!("no encoder thread");
+        };
+        let mut q = bridge.0.lock();
+        while q.output.is_empty() {
+            assert!(!q.encoder_gone);
+            q = bridge.0.wait(q);
+        }
+        drop(q);
+
+        fail.set(true);
+        let error = w.lend(sample(1 << 20)).expect_err("the output failed");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let back = w.take_back(0).expect("take back").expect("the first");
+        assert_eq!(back.len(), 1 << 20);
+        assert!(w.take_back(0).expect("nothing is lent").is_none());
+    }
+
     #[test]
     fn a_consumed_input_chunk_returns_before_the_next_read() {
         use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -1311,6 +1513,7 @@ mod tests {
             bridge,
             spent,
             pending: vec![1, 2, 3, 4],
+            lent: false,
             pos: 0,
         };
         let mut first = [0; 1];

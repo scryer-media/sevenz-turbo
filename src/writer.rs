@@ -2729,8 +2729,11 @@ impl BlockCoding<'_> {
     /// returns how many bytes went in.
     ///
     /// A one-thread LZMA or LZMA2 coder that meets the data reads it from `r`
-    /// into its own window, on this thread; any other chain is written into.
-    /// The bytes are the same either way.
+    /// into its own window, on this thread; one on threads of its own is lent
+    /// the buffers `r` is read into; any other chain is written into. The
+    /// stream decodes to the same bytes whichever it is. The packed ones can
+    /// differ where reads are short: LZMA2's incompressible skip passes over a
+    /// chunk only if all of it has been read by then.
     fn code<R: Read, O: Write>(&mut self, head: Vec<u8>, r: &mut R, out: O) -> Result<u64> {
         let pulled = match self.methods.last() {
             Some(first) => encoder::FolderCoder::plan(first)?,
@@ -2738,6 +2741,7 @@ impl BlockCoding<'_> {
         };
         match pulled {
             Some(pulled) => self.code_pulled(&pulled, &head, r, out),
+            None if self.lends() => self.code_lent(head, r, out),
             None => self.code_pushed(head, r, out),
         }
     }
@@ -2777,6 +2781,94 @@ impl BlockCoding<'_> {
             ));
         }
         coded.map(|(_, size)| size)
+    }
+
+    /// Whether the coder that meets the data may be lent its input. Not where
+    /// the source buffer is a huge page: two of those would hold more than one
+    /// and the coder's own chunks do.
+    fn lends(&self) -> bool {
+        self.methods.last().is_some_and(|first| {
+            matches!(
+                first.method.id(),
+                EncoderMethod::ID_LZMA | EncoderMethod::ID_LZMA2
+            )
+        }) && !self
+            .methods
+            .iter()
+            .any(|mc| mc.method.id() == EncoderMethod::ID_BCJ2)
+            && !input_buffer::InputBuffer::is_huge(self.folder, self.methods)
+    }
+
+    /// [`Self::code`] by reading `r` into two buffers of [`SOURCE_READ_LEN`]
+    /// that take turns: the coder's thread reads one where it is while this
+    /// thread fills the other. Two hold what one and the four chunks the coder
+    /// would copy it into do, and leave the coder a whole read to work on
+    /// during the next. Each is filled across short reads and from one file of
+    /// the block into the next, so only the last is lent part full.
+    fn code_lent<R: Read, O: Write>(&mut self, head: Vec<u8>, r: &mut R, out: O) -> Result<u64> {
+        let caller = self.caller;
+        let entries = self.entries;
+        let encode = |e| Error::io_msg(e, format!("{caller}: encode:{}", entries_names(entries)));
+        let (first, rest) = self.methods.split_last().expect("a chain has a coder");
+        // `create_writer`, but for the last coder's type.
+        let inner = CountingWriter::new(ArchiveWriter::<std::io::Cursor<Vec<u8>>>::create_writer(
+            rest,
+            out,
+            self.more_sizes,
+            self.bcj2,
+            encoder::Bcj2Sides::Threads,
+        )?);
+        if !rest.is_empty() {
+            self.more_sizes.push(inner.counting());
+        }
+        let mut w = encoder::add_encoder(inner, first)?;
+        let mut size = head.len() as u64;
+        match w.lending() {
+            Some(coder) => coder.lend(head),
+            None => w.write_all(&head),
+        }
+        .map_err(encode)?;
+        let mut buf = vec![0; SOURCE_READ_LEN];
+        loop {
+            let mut filled = 0;
+            while filled < buf.len() {
+                let n = r.read(&mut buf[filled..]).map_err(|e| {
+                    Error::io_msg(
+                        e,
+                        format!("{caller}: read source:{}", entries_names(entries)),
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                filled += n;
+            }
+            size += filled as u64;
+            let ended = filled < buf.len();
+            if let Some(coder) = w.lending() {
+                buf.truncate(filled);
+                coder.lend(buf).map_err(encode)?;
+                if ended {
+                    break;
+                }
+                // The read-ahead comes back as well, of whatever length.
+                buf = match coder.take_back(1).map_err(encode)? {
+                    Some(back) if back.len() == SOURCE_READ_LEN => back,
+                    _ => vec![0; SOURCE_READ_LEN],
+                };
+            } else {
+                w.write_all(&buf[..filled]).map_err(encode)?;
+                if ended {
+                    break;
+                }
+            }
+        }
+        w.flush()
+            .map_err(|e| Error::io_msg(e, format!("{caller}: flush:{}", entries_names(entries))))?;
+        w.write(&[]).map_err(|e| {
+            Error::io_msg(e, format!("{caller}: finish:{}", entries_names(entries)))
+        })?;
+        Ok(size)
     }
 
     /// [`Self::code`] by writing into the chain.
@@ -2919,6 +3011,113 @@ mod block_source_tests {
         (out, sizes, fold_source_crcs(&r))
     }
 
+    /// Reads at most `most` bytes a call, and counts the calls. Not `Send`.
+    struct Pieces<'a> {
+        bytes: &'a [u8],
+        most: usize,
+        reads: Rc<Cell<usize>>,
+    }
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads.set(self.reads.get() + 1);
+            let len = buf.len().min(self.most);
+            self.bytes.read(&mut buf[..len])
+        }
+    }
+
+    /// A block whose threaded coder is lent its sources' buffers is the block
+    /// they make as one source written into it, and reads back, whether they
+    /// fill every read, none, or some, and wherever they end. A buffer is
+    /// filled in as few reads as its sources allow.
+    #[test]
+    fn a_block_is_the_same_lent_or_written_into_its_chain() {
+        let bytes = data((11 << 19) + 77);
+        let split = (5 << 19) + 3;
+        let cut = || Lzma2Options::from_level_mt(3, 4, 1 << 20);
+        #[cfg_attr(not(feature = "aes256"), allow(unused_mut))]
+        let mut chains: Vec<Vec<EncoderConfiguration>> = vec![
+            vec![cut().into()],
+            vec![Lzma2Options::from_level_mt(5, 2, 1 << 20).into()],
+            vec![EncoderMethod::COPY.into(), cut().into()],
+        ];
+        #[cfg(feature = "aes256")]
+        chains.push(vec![
+            crate::encoder_options::AesEncoderOptions::new(Password::new("block")).into(),
+            cut().into(),
+        ]);
+        let whole = [bytes.as_slice()];
+        let halves = [&bytes[..split], &bytes[split..]];
+        // Files that end in the middle of a buffer, and several in one.
+        let many: Vec<&[u8]> = [100_003, 300_000, 2_000_000, 1]
+            .into_iter()
+            .scan(&bytes[..], |rest, len| {
+                let (part, after) = rest.split_at(len);
+                *rest = after;
+                Some(part)
+            })
+            .chain([&bytes[2_400_004..]])
+            .collect();
+        for (chain, methods) in chains.into_iter().enumerate() {
+            let methods = Arc::new(methods);
+            for (parts, most) in [
+                (&whole[..], usize::MAX),
+                (&whole[..], 300_007),
+                (&halves[..], usize::MAX),
+                (&many[..], usize::MAX),
+                (&many[..], 70_001),
+            ] {
+                for declared in [false, true] {
+                    let what = format!(
+                        "chain {chain}, {} parts of {most}, declared {declared}",
+                        parts.len()
+                    );
+                    let (packed, sizes, crc) = pushed(&methods, &whole, declared);
+                    let reads = Rc::new(Cell::new(0));
+                    let sources = parts
+                        .iter()
+                        .map(|bytes| {
+                            SourceReader::new(Pieces {
+                                bytes,
+                                most,
+                                reads: Rc::clone(&reads),
+                            })
+                        })
+                        .collect();
+                    let block = prepare_block_with_iv(
+                        Arc::clone(&methods),
+                        entries(parts, declared),
+                        sources,
+                        IV,
+                    )
+                    .unwrap();
+                    if declared {
+                        // Each buffer may cut one read in two, and each source
+                        // is read once more for its end.
+                        let bound = bytes.len().div_ceil(most.min(SOURCE_READ_LEN))
+                            + bytes.len().div_ceil(SOURCE_READ_LEN)
+                            + 2 * parts.len();
+                        assert!(reads.get() <= bound, "{what}: {} reads", reads.get());
+                    }
+                    assert!(block.compressed == packed, "{what}: packed bytes differ");
+                    assert_eq!(block.compressed_crc, crc32_of(&packed), "{what}");
+                    assert_eq!(block.sizes, sizes, "{what}");
+                    assert_eq!(block.crc, crc, "{what}");
+                    assert_eq!(block.crc, crc32_of(&bytes), "{what}");
+
+                    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+                    writer.push_prepared_block(block).unwrap();
+                    let archive = Cursor::new(writer.finish().unwrap().into_inner());
+                    let mut reader = ArchiveReader::new(archive, Password::new("block")).unwrap();
+                    for (i, part) in parts.iter().enumerate() {
+                        let read = reader.read_file(&format!("member-{i}")).unwrap();
+                        assert!(read == *part, "{what}: member {i}");
+                    }
+                }
+            }
+        }
+    }
+
     /// A block whose coder reads its sources is the block the same coder
     /// makes of them when they are written into it, and reads back.
     #[test]
@@ -3044,18 +3243,23 @@ mod block_source_tests {
             }
         }
         let bytes = data(5 << 19);
-        let error = stream_block(
-            Arc::new(vec![Lzma2Options::from_level(3).into()]),
-            entries(&[bytes.as_slice()], true),
-            vec![SourceReader::new(bytes.as_slice())],
-            IV,
-            Refuses,
-        )
-        .unwrap_err();
-        let Error::Io(source, _) = error else {
-            panic!("not an I/O error: {error}");
-        };
-        assert_eq!(source.kind(), std::io::ErrorKind::StorageFull);
+        for method in [
+            Lzma2Options::from_level(3),
+            Lzma2Options::from_level_mt(3, 2, 1 << 20),
+        ] {
+            let error = stream_block(
+                Arc::new(vec![method.into()]),
+                entries(&[bytes.as_slice()], true),
+                vec![SourceReader::new(bytes.as_slice())],
+                IV,
+                Refuses,
+            )
+            .unwrap_err();
+            let Error::Io(source, _) = error else {
+                panic!("not an I/O error: {error}");
+            };
+            assert_eq!(source.kind(), std::io::ErrorKind::StorageFull);
+        }
     }
 }
 

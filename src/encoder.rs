@@ -71,6 +71,17 @@ pub(crate) enum Encoder<W: Write> {
     Aes(Aes256Sha256Encoder<CountingWriter<W>>),
 }
 
+impl<W: Write> Encoder<W> {
+    /// The coder itself, if it reads its input out of buffers lent to it: see
+    /// [`LzmaTurboWriter::lend`].
+    pub(crate) fn lending(&mut self) -> Option<&mut LzmaTurboWriter<CountingWriter<W>>> {
+        match self {
+            Encoder::Lzma(Some(w)) | Encoder::Lzma2(Some(w)) if w.lends() => Some(w),
+            _ => None,
+        }
+    }
+}
+
 impl<W: Write> Write for Encoder<W> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         // Some encoder need to finish the encoding process. Because of lifetime limitations on

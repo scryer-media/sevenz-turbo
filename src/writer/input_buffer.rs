@@ -35,6 +35,11 @@ pub(super) enum InputBuffer {
 }
 
 impl InputBuffer {
+    /// Whether [`Self::new`] makes a folder's buffer a huge page.
+    pub(super) fn is_huge(size: Option<u64>, methods: &[EncoderConfiguration]) -> bool {
+        cfg!(target_os = "linux") && use_large_buffer(size, methods)
+    }
+
     pub(super) fn new(size: Option<u64>, methods: &[EncoderConfiguration]) -> Self {
         let large = use_large_buffer(size, methods);
         #[cfg(target_os = "linux")]
