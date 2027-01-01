@@ -555,6 +555,10 @@ arm, and this crate can add a variant without a breaking release.
   share of the limit for its runs, and sets it aside before it decodes a run
   on the calling thread. A run larger than the limit is no longer read in
   whole before it is decoded.
+- `ArchiveReader::extract_to` decodes the runs of a single LZMA2 file straight
+  into the file under `memory_limit_bytes` too, on as many workers as the limit
+  holds dictionary windows for. Before, any limit turned this off. An error
+  from this route names the block's packed offset, as the others do.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.

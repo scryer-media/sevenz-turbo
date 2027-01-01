@@ -21,6 +21,7 @@
 //!                        [--password P] [--memory-limit BYTES] [--no-verify]
 //!                        [--digest]
 //! decode-bench op extract A --out DIR [--threads N] [--password P]
+//!                        [--memory-limit BYTES]
 //! decode-bench op extract --unordered [--coded-only]|--folders A --out DIR
 //!                        [--threads N] [--password P] [--memory-limit BYTES]
 //!                        [--no-verify] [--digest]
@@ -321,8 +322,8 @@ fn parse(kind: &str, args: &[String]) -> Opts {
                 continue;
             }
             // An option that would change nothing is refused rather than
-            // ignored; those from `--memory-limit` go with Weaver's walks
-            // only, below.
+            // ignored; those from `--no-verify` go with Weaver's walks only,
+            // below.
             const TAKES: [&str; 10] = [
                 "--archive",
                 "--out",
@@ -414,11 +415,9 @@ fn parse(kind: &str, args: &[String]) -> Opts {
                 "--unordered and --folders do not go with --stream, --adaptive, --ledger or upstream",
             );
         }
-    } else if kind == "extract" && (opts.memory_limit.is_some() || opts.no_verify || opts.digest) {
-        // The reader runs as `ArchiveReader::open` leaves it.
-        usage(
-            "extract takes --memory-limit, --no-verify and --digest with --unordered or --folders only",
-        );
+    } else if kind == "extract" && (opts.no_verify || opts.digest) {
+        // The reader runs as `ArchiveReader::open_with_limits` leaves it.
+        usage("extract takes --no-verify and --digest with --unordered or --folders only");
     }
     if opts.read && (kind != "decode" || opts.walks() || opts.engine == "upstream") {
         usage("--read goes with the ordered decode of --engine turbo");
@@ -990,16 +989,19 @@ fn extract(opts: &Opts) -> Result<Fields, String> {
 
     let threads = opts.threads.max(1);
     let started = Instant::now();
-    let mut reader =
-        sevenz_turbo::ArchiveReader::open(path, fork_password(opts.password.as_deref()))
-            .map_err(|e| e.to_string())?;
+    let mut reader = sevenz_turbo::ArchiveReader::open_with_limits(
+        path,
+        fork_password(opts.password.as_deref()),
+        limits(opts),
+    )
+    .map_err(|e| e.to_string())?;
     let parse = started.elapsed().as_secs_f64();
     reader.set_threads(threads);
     reader.extract_to(out).map_err(|e| e.to_string())?;
 
     let archive = reader.archive();
     let files = || archive.files.iter().filter(|file| !file.is_directory());
-    Ok(vec![
+    let mut fields = vec![
         ("engine", str("sevenz-turbo")),
         ("git_commit", str(env!("DECODE_BENCH_GIT_COMMIT"))),
         ("git_dirty", str(env!("DECODE_BENCH_GIT_DIRTY"))),
@@ -1010,7 +1012,11 @@ fn extract(opts: &Opts) -> Result<Fields, String> {
         ("bytes_out", Json::Int(files().map(|file| file.size).sum())),
         ("parse_seconds", Json::Float(parse)),
         ("verify", Json::Bool(true)),
-    ])
+    ];
+    if let Some(limit) = opts.memory_limit {
+        fields.push(("memory_limit", Json::Int(limit)));
+    }
+    Ok(fields)
 }
 
 /// Refuses an `--out` that is anything but missing or an empty directory.
