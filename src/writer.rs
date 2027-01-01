@@ -1309,12 +1309,28 @@ impl<W: Write + Seek> ArchiveWriter<W> {
         reader: Vec<SourceReader<R>>,
         wrap: for<'a> fn(&'a mut SeqReader<SourceReader<R>>) -> FolderInput<'a>,
     ) -> Result<()> {
+        if copies_sources(&self.content_methods, &reader) {
+            self.push_entries_coded::<false, R>(entries, reader, wrap)
+        } else {
+            self.push_entries_coded::<true, R>(entries, reader, wrap)
+        }
+    }
+
+    /// [`ArchiveWriter::push_entries_input`], with the packed bytes
+    /// checksummed only if `PACK_CRC`: see [`copies_only`].
+    fn push_entries_coded<const PACK_CRC: bool, R: Read>(
+        &mut self,
+        entries: Vec<ArchiveEntry>,
+        reader: Vec<SourceReader<R>>,
+        wrap: for<'a> fn(&'a mut SeqReader<SourceReader<R>>) -> FolderInput<'a>,
+    ) -> Result<()> {
         let mut entries = entries;
         let mut r = SeqReader::new(reader);
         assert_eq!(r.reader_len(), entries.len());
         let iv = self.folder_iv(self.files.len());
         let mut compressed_len = 0;
-        let mut compressed = CompressWrapWriter::new(&mut self.output, &mut compressed_len);
+        let mut compressed =
+            CompressWrapWriter::<_, PACK_CRC>::for_pack(&mut self.output, &mut compressed_len);
         let (head, folder) = folder_size(&entries, &mut r)
             .map_err(|e| Error::io_msg(e, format!("Encode entries:{}", entries_names(&entries))))?;
         let mut out = std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
@@ -1388,7 +1404,7 @@ impl<W: Write + Seek> ArchiveWriter<W> {
             .map_err(|e| Error::io_msg(e, format!("Encode entries:{}", entries_names(&entries))))?;
         drop(out);
         let crc = fold_source_crcs(&r);
-        let compressed_crc = compressed.crc_value();
+        let compressed_crc = compressed.pack_crc(crc);
         let (sub_stream_sizes, sub_stream_crcs) = sub_streams(&mut entries, &r)?;
 
         self.pack_info.add_stream(compressed_len, compressed_crc);
@@ -1857,6 +1873,20 @@ fn sub_streams<R>(
     Ok((sizes, crcs))
 }
 
+/// Whether a folder coded with `methods` packs exactly the bytes it is given:
+/// its chain is one COPY coder and nothing else. Its packed checksum is then
+/// its unpacked one, and the bytes are checksummed once.
+fn copies_only(methods: &[EncoderConfiguration]) -> bool {
+    matches!(methods, [only] if only.method.id() == EncoderMethod::ID_COPY)
+}
+
+/// [`copies_only`] for a folder whose unpacked checksum is folded from its
+/// `sources`. A source read from before it was handed over checksums bytes
+/// the folder never packs, so such a folder keeps its own packed checksum.
+fn copies_sources<R>(methods: &[EncoderConfiguration], sources: &[SourceReader<R>]) -> bool {
+    copies_only(methods) && sources.iter().all(|source| source.read_count_u64() == 0)
+}
+
 /// C: `CFolderInStream::Read` checksums each file once. Preserve our folder
 /// checksum by folding those checksums instead of hashing every byte twice.
 fn fold_source_crcs<R>(readers: &[SourceReader<R>]) -> u32 {
@@ -1981,7 +2011,8 @@ fn encode_pulled<const CHECKSUM: bool, W: Write>(
 }
 
 /// Codes an entry's folder, retaining a pulled coder for the next folder
-/// when possible. Both input and packed CRCs are computed on this worker.
+/// when possible. Both input and packed CRCs are computed on this worker, in
+/// one pass where they are the same (see [`copies_only`]).
 /// Only the threaded non-solid path calls it, which wasm32 does not build.
 #[cfg(not(target_arch = "wasm32"))]
 fn encode_entry<R: Read, O: Write>(
@@ -2057,6 +2088,25 @@ struct SizedFolder {
 fn encode_sized_entry<O: Write>(
     content_methods: &Arc<Vec<EncoderConfiguration>>,
     entry: ArchiveEntry,
+    r: FolderInput<'_>,
+    sized: SizedFolder,
+    output: O,
+    sides: encoder::Bcj2Sides,
+    coder: &mut encoder::FolderCoder,
+) -> Result<EncodedFolder> {
+    let encode = if copies_only(content_methods) {
+        encode_entry_coded::<false, O>
+    } else {
+        encode_entry_coded::<true, O>
+    };
+    encode(content_methods, entry, r, sized, output, sides, coder)
+}
+
+/// [`encode_sized_entry`], with the packed bytes checksummed only if
+/// `PACK_CRC`: see [`copies_only`].
+fn encode_entry_coded<const PACK_CRC: bool, O: Write>(
+    content_methods: &Arc<Vec<EncoderConfiguration>>,
+    entry: ArchiveEntry,
     mut r: FolderInput<'_>,
     sized: SizedFolder,
     output: O,
@@ -2070,7 +2120,7 @@ fn encode_sized_entry<O: Write>(
         iv,
     } = sized;
     let mut compressed_len = 0;
-    let mut compressed = CompressWrapWriter::new(output, &mut compressed_len);
+    let mut compressed = CompressWrapWriter::<_, PACK_CRC>::for_pack(output, &mut compressed_len);
     let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(content_methods.len() - 1);
     let mut out = std::io::BufWriter::with_capacity(output_buffer_len(folder), &mut compressed);
     let methods = folder_methods(content_methods, folder, iv)?;
@@ -2132,8 +2182,7 @@ fn encode_sized_entry<O: Write>(
     out.flush()
         .map_err(|e| Error::io_msg(e, format!("Encode entry:{}", entry.name())))?;
     drop(out);
-    let compressed_crc = compressed.crc_value();
-    drop(compressed);
+    let compressed_crc = compressed.pack_crc(crc);
     Ok(EncodedFolder {
         entry,
         methods,
@@ -2274,7 +2323,8 @@ impl<R: Read> Read for CrcReader<'_, R> {
     }
 }
 
-struct CompressWrapWriter<'a, W> {
+/// Counts what `writer` took and, with `CRC`, checksums it.
+struct CompressWrapWriter<'a, W, const CRC: bool = true> {
     writer: W,
     crc: Crc32,
     bytes_written: &'a mut u64,
@@ -2282,11 +2332,7 @@ struct CompressWrapWriter<'a, W> {
 
 impl<'a, W: Write> CompressWrapWriter<'a, W> {
     pub fn new(writer: W, bytes_written: &'a mut u64) -> Self {
-        Self {
-            writer,
-            crc: Crc32::new(),
-            bytes_written,
-        }
+        Self::for_pack(writer, bytes_written)
     }
 
     pub fn crc_value(&mut self) -> u32 {
@@ -2295,13 +2341,33 @@ impl<'a, W: Write> CompressWrapWriter<'a, W> {
     }
 }
 
-impl<W: Write> Write for CompressWrapWriter<'_, W> {
+impl<'a, W: Write, const CRC: bool> CompressWrapWriter<'a, W, CRC> {
+    fn for_pack(writer: W, bytes_written: &'a mut u64) -> Self {
+        Self {
+            writer,
+            crc: Crc32::new(),
+            bytes_written,
+        }
+    }
+
+    /// The checksum of a whole pack stream: the one taken of it or, without
+    /// `CRC`, the folder's `unpacked` one, which is the same bytes'.
+    fn pack_crc(self, unpacked: u32) -> u32 {
+        if CRC { self.crc.finalize() } else { unpacked }
+    }
+}
+
+impl<W: Write, const CRC: bool> Write for CompressWrapWriter<'_, W, CRC> {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.bytes_written
             .checked_add(buf.len() as u64)
             .ok_or_else(|| std::io::Error::other("7z compressed byte count overflow"))?;
         let len = self.writer.write(buf)?;
-        self.crc.update(&buf[..len]);
+        // Sliced either way: a writer claiming more than it was given panics.
+        let written = &buf[..len];
+        if CRC {
+            self.crc.update(written);
+        }
         *self.bytes_written += len as u64;
         Ok(len)
     }
@@ -2538,6 +2604,25 @@ fn encode_block<R: Read, O: Write>(
     out: O,
     buffered: bool,
 ) -> Result<EncodedBlock> {
+    let encode = if copies_sources(&methods, &reader) {
+        encode_block_coded::<false, R, O>
+    } else {
+        encode_block_coded::<true, R, O>
+    };
+    encode(caller, methods, entries, reader, iv, out, buffered)
+}
+
+/// [`encode_block`], with the packed bytes checksummed only if `PACK_CRC`:
+/// see [`copies_only`].
+fn encode_block_coded<const PACK_CRC: bool, R: Read, O: Write>(
+    caller: &'static str,
+    methods: Arc<Vec<EncoderConfiguration>>,
+    entries: Vec<ArchiveEntry>,
+    reader: Vec<SourceReader<R>>,
+    iv: BlockIv,
+    out: O,
+    buffered: bool,
+) -> Result<EncodedBlock> {
     if methods.is_empty() {
         return Err(Error::invalid_argument(format!(
             "{caller}: `methods` must not be empty"
@@ -2568,7 +2653,7 @@ fn encode_block<R: Read, O: Write>(
     // thread. `push_prepared_block` would otherwise have to make a second pass over the whole
     // buffer on the serialized side, which is the work this function exists to move off it.
     let mut compressed_len = 0;
-    let mut compressed = CompressWrapWriter::new(out, &mut compressed_len);
+    let mut compressed = CompressWrapWriter::<_, PACK_CRC>::for_pack(out, &mut compressed_len);
     let mut coded = BlockCoding {
         caller,
         methods: &methods,
@@ -2588,10 +2673,8 @@ fn encode_block<R: Read, O: Write>(
     } else {
         coded.code(head, &mut r, &mut compressed)?
     };
-    let compressed_crc = compressed.crc_value();
-    drop(compressed);
-
     let crc = fold_source_crcs(&r);
+    let compressed_crc = compressed.pack_crc(crc);
     let (sub_stream_sizes, sub_stream_crcs) = sub_streams(&mut entries, &r)?;
 
     let mut sizes = Vec::with_capacity(more_sizes.len() + 1);
@@ -2719,6 +2802,258 @@ mod solid_crc_tests {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod stored_crc_tests {
+    use std::io::{Cursor, SeekFrom};
+
+    use super::*;
+    use crate::{ArchiveReader, Password, encoder_options::DeltaOptions};
+
+    /// CRC-32 a bit at a time, sharing nothing with the writer's.
+    fn reference_crc(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |crc, byte| {
+            (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
+                (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg())
+            })
+        })
+    }
+
+    /// The most [`ShortWrites`] takes a call, where a test asks for that.
+    const SHORT: usize = 4093;
+
+    /// An output that takes at most `most` bytes a call and `room` in all.
+    struct ShortWrites {
+        inner: Cursor<Vec<u8>>,
+        most: usize,
+        room: usize,
+    }
+
+    impl ShortWrites {
+        fn new(most: usize, room: usize) -> Self {
+            Self {
+                inner: Cursor::new(Vec::new()),
+                most,
+                room,
+            }
+        }
+    }
+
+    impl Write for ShortWrites {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let len = buf.len().min(self.most).min(self.room);
+            if len == 0 && !buf.is_empty() {
+                return Err(std::io::ErrorKind::StorageFull.into());
+            }
+            self.room -= len;
+            self.inner.write(&buf[..len])
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for ShortWrites {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+
+    /// Empty, one byte, no multiple of any buffer, and just over 1 MiB.
+    fn parts() -> Vec<Vec<u8>> {
+        [0, 1, 300_007, (1 << 20) + 1]
+            .into_iter()
+            .map(|len| (0..len).map(|i| ((i * 29) ^ (i >> 7)) as u8 | 1).collect())
+            .collect()
+    }
+
+    fn entries(parts: &[Vec<u8>], known: bool) -> Vec<ArchiveEntry> {
+        let entry = |(i, part): (usize, &Vec<u8>)| {
+            let mut entry = ArchiveEntry::new_file(&format!("member-{i}"));
+            if known {
+                entry.size = part.len() as u64;
+            }
+            entry
+        };
+        parts.iter().enumerate().map(entry).collect()
+    }
+
+    fn sources(parts: &[Vec<u8>]) -> Vec<SourceReader<&[u8]>> {
+        parts.iter().map(|p| SourceReader::new(&p[..])).collect()
+    }
+
+    type Writer = ArchiveWriter<ShortWrites>;
+    type Push = fn(&mut Writer, Vec<ArchiveEntry>, &[Vec<u8>]) -> Result<()>;
+
+    fn non_solid(
+        writer: &mut Writer,
+        entries: Vec<ArchiveEntry>,
+        parts: &[Vec<u8>],
+        threads: u32,
+    ) -> Result<()> {
+        let open = |i: usize, _: &ArchiveEntry| Ok(Some(&parts[i][..]));
+        writer.push_archive_entries_non_solid(entries, open, threads)?;
+        Ok(())
+    }
+
+    /// Each route that codes a folder a file, then each that codes one block.
+    const NON_SOLID: [Push; 4] = [
+        |writer, entries, parts| {
+            for (entry, part) in entries.into_iter().zip(parts) {
+                writer.push_archive_entry(entry, Some(&part[..]))?;
+            }
+            Ok(())
+        },
+        |writer, entries, parts| {
+            for (entry, part) in entries.into_iter().zip(parts) {
+                writer.push_archive_entry_send(entry, Some(&part[..]))?;
+            }
+            Ok(())
+        },
+        |writer, entries, parts| non_solid(writer, entries, parts, 1),
+        |writer, entries, parts| non_solid(writer, entries, parts, 4),
+    ];
+    const SOLID: [Push; 3] = [
+        |writer, entries, parts| {
+            writer.push_archive_entries(entries, sources(parts))?;
+            Ok(())
+        },
+        |writer, entries, parts| {
+            writer.push_archive_entries_send(entries, sources(parts))?;
+            Ok(())
+        },
+        |writer, entries, parts| {
+            let methods = Arc::clone(&writer.content_methods);
+            writer.push_prepared_block(prepare_block(methods, entries, sources(parts))?)?;
+            Ok(())
+        },
+    ];
+
+    fn writer(methods: Vec<EncoderConfiguration>, most: usize, room: usize) -> Writer {
+        let mut writer = ArchiveWriter::new(ShortWrites::new(most, room)).unwrap();
+        writer.set_content_methods(methods);
+        writer
+    }
+
+    /// Checks the members of `bytes`, and that every pack stream's stored
+    /// checksum is that of the bytes stored there. Returns the pack streams.
+    fn check(bytes: &[u8], parts: &[Vec<u8>], password: Password) -> Vec<Vec<u8>> {
+        let mut reader = ArchiveReader::new(Cursor::new(bytes), password).unwrap();
+        for (i, part) in parts.iter().enumerate() {
+            let name = format!("member-{i}");
+            assert_eq!(reader.read_file(&name).unwrap(), *part, "{name}");
+        }
+        let archive = reader.archive();
+        for (file, part) in archive.files.iter().zip(parts) {
+            assert_eq!(file.size, part.len() as u64);
+            assert_eq!(file.crc, u64::from(reference_crc(part)), "{}", file.name);
+        }
+        let mut at = (SIGNATURE_HEADER_SIZE + archive.pack_pos) as usize;
+        let mut streams = Vec::new();
+        for (i, &size) in archive.pack_sizes.iter().enumerate() {
+            let stream = &bytes[at..at + size as usize];
+            let crc = reference_crc(stream);
+            // The writer records a packed checksum of zero as undefined.
+            assert_eq!(archive.pack_crcs_defined.contains(i), crc != 0);
+            if crc != 0 {
+                assert_eq!(archive.pack_crcs[i], u64::from(crc));
+            }
+            streams.push(stream.to_vec());
+            at += size as usize;
+        }
+        streams
+    }
+
+    #[test]
+    fn stored_folders_record_the_checksum_of_what_they_hold() {
+        assert_eq!(reference_crc(b"123456789"), 0xCBF4_3926);
+        let parts = parts();
+        let solid = vec![parts.concat()];
+        for (pushes, expected) in [(&NON_SOLID[..], &parts), (&SOLID[..], &solid)] {
+            for push in pushes {
+                for known in [false, true] {
+                    let mut writer = writer(vec![EncoderMethod::COPY.into()], SHORT, usize::MAX);
+                    push(&mut writer, entries(&parts, known), &parts).unwrap();
+                    let crcs: Vec<u32> = expected.iter().map(|p| reference_crc(p)).collect();
+                    let blocks = &writer.unpack_info.blocks;
+                    let unpacked: Vec<u32> = blocks.iter().map(|b| b.crc).collect();
+                    assert_eq!(unpacked, crcs);
+                    assert_eq!(writer.pack_info.crcs, crcs);
+                    let bytes = writer.finish().unwrap().inner.into_inner();
+                    assert_eq!(&check(&bytes, &parts, Password::empty()), expected);
+                }
+            }
+        }
+    }
+
+    /// A chain with anything beside one COPY coder packs other bytes, and
+    /// their checksum is their own.
+    #[test]
+    fn other_chains_checksum_their_packed_bytes() {
+        let copy = || EncoderConfiguration::from(EncoderMethod::COPY);
+        let delta = || EncoderConfiguration::from(DeltaOptions::from_distance(4));
+        assert!(copies_only(&[copy()]));
+        #[cfg_attr(not(feature = "aes256"), allow(unused_mut))]
+        let mut chains = vec![
+            (vec![copy(), delta()], Password::empty()),
+            (vec![copy(), copy()], Password::empty()),
+            (vec![EncoderMethod::LZMA2.into()], Password::empty()),
+        ];
+        #[cfg(feature = "aes256")]
+        {
+            let password = || Password::new("stored-crc-fixture");
+            let aes = crate::encoder_options::AesEncoderOptions::new(password());
+            let aes = aes.with_num_cycles_power(4);
+            chains.push((vec![aes.clone().into(), copy()], password()));
+            chains.push((vec![aes.into()], password()));
+        }
+        let parts = parts();
+        for (methods, password) in chains {
+            assert!(!copies_only(&methods));
+            for push in NON_SOLID.iter().chain(&SOLID) {
+                let mut writer = writer(methods.clone(), usize::MAX, usize::MAX);
+                push(&mut writer, entries(&parts, true), &parts).unwrap();
+                let bytes = writer.finish().unwrap().inner.into_inner();
+                check(&bytes, &parts, password.clone());
+            }
+        }
+    }
+
+    /// Bytes read from a source before it is pushed are in its checksum and
+    /// not in the folder.
+    #[test]
+    fn a_source_read_before_it_is_pushed_keeps_the_packed_checksum() {
+        let data = b"a few bytes taken early";
+        let mut source = SourceReader::new(&data[..]);
+        source.read_exact(&mut [0; 5]).unwrap();
+        let mut writer = writer(vec![EncoderMethod::COPY.into()], SHORT, usize::MAX);
+        writer
+            .push_archive_entries(vec![ArchiveEntry::new_file("early")], vec![source])
+            .unwrap();
+        assert_eq!(writer.pack_info.crcs, [reference_crc(&data[5..])]);
+        assert_eq!(writer.unpack_info.blocks[0].crc, reference_crc(data));
+    }
+
+    /// An output that fills up returns its error, and the folder is not
+    /// recorded.
+    #[test]
+    fn a_failed_write_records_no_checksum() {
+        let parts = vec![vec![b'x'; 2 << 20]];
+        for push in NON_SOLID.iter().chain(&SOLID) {
+            let mut writer = writer(vec![EncoderMethod::COPY.into()], SHORT, 300_000);
+            let error = push(&mut writer, entries(&parts, true), &parts).unwrap_err();
+            let full = std::io::ErrorKind::StorageFull;
+            assert!(
+                matches!(&error, Error::Io(e, _) if e.kind() == full),
+                "{error:?}"
+            );
+            assert_eq!(writer.pack_info.len(), 0);
+            assert!(writer.unpack_info.blocks.is_empty());
+            assert!(writer.files.is_empty());
         }
     }
 }
