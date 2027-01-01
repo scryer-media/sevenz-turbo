@@ -399,10 +399,13 @@ fn write_entry(
 /// Only the opens are saved, never a check. Before the handles are used each
 /// component of the path is looked up again, without following links, in the
 /// handle above it, and must still be the directory that is held: its device
-/// and inode, which nothing else can take while the handle is open. A
-/// component that is now a link, another directory, a file or missing drops
-/// the handles, and the entry takes [`create_extract_entry`] and its verdict.
-/// So does every entry that is not a file with the same parent, byte for byte.
+/// and inode, which a local file system gives to nothing else while the handle
+/// is open. One that reuses them sooner, as some network and user-space file
+/// systems may, could pass off a directory put in a moved one's place as the
+/// one held. A component that is now a link, another directory, a file or
+/// missing drops the handles, and the entry takes [`create_extract_entry`] and
+/// its verdict. So does every entry that is not a file with the same parent,
+/// byte for byte.
 #[derive(Default)]
 pub(crate) struct LastParent {
     path: PathBuf,

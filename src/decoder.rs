@@ -1459,6 +1459,97 @@ mod copy_push_tests {
         }
     }
 
+    /// Gives one step of `steps` a read: the next bytes of a counting
+    /// stream, at most that many, or an error. After the last, the end.
+    struct Steps {
+        steps: std::vec::IntoIter<Result<usize, io::ErrorKind>>,
+        next: u8,
+    }
+
+    impl Steps {
+        fn new(steps: Vec<Result<usize, io::ErrorKind>>) -> Self {
+            Self {
+                steps: steps.into_iter(),
+                next: 0,
+            }
+        }
+    }
+
+    impl Read for Steps {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let Some(step) = self.steps.next() else {
+                return Ok(0);
+            };
+            let size = step?.min(bytes.len());
+            for byte in &mut bytes[..size] {
+                *byte = self.next;
+                self.next += 1;
+            }
+            Ok(size)
+        }
+    }
+
+    #[test]
+    fn a_small_pack_input_read_passes_an_interruption_up_and_loses_nothing() {
+        let steps = vec![Err(io::ErrorKind::Interrupted), Ok(20)];
+        let mut reader = PackInput::new(Steps::new(steps), 20);
+        let mut piece = [0; 8];
+        let error = reader.read(&mut piece).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(reader.read(&mut piece).unwrap(), 8);
+        let mut out = piece.to_vec();
+        reader.read_to_end(&mut out).unwrap();
+        assert!(out.iter().copied().eq(0..20));
+    }
+
+    #[test]
+    fn pack_input_keeps_the_order_of_short_reads() {
+        // The source gives less than it is asked for every time, to small
+        // reads, to ones that take all that is left, and to pushes.
+        let steps = || Steps::new([10, 3, 1, 40, 2, 30, 14].map(Ok).into());
+        for sizes in [&[7][..], &[100], &[1, 64, 5], &[64, 1]] {
+            for pushed in [false, true] {
+                let mut reader = PackInput::new(steps(), 100);
+                let mut out = Vec::new();
+                for (turn, &size) in sizes.iter().cycle().enumerate() {
+                    let got = if pushed && turn % 2 == 1 {
+                        let sink = &mut |bytes: &[u8]| out.extend_from_slice(bytes);
+                        reader.push(size, sink).unwrap().unwrap()
+                    } else {
+                        let mut piece = vec![0; size];
+                        let got = reader.read(&mut piece).unwrap();
+                        out.extend_from_slice(&piece[..got]);
+                        got
+                    };
+                    assert!(got <= size);
+                    if got == 0 {
+                        break;
+                    }
+                }
+                assert!(out.iter().copied().eq(0..100), "{sizes:?} {pushed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pack_input_error_comes_after_the_buffered_bytes() {
+        let steps = vec![Ok(10), Err(io::ErrorKind::TimedOut), Ok(10)];
+        let mut reader = PackInput::new(Steps::new(steps), 20);
+        let mut piece = [0xff; 6];
+        assert_eq!(reader.read(&mut piece).unwrap(), 6);
+        assert_eq!(piece, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(reader.read(&mut piece).unwrap(), 4);
+        assert_eq!(piece[..4], [6, 7, 8, 9]);
+        let error = reader.read(&mut piece).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // Nothing of the buffer is given twice, and a retry goes on.
+        assert_eq!(reader.read(&mut piece).unwrap(), 6);
+        assert_eq!(piece, [10, 11, 12, 13, 14, 15]);
+        assert_eq!(reader.read(&mut piece).unwrap(), 4);
+        assert_eq!(piece[..4], [16, 17, 18, 19]);
+        assert_eq!(reader.read(&mut piece).unwrap(), 0);
+    }
+
     #[test]
     fn copy_push_allocates_only_the_requested_bounded_buffer() {
         struct Input {

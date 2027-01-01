@@ -1113,6 +1113,8 @@ impl Lzma2Plan {
         control: &Arc<Lzma2Control>,
         splits: &[u64],
     ) -> Self {
+        // `ArchiveReader::lzma2_packed_input` offers no positional input at or
+        // under the same bound: change the two together.
         if (threads <= 1 && !adaptive) || unpacked_len <= MT_MIN_BLOCK_BYTES {
             return Self::SingleThreaded;
         }

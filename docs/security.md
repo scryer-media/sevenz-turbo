@@ -221,6 +221,9 @@ callback can hand the name to a Windows host.
   check writes a small text file where a link was meant; one that does create
   the link **must treat the target as hostile**, because the target is not a
   name this crate can vet — it is decoded bytes, and it can point anywhere.
+- On Unix, `ArchiveReader::extract_to` keeps at most 16 directory handles open
+  between files, however deep the stored names go: one for each component of
+  the last parent directory, and none for a deeper parent.
 
 ## How this is checked
 
@@ -230,7 +233,8 @@ callback can hand the name to a Windows host.
   defaults, that it still opens.
 - **Fuzzing**, in `fuzz/`: `header` runs arbitrary bytes through the whole
   header parser, `folder_graph` places them where the coder graph goes, and
-  `unordered` reads them through `for_each_entries_unordered` over a
+  `unordered` reads them through `for_each_entries_unordered`, and every
+  second folder through `for_each_entries_unordered_in`, over a
   positional source on four threads, so the plan that shares the memory limit
   among side-by-side folders is sized by the fuzzer's numbers. All three wrap
   the input in a container whose signature header describes it truthfully, so
