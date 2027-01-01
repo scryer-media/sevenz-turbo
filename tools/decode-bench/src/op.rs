@@ -17,6 +17,9 @@
 //! decode-bench op encode --input DIR --out FILE [--level L] [--threads N]
 //!                        [--non-solid] [--password P] [--filter bcj2]
 //!                        [--engine turbo|upstream]
+//! decode-bench op tree   --input PATH --out FILE [--route ROUTE] [--level L] [--store]
+//!                        [--threads N] [--password P]
+//!                        ROUTE: solid|non-solid|stored|streamed|mixed|compress
 //! ```
 //!
 //! A decode counts the bytes it drains and does nothing else with them, as
@@ -156,7 +159,7 @@ impl Seek for UpstreamInput {
     }
 }
 
-const USAGE: &str = "usage: decode-bench op version|list|decode|encode [options]";
+const USAGE: &str = "usage: decode-bench op version|list|decode|encode|tree [options]";
 
 #[derive(Default)]
 struct Opts {
@@ -177,6 +180,10 @@ struct Opts {
     non_solid: bool,
     /// The filter an encode puts before LZMA2: "" for none, or "bcj2".
     filter: String,
+    /// The crate helper `op tree` adds the source with; "" for `solid`.
+    route: String,
+    /// `op tree` stores the members instead of coding them.
+    store: bool,
 }
 
 /// Runs one operation and exits.
@@ -199,6 +206,7 @@ pub fn main(args: Vec<String>) -> ! {
             "upstream" => encode_upstream(&opts),
             other => usage(&format!("unknown engine {other}")),
         },
+        "tree" => tree(&opts),
         other => usage(&format!("unknown op {other}")),
     };
     match result {
@@ -281,6 +289,8 @@ fn parse(args: &[String]) -> Opts {
                     .unwrap_or_else(|_| usage("--level takes 0-9"));
             }
             "--non-solid" => opts.non_solid = true,
+            "--route" => opts.route = value(),
+            "--store" => opts.store = true,
             "--filter" => {
                 opts.filter = value();
                 if opts.filter != "bcj2" {
@@ -1167,6 +1177,194 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
     ])
 }
 
+/// Writes an archive of `--input` through the crate's own tree helpers, which
+/// walk the source themselves; `encode` above does its own walk. `--route`
+/// picks `push_source_path` (`solid`, the default),
+/// `push_source_path_non_solid` (`non-solid`) or `compress`, which takes no
+/// coder settings. LZMA2 at `--level` on one thread, or stored with `--store`,
+/// where the walk and the opens are a larger share of the run; AES-256 over
+/// either with `--password`.
+///
+/// `--route stored` is a posting client's route instead: each member, in name
+/// order, goes through `start_stored_entry` and 1 MiB `write_stored` calls.
+/// `--route streamed` and `--route mixed` are the rest of it: see
+/// [`post_members`].
+fn tree(opts: &Opts) -> Result<Fields, String> {
+    use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
+
+    let input = opts
+        .input
+        .as_ref()
+        .unwrap_or_else(|| usage("--input is required"));
+    let out = opts
+        .out
+        .as_ref()
+        .unwrap_or_else(|| usage("--out is required"));
+    let route = match opts.route.as_str() {
+        "" => "solid",
+        route => route,
+    };
+    if route == "compress" {
+        if opts.store || opts.password.is_some() {
+            usage("--route compress takes no --store or --password");
+        }
+        sevenz_turbo::compress_to_path(input, out).map_err(|e| e.to_string())?;
+    } else if route == "streamed" || route == "mixed" {
+        if opts.store {
+            usage("--route streamed and mixed take no --store");
+        }
+        post_members(opts, &source_members(input)?, out, route == "mixed")?;
+    } else {
+        let mut writer = sevenz_turbo::ArchiveWriter::create(out).map_err(|e| e.to_string())?;
+        let mut methods = Vec::new();
+        if let Some(password) = opts.password.as_deref() {
+            methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
+        }
+        methods.push(if opts.store || route == "stored" {
+            sevenz_turbo::EncoderMethod::COPY.into()
+        } else {
+            Lzma2Options::from_level(opts.level).into()
+        });
+        writer.set_content_methods(methods);
+        match route {
+            "solid" => {
+                writer
+                    .push_source_path(input, |_| true)
+                    .map_err(|e| e.to_string())?;
+            }
+            "non-solid" => {
+                writer
+                    .push_source_path_non_solid(input, |_| true)
+                    .map_err(|e| e.to_string())?;
+            }
+            "stored" => {
+                let members = source_members(input)?;
+                store_members(&mut writer, &members.iter().collect::<Vec<_>>())?;
+            }
+            other => usage(&format!("unknown route {other}")),
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    let bytes_out = std::fs::metadata(out).map_err(|e| e.to_string())?.len();
+    Ok(vec![
+        ("engine", str("sevenz-turbo")),
+        ("route", str(route)),
+        ("store", Json::Bool(opts.store || route == "stored")),
+        ("encrypted", Json::Bool(opts.password.is_some())),
+        ("bytes_out", Json::Int(bytes_out)),
+    ])
+}
+
+/// Writes an archive of `members` as a posting client lays one out: the stored
+/// members first, then a block of LZMA2 at `--level` for each of the others,
+/// coded with `stream_block` straight into its place in the file before the
+/// stored members are written. With `mixed` every other member is stored;
+/// without it none is. A member shorter than one LZMA2 block, and every
+/// member at `--threads 1`, is coded on one thread.
+fn post_members(opts: &Opts, members: &[Member], out: &Path, mixed: bool) -> Result<(), String> {
+    use sevenz_turbo::encoder_options::{AesEncoderOptions, EncoderOptions, Lzma2Options};
+    use sevenz_turbo::{
+        ArchiveEntry, ArchiveWriter, BlockIv, EncoderConfiguration, EncoderMethod, SourceReader,
+        stream_block,
+    };
+
+    let entry = |m: &Member| ArchiveEntry::from_metadata(&m.meta, m.name.clone());
+    // One set of AES options, so that one key is derived for the archive.
+    let aes = opts
+        .password
+        .as_deref()
+        .map(|password| AesEncoderOptions::new(sevenz_turbo::Password::from(password)));
+    let chain = |coder: EncoderConfiguration| -> Vec<EncoderConfiguration> {
+        aes.iter().cloned().map(Into::into).chain([coder]).collect()
+    };
+    let (full, empty): (Vec<&Member>, Vec<&Member>) = members.iter().partition(|m| m.size > 0);
+    let (mut stored, mut coded) = (Vec::new(), Vec::new());
+    for (i, member) in full.into_iter().enumerate() {
+        if mixed && i % 2 == 0 {
+            stored.push(member);
+        } else {
+            coded.push(member);
+        }
+    }
+
+    let mut writer = ArchiveWriter::create(out).map_err(|e| e.to_string())?;
+    writer.set_content_methods(chain(EncoderMethod::COPY.into()));
+    writer.set_store_header(true);
+    // The blocks follow the 32-byte start header and the stored members.
+    let mut at = 32;
+    for member in &stored {
+        at += writer
+            .stored_packed_len(member.size)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(out)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+    let single = Lzma2Options::from_level(opts.level);
+    let block = mt_block_size(EncoderOptions::from(single.clone()).get_lzma_dict_size());
+    let mut blocks = Vec::with_capacity(coded.len());
+    for member in coded {
+        let options = if opts.threads <= 1 || member.size < block {
+            single.clone()
+        } else {
+            let threads = member.size.div_ceil(block).min(u64::from(opts.threads)) as u32;
+            Lzma2Options::from_level_mt(opts.level, threads, block)
+        };
+        let source = File::open(&member.path).map_err(|e| e.to_string())?;
+        blocks.push(
+            stream_block(
+                std::sync::Arc::new(chain(options.into())),
+                vec![entry(member)],
+                vec![SourceReader::new(source)],
+                BlockIv::Random,
+                &mut file,
+            )
+            .map_err(|e| e.to_string())?,
+        );
+    }
+    store_members(&mut writer, &stored)?;
+    for block in blocks {
+        writer
+            .push_streamed_block(block)
+            .map_err(|e| e.to_string())?;
+    }
+    for member in empty {
+        writer
+            .push_archive_entry::<&[u8]>(entry(member), None)
+            .map_err(|e| e.to_string())?;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Writes `members` a megabyte at a time through the stored-entry calls.
+fn store_members(
+    writer: &mut sevenz_turbo::ArchiveWriter<File>,
+    members: &[&Member],
+) -> Result<(), String> {
+    let mut chunk = vec![0u8; 1 << 20];
+    for member in members {
+        let entry = sevenz_turbo::ArchiveEntry::from_metadata(&member.meta, member.name.clone());
+        let mut source = File::open(&member.path).map_err(|e| e.to_string())?;
+        writer
+            .start_stored_entry(entry)
+            .map_err(|e| e.to_string())?;
+        loop {
+            let n = source.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_stored(&chunk[..n])
+                .map_err(|e| e.to_string())?;
+        }
+        writer.finish_stored_entry().map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 /// The same encode through upstream `sevenz-rust2` 0.22.2, the secondary
 /// reference, for what it can write: LZMA2 at `--level` from the same xz
 /// preset table, solid or not, AES-256 with an encrypted header. It has no
@@ -1455,6 +1653,50 @@ mod tests {
                 ["alpha/a.bin", "alpha/b.bin", "mid/.nested-dot", "zeta.txt"],
                 "non_solid {non_solid}"
             );
+        }
+    }
+
+    /// The posting client's routes, plain and encrypted, write every member
+    /// and read back to the same bytes.
+    #[test]
+    fn a_posted_tree_round_trips() {
+        let scratch = Scratch::new("tree-posted");
+        let input = scratch.0.join("src");
+        tree(&input);
+        std::fs::write(input.join("empty"), b"").unwrap();
+        for (route, password) in ["stored", "streamed", "mixed"]
+            .into_iter()
+            .flat_map(|route| [(route, None), (route, Some("p"))])
+        {
+            let out = scratch.0.join(format!("{route}-{}.7z", password.is_some()));
+            let opts = Opts {
+                input: Some(input.clone()),
+                out: Some(out.clone()),
+                route: route.into(),
+                level: 3,
+                password: password.map(str::to_string),
+                ..Opts::default()
+            };
+            super::tree(&opts).unwrap();
+            let password =
+                password.map_or_else(sevenz_turbo::Password::empty, sevenz_turbo::Password::from);
+            let mut reader = sevenz_turbo::ArchiveReader::open(&out, password).unwrap();
+            for (name, bytes) in [
+                ("alpha/a.bin", &b"a"[..]),
+                ("alpha/b.bin", b"bb"),
+                ("empty", b""),
+                ("mid/.nested-dot", b"kept"),
+                ("zeta.txt", b"zeta"),
+            ] {
+                let found = reader
+                    .archive()
+                    .files
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .find(|n| n.replace('\\', "/") == name)
+                    .unwrap();
+                assert_eq!(reader.read_file(&found).unwrap(), bytes, "{route} {name}");
+            }
         }
     }
 
