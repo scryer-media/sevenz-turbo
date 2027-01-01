@@ -523,6 +523,12 @@ arm, and this crate can add a variant without a breaking release.
   coders once.
 - The Delta filter no longer corrupts its output when the next coder or the
   output accepts only part of a write.
+- `ArchiveReader::extract_to` writes files straight from the decoder's output
+  instead of through a small copy buffer.
+- Writing a folder whose only coder is COPY checksums its bytes once.
+- `write_stored` encrypts AES entries in place in its output buffer.
+- An interrupted read of a multi-threaded LZMA2 folder is retried without
+  losing input already read.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
   confined extraction, the library's thread scheduling and a private
   temporary directory.
