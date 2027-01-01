@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 
-use crate::util::decompress::{extract_direct_in_root, open_extract_root, safe_join};
+use crate::util::decompress::{LastParent, extract_direct_in_root, open_extract_root, safe_join};
 
 impl<R: Read + Seek> ArchiveReader<R> {
     /// Extracts into a confined directory using this reader's thread count and limits.
@@ -15,6 +15,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// After a checksum failure a member's file can even have its full length
     /// and the wrong contents: the returned error is the only sign of it.
     ///
+    /// On Unix, up to 16 directory handles, one for each component of the
+    /// parent's path, are held open during a run of files in one directory.
+    ///
     /// The initial positional path admits a single data member only. Multiple
     /// members retain ordered creation (including duplicate-name replacement),
     /// and readers with adaptive controls, a live LZMA2 handle, completion
@@ -27,9 +30,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
             self.lzma2.set_block_index(0);
             return plan.extract(&root, &self.archive.files[0], self.thread_count);
         }
+        // The walk calls back on this thread only, in entry order, so the last
+        // directory used needs no lock.
+        let mut last = LastParent::default();
         self.for_each_entries_direct(|entry, reader| {
             let relative = safe_join(Path::new(""), entry.name())?;
-            extract_direct_in_root(&root, entry, reader, &relative)
+            extract_direct_in_root(&root, &mut last, entry, reader, &relative)
         })
     }
 
@@ -154,7 +160,7 @@ mod multirun;
 #[cfg(all(test, feature = "compress", any(unix, windows)))]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::{io::Cursor, path::PathBuf};
 
     fn fixture() -> (ArchiveReader<Cursor<Vec<u8>>>, Vec<u8>) {
         let expected: Vec<_> = (0..(3 << 20) + 17)
@@ -503,6 +509,90 @@ mod tests {
             32 + reader.archive().pack_sizes[0]
         };
         check_interrupted(archive, &members, &[32, second], true);
+    }
+
+    /// `extract_to`, which holds the last parent open, leaves the tree and the
+    /// error that the callback route does, which resolves every path afresh.
+    #[test]
+    fn extract_matches_a_walk_that_holds_no_directory() {
+        use crate::{ArchiveWriter, NtTime};
+
+        fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>, Option<std::time::SystemTime>)> {
+            let mut found = Vec::new();
+            let mut dirs = vec![root.to_path_buf()];
+            while let Some(dir) = dirs.pop() {
+                for item in std::fs::read_dir(dir).unwrap() {
+                    let path = item.unwrap().path();
+                    let name = path.strip_prefix(root).unwrap().to_path_buf();
+                    if path.is_dir() {
+                        found.push((name, None, None));
+                        dirs.push(path);
+                    } else {
+                        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+                        found.push((name, Some(std::fs::read(path).unwrap()), Some(modified)));
+                    }
+                }
+            }
+            found.sort();
+            found
+        }
+
+        // A name ending in `/` is a directory entry. The flag is whether the
+        // extraction succeeds.
+        let cases: [(&[&str], bool); 5] = [
+            (
+                &[
+                    "a/b/c/1", "a/b/c/2", "a/b/c/3", "a/b/4", "a/b/5", "a/b/6", "top", "a/b/c/7",
+                    "a/b/c/8", "a/b/", "a/b/c/9", "a/b/c/10", "e/f/",
+                ],
+                true,
+            ),
+            (&["p/1", "q/1", "p/2", "q/2", "p/3", "q/3"], true),
+            (&["d/1", "d/2", "d/3", "d"], false),
+            (&["d/e/1", "d/e/2", "d/e/3", "d/e", "d/e/4"], false),
+            (&["d", "d/1", "d/2"], false),
+        ];
+        for (names, succeeds) in cases {
+            let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+            for name in names {
+                if let Some(dir) = name.strip_suffix('/') {
+                    writer
+                        .push_archive_entry(ArchiveEntry::new_directory(dir), None::<&[u8]>)
+                        .unwrap();
+                    continue;
+                }
+                let mut entry = ArchiveEntry::new_file(name);
+                entry.has_last_modified_date = true;
+                entry.last_modified_date = NtTime::new(133_000_000_000_000_000);
+                writer
+                    .push_archive_entry(entry, Some(format!("data of {name}").as_bytes()))
+                    .unwrap();
+            }
+            let archive = writer.finish().unwrap().into_inner();
+            for threads in [1, 4] {
+                let mut reader =
+                    ArchiveReader::new(Cursor::new(archive.clone()), Password::empty()).unwrap();
+                reader.set_positional_source(archive.clone());
+                reader.set_input_complete(true);
+                reader.set_threads(threads);
+                let held = tempfile::tempdir().unwrap();
+                let afresh = tempfile::tempdir().unwrap();
+                // The second pass replaces what the first one left.
+                for pass in 0..2 {
+                    let what = format!("{names:?} threads={threads} pass={pass}");
+                    let with = reader.extract_to(held.path()).map_err(|e| format!("{e:?}"));
+                    let without = reader
+                        .for_each_entries(|entry, read| {
+                            let dest = afresh.path().join(entry.name());
+                            crate::default_entry_extract_fn(entry, read, &dest)
+                        })
+                        .map_err(|e| format!("{e:?}"));
+                    assert_eq!(with, without, "{what}");
+                    assert_eq!(with.is_ok(), succeeds, "{what}: {with:?}");
+                    assert_eq!(tree(held.path()), tree(afresh.path()), "{what}");
+                }
+            }
+        }
     }
 
     #[test]

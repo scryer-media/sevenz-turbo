@@ -353,9 +353,8 @@ pub(crate) fn extract_in_root(
     reader: &mut dyn Read,
     relative: &Path,
 ) -> Result<bool, Error> {
-    write_in_root(root, entry, relative, |writer| {
-        std::io::copy(reader, writer)
-    })
+    let file = create_extract_entry(root, entry, relative)?;
+    write_entry(file, entry, |writer| std::io::copy(reader, writer))
 }
 
 /// [`extract_in_root`] for an entry that can write itself: the file is written
@@ -364,24 +363,27 @@ pub(crate) fn extract_in_root(
 /// `std::io::copy` reads into the `BufWriter`'s own 8 KiB and writes the file
 /// that much at a time. Here a piece at least that large goes straight to the
 /// file, and only smaller ones are gathered first.
+///
+/// `last` is one extraction's own, over the one `root`.
 pub(crate) fn extract_direct_in_root(
     root: &cap_std::fs::Dir,
+    last: &mut LastParent,
     entry: &ArchiveEntry,
     reader: &mut dyn crate::EntryRead,
     relative: &Path,
 ) -> Result<bool, Error> {
-    write_in_root(root, entry, relative, |writer| reader.write_rest(writer))
+    let file = last.create_extract_entry(root, entry, relative)?;
+    write_entry(file, entry, |writer| reader.write_rest(writer))
 }
 
-fn write_in_root(
-    root: &cap_std::fs::Dir,
+fn write_entry(
+    file: Option<std::fs::File>,
     entry: &ArchiveEntry,
-    relative: &Path,
     write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::io::Result<u64>,
 ) -> Result<bool, Error> {
     use std::io::{BufWriter, Write};
 
-    let Some(file) = create_extract_entry(root, entry, relative)? else {
+    let Some(file) = file else {
         return Ok(true);
     };
     let mut writer = BufWriter::new(file);
@@ -391,27 +393,138 @@ fn write_in_root(
     Ok(true)
 }
 
+/// The directory the last file was extracted into, held open so that a run of
+/// files in one directory does not resolve its path again for every file.
+///
+/// Only the opens are saved, never a check. Before the handles are used each
+/// component of the path is looked up again, without following links, in the
+/// handle above it, and must still be the directory that is held: its device
+/// and inode, which nothing else can take while the handle is open. A
+/// component that is now a link, another directory, a file or missing drops
+/// the handles, and the entry takes [`create_extract_entry`] and its verdict.
+/// So does every entry that is not a file with the same parent, byte for byte.
+#[derive(Default)]
+pub(crate) struct LastParent {
+    path: PathBuf,
+    /// A handle for each component of `path`, outermost first. Empty until a
+    /// second file in a row names `path`, so that files which alternate
+    /// between directories open none.
+    held: Vec<HeldDir>,
+}
+
+struct HeldDir {
+    dir: cap_std::fs::Dir,
+    id: (u64, u64),
+}
+
+/// The deepest parent held open: a descriptor is kept for each component, and
+/// how many a name has is the archive's to say.
+const MAX_HELD_DIRS: usize = 16;
+
+/// What tells one open directory from every other, where the platform says.
+#[cfg(unix)]
+fn dir_id(meta: &cap_std::fs::Metadata) -> Option<(u64, u64)> {
+    use cap_std::fs::MetadataExt;
+    (meta.is_dir() && meta.ino() != 0).then(|| (meta.dev(), meta.ino()))
+}
+
+#[cfg(not(unix))]
+fn dir_id(_meta: &cap_std::fs::Metadata) -> Option<(u64, u64)> {
+    None
+}
+
+impl LastParent {
+    /// [`create_extract_entry`], through the held parent when it is this
+    /// entry's.
+    fn create_extract_entry(
+        &mut self,
+        root: &cap_std::fs::Dir,
+        entry: &ArchiveEntry,
+        relative: &Path,
+    ) -> Result<Option<std::fs::File>, Error> {
+        let (Some(parent), Some(leaf), false) = (
+            relative.parent().filter(|p| !p.as_os_str().is_empty()),
+            relative.file_name(),
+            entry.is_directory(),
+        ) else {
+            *self = Self::default();
+            return create_extract_entry(root, entry, relative);
+        };
+        let repeated = self.path.as_os_str() == parent.as_os_str();
+        if repeated && let Some(dir) = self.verified(root) {
+            let leaf = Path::new(leaf);
+            refuse_link(dir, leaf)?;
+            return replace_file(dir, entry, leaf).map(Some);
+        }
+        self.held.clear();
+        let file = create_extract_entry(root, entry, relative)?;
+        if repeated {
+            self.held = hold(root, parent);
+        } else {
+            self.path = parent.to_path_buf();
+        }
+        Ok(file)
+    }
+
+    /// The held parent, if every component of its path still names the
+    /// directory held for it.
+    fn verified(&self, root: &cap_std::fs::Dir) -> Option<&cap_std::fs::Dir> {
+        let mut above = root;
+        for (name, held) in self.path.iter().zip(&self.held) {
+            if dir_id(&above.symlink_metadata(name).ok()?) != Some(held.id) {
+                return None;
+            }
+            above = &held.dir;
+        }
+        self.held.last().map(|held| &held.dir)
+    }
+}
+
+/// Opens each component of `parent` in the one above it, or nothing when one
+/// cannot be told apart. A link opened here is never used: its own identity,
+/// which [`LastParent::verified`] looks up, is not its target's.
+fn hold(root: &cap_std::fs::Dir, parent: &Path) -> Vec<HeldDir> {
+    if !cfg!(unix) || parent.iter().count() > MAX_HELD_DIRS {
+        return Vec::new();
+    }
+    let mut held: Vec<HeldDir> = Vec::new();
+    for name in parent {
+        let above = held.last().map_or(root, |held| &held.dir);
+        let opened = above
+            .open_dir(name)
+            .and_then(|dir| Ok((dir_id(&dir.dir_metadata()?), dir)));
+        let Ok((Some(id), dir)) = opened else {
+            return Vec::new();
+        };
+        held.push(HeldDir { dir, id });
+    }
+    held
+}
+
+/// Fails if `path` names a link. Nothing there is not a failure.
+fn refuse_link(dir: &cap_std::fs::Dir, path: &Path) -> Result<(), Error> {
+    match dir.symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            Err(Error::invalid_argument("symbolic link in extraction path"))
+        }
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(crate) fn create_extract_entry(
     root: &cap_std::fs::Dir,
     entry: &ArchiveEntry,
     relative: &Path,
 ) -> Result<Option<std::fs::File>, Error> {
-    use std::io::ErrorKind;
-
     // Reject existing links, including links to locations within the root.
     // This check sets policy; cap-std provides confinement if the tree changes
     // between the check and any later operation.
     let mut prefix = PathBuf::new();
     for part in relative.components() {
         prefix.push(part);
-        match root.symlink_metadata(&prefix) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(Error::invalid_argument("symbolic link in extraction path"));
-            }
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
+        refuse_link(root, &prefix)?;
     }
     if entry.is_directory() {
         root.create_dir_all(relative)?;
@@ -420,11 +533,20 @@ pub(crate) fn create_extract_entry(
     if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty()) {
         root.create_dir_all(parent)?;
     }
+    replace_file(root, entry, relative).map(Some)
+}
+
+/// Creates the file `path` in `dir`, in place of any file already there.
+fn replace_file(
+    dir: &cap_std::fs::Dir,
+    entry: &ArchiveEntry,
+    path: &Path,
+) -> Result<std::fs::File, Error> {
     // Replace the directory entry instead of truncating an existing inode.
     // This also avoids modifying data through a pre-existing hard link.
-    match root.remove_file(relative) {
+    match dir.remove_file(path) {
         Ok(()) => {}
-        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
     let mut options = cap_std::fs::OpenOptions::new();
@@ -437,8 +559,7 @@ pub(crate) fn create_extract_entry(
         // Creation applies the caller's umask. Only regular permission bits are restored.
         options.mode(mode & 0o777);
     }
-    let file = root.open_with(relative, &options)?.into_std();
-    Ok(Some(file))
+    Ok(dir.open_with(path, &options)?.into_std())
 }
 
 pub(crate) fn set_extract_times(file: &std::fs::File, entry: &ArchiveEntry) {
@@ -502,6 +623,149 @@ mod confinement_tests {
         extract_in_root(&root, &entry, &mut &b"data"[..], Path::new("file")).unwrap();
         assert_eq!(std::fs::read(renamed.join("file")).unwrap(), b"data");
         assert!(!original.join("file").exists());
+    }
+
+    /// Extracts `name` through `last`, as `extract_to` does for each entry.
+    #[cfg(unix)]
+    fn put(
+        root: &cap_std::fs::Dir,
+        last: &mut LastParent,
+        name: &str,
+        data: &[u8],
+    ) -> Result<bool, Error> {
+        let entry = ArchiveEntry::new_file(name);
+        extract_direct_in_root(root, last, &entry, &mut &data[..], Path::new(name))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_parent_is_used_for_repeats_and_dropped_for_anything_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = open_extract_root(temp.path()).unwrap();
+        let mut last = LastParent::default();
+        put(&root, &mut last, "a/b/c/1", b"1").unwrap();
+        assert!(last.held.is_empty());
+        put(&root, &mut last, "a/b/c/2", b"2").unwrap();
+        assert_eq!(last.held.len(), 3);
+        assert!(last.verified(&root).is_some());
+        // A hit creates, and replaces without touching the old inode.
+        root.hard_link("a/b/c/1", &root, "linked").unwrap();
+        put(&root, &mut last, "a/b/c/3", b"3").unwrap();
+        put(&root, &mut last, "a/b/c/1", b"new").unwrap();
+        assert_eq!(last.held.len(), 3);
+        assert_eq!(root.read("a/b/c/3").unwrap(), b"3");
+        assert_eq!(root.read("a/b/c/1").unwrap(), b"new");
+        assert_eq!(root.read("linked").unwrap(), b"1");
+        // A link where the file goes is refused on a hit too.
+        root.symlink("3", "a/b/c/leaf").unwrap();
+        let error = put(&root, &mut last, "a/b/c/leaf", b"x").unwrap_err();
+        assert!(error.to_string().contains("symbolic link"), "{error}");
+        assert_eq!(root.read("a/b/c/3").unwrap(), b"3");
+
+        for other in ["a/b/4", "top", "A/b/c/4"] {
+            put(&root, &mut last, "a/b/c/5", b"5").unwrap();
+            put(&root, &mut last, "a/b/c/6", b"6").unwrap();
+            assert_eq!(last.held.len(), 3);
+            put(&root, &mut last, other, b"4").unwrap();
+            assert!(last.held.is_empty(), "{other}");
+        }
+        put(&root, &mut last, "a/b/c/5", b"5").unwrap();
+        put(&root, &mut last, "a/b/c/6", b"6").unwrap();
+        let entry = ArchiveEntry::new_directory("a/b/c");
+        extract_direct_in_root(&root, &mut last, &entry, &mut &[][..], Path::new("a/b/c")).unwrap();
+        assert!(last.held.is_empty());
+
+        // Alternating parents never hold one, nor does one too deep.
+        for _ in 0..3 {
+            put(&root, &mut last, "x/1", b"1").unwrap();
+            assert!(last.held.is_empty());
+            put(&root, &mut last, "y/1", b"1").unwrap();
+            assert!(last.held.is_empty());
+        }
+        let deep = "d/".repeat(MAX_HELD_DIRS + 1);
+        for name in ["1", "2", "3"] {
+            put(&root, &mut last, &format!("{deep}{name}"), b"1").unwrap();
+            assert!(last.held.is_empty());
+        }
+    }
+
+    /// Whatever takes the place of a held directory between two entries, the
+    /// second one comes out as it does with nothing held.
+    #[cfg(unix)]
+    #[test]
+    fn held_parent_is_checked_again_for_every_entry() {
+        for moved in ["a", "a/b", "a/b/c"] {
+            for replacement in ["link", "escaping link", "directory", "file", "nothing"] {
+                let outcome = |hold: bool| {
+                    let temp = tempfile::tempdir().unwrap();
+                    let outside = tempfile::tempdir().unwrap();
+                    let root = open_extract_root(temp.path()).unwrap();
+                    let mut last = LastParent::default();
+                    for name in ["a/b/c/1", "a/b/c/2", "a/b/c/3"] {
+                        put(&root, &mut last, name, b"before").unwrap();
+                    }
+                    assert_eq!(last.held.len(), 3);
+                    // The held directory itself leaves the root.
+                    let away = outside.path().join("away");
+                    std::fs::rename(temp.path().join(moved), &away).unwrap();
+                    match replacement {
+                        "link" => {
+                            root.create_dir_all("other/b/c").unwrap();
+                            let up = "../".repeat(moved.matches('/').count());
+                            root.symlink(format!("{up}other"), moved).unwrap();
+                        }
+                        "escaping link" => {
+                            std::os::unix::fs::symlink(&away, temp.path().join(moved)).unwrap();
+                        }
+                        "directory" => root.create_dir(moved).unwrap(),
+                        "file" => root.write(moved, b"file").unwrap(),
+                        _ => {}
+                    }
+                    if !hold {
+                        last = LastParent::default();
+                    }
+                    let results: Vec<_> = ["a/b/c/4", "a/b/c/5"]
+                        .iter()
+                        .map(|name| {
+                            put(&root, &mut last, name, b"after").map_err(|e| format!("{e:?}"))
+                        })
+                        .collect();
+                    let rest = Path::new("a/b/c").strip_prefix(moved).unwrap();
+                    for name in ["4", "5"] {
+                        assert!(
+                            !away.join(rest).join(name).exists(),
+                            "{moved} {replacement}"
+                        );
+                    }
+                    let written = ["a/b/c/4", "a/b/c/5"].map(|name| root.read(name).ok());
+                    (results, written)
+                };
+                let held = outcome(true);
+                assert_eq!(held, outcome(false), "{moved} {replacement}");
+                let refused = replacement != "directory" && replacement != "nothing";
+                assert!(
+                    held.0.iter().all(|result| result.is_err() == refused),
+                    "{moved} {replacement}: {held:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_parent_is_refused_for_every_sibling() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = open_extract_root(temp.path()).unwrap();
+        root.create_dir("real").unwrap();
+        root.symlink("real", "link").unwrap();
+        let mut last = LastParent::default();
+        for name in ["link/1", "link/2", "link/3"] {
+            let error = put(&root, &mut last, name, b"x").unwrap_err();
+            assert!(error.to_string().contains("symbolic link"), "{error}");
+            assert!(last.held.is_empty());
+        }
+        assert_eq!(root.entries().unwrap().count(), 2);
+        assert_eq!(root.read_dir("real").unwrap().count(), 0);
     }
 
     #[test]
