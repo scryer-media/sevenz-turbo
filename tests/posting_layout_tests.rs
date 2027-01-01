@@ -1242,3 +1242,103 @@ fn a_predicted_length_past_any_file_is_refused() {
         "expected a refusal, got {error:?}"
     );
 }
+
+/// Blocks coded with `set_store_incompressible`: the file that does not
+/// compress is stored, the others are coded, and the archive reads back here
+/// and passes `7zz t`, plain and encrypted.
+#[test]
+fn a_mixed_archive_that_stores_what_does_not_compress_reads_back() {
+    // A later stretch that would compress is stored with the start.
+    let mut turns = random_bytes(1_100_000, 93);
+    turns.extend(text_bytes(300_000, 94));
+    let members = [
+        ("Movie.mkv", random_bytes(3_000_001, 90), true),
+        ("Movie.srt", text_bytes(400_000, 91), false),
+        // Whole AES blocks, so that the chunk headers show in the packed size.
+        ("tiny.bin", random_bytes(512, 92), false),
+        ("turns.bin", turns, true),
+    ];
+    let expected: Vec<(String, Vec<u8>)> = members
+        .iter()
+        .map(|(name, bytes, _)| (name.to_string(), bytes.clone()))
+        .collect();
+    for aes in [false, cfg!(feature = "aes256")] {
+        for threads in [1, 3] {
+            let mut options = Lzma2Options::from_level_mt(1, threads, 1 << 20);
+            options.set_store_incompressible(true);
+            let mut methods = methods(None, aes);
+            *methods.last_mut().unwrap() = options.into();
+            let methods = Arc::new(methods);
+
+            let output = Shared::default();
+            let mut writer = ArchiveWriter::new(output.clone()).unwrap();
+            configure(&mut writer, aes, false);
+            let mut at = 32;
+            for (index, (name, bytes, stored)) in members.iter().enumerate() {
+                let mut packed = Vec::new();
+                let block = stream_block(
+                    Arc::clone(&methods),
+                    vec![entry_for(name, bytes.len() as u64, false, 0)],
+                    vec![SourceReader::new(bytes.as_slice())],
+                    BlockIv::Seeded {
+                        seed: SEED,
+                        index: index as u64,
+                    },
+                    &mut packed,
+                )
+                .unwrap();
+                let whole = if aes {
+                    bytes.len().next_multiple_of(16)
+                } else {
+                    bytes.len()
+                };
+                // LZMA2 adds its chunk headers to what it stores itself.
+                assert_eq!(packed.len() == whole, *stored, "{name}, aes {aes}");
+                output.put(at, &packed);
+                at += packed.len() as u64;
+                writer.push_streamed_block(block).unwrap();
+            }
+            writer.finish().unwrap();
+            let label = format!("store-incompressible-{aes}-{threads}");
+            assert_reads(&output.bytes(), &expected, aes, &label);
+            seven_zz_tests(&output.bytes(), aes, &label);
+        }
+    }
+}
+
+/// A file stored by `set_store_incompressible` makes the archive that
+/// `write_stored` makes of it, byte for byte.
+#[test]
+fn a_file_stored_for_its_sample_is_a_stored_entry() {
+    let bytes = random_bytes(1_234_567, 95);
+    for aes in [false, cfg!(feature = "aes256")] {
+        let entry = || entry_for("Movie.mkv", bytes.len() as u64, true, 0);
+        let mut stored = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        configure(&mut stored, aes, false);
+        stored.start_stored_entry(entry()).unwrap();
+        stored.write_stored(&bytes).unwrap();
+        stored.finish_stored_entry().unwrap();
+
+        let mut options = Lzma2Options::from_level(3);
+        options.set_store_incompressible(true);
+        let mut methods = methods(None, aes);
+        *methods.last_mut().unwrap() = options.into();
+        let block = prepare_block_with_iv(
+            Arc::new(methods),
+            vec![entry()],
+            vec![SourceReader::new(bytes.as_slice())],
+            BlockIv::Seeded {
+                seed: SEED,
+                index: 0,
+            },
+        )
+        .unwrap();
+        let mut sampled = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        configure(&mut sampled, aes, false);
+        sampled.push_prepared_block(block).unwrap();
+        assert!(
+            sampled.finish().unwrap().into_inner() == stored.finish().unwrap().into_inner(),
+            "aes {aes}"
+        );
+    }
+}

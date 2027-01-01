@@ -8,6 +8,7 @@ mod lazy_file_reader;
 mod pack_info;
 mod seq_reader;
 mod source_reader;
+mod store_sample;
 mod stored_entry;
 #[cfg(test)]
 mod stored_header_tests;
@@ -15,7 +16,7 @@ mod unpack_info;
 
 use std::{
     cell::Cell,
-    io::{Read, Seek, Write},
+    io::{Cursor, Read, Seek, Write},
     rc::Rc,
     sync::Arc,
 };
@@ -1884,7 +1885,12 @@ fn copies_only(methods: &[EncoderConfiguration]) -> bool {
 /// `sources`. A source read from before it was handed over checksums bytes
 /// the folder never packs, so such a folder keeps its own packed checksum.
 fn copies_sources<R>(methods: &[EncoderConfiguration], sources: &[SourceReader<R>]) -> bool {
-    copies_only(methods) && sources.iter().all(|source| source.read_count_u64() == 0)
+    copies_only(methods) && sources_unread(sources)
+}
+
+/// Whether nothing was read from `sources` before they were handed over.
+fn sources_unread<R>(sources: &[SourceReader<R>]) -> bool {
+    sources.iter().all(|source| source.read_count_u64() == 0)
 }
 
 /// C: `CFolderInStream::Read` checksums each file once. Preserve our folder
@@ -2604,32 +2610,12 @@ fn encode_block<R: Read, O: Write>(
     out: O,
     buffered: bool,
 ) -> Result<EncodedBlock> {
-    let encode = if copies_sources(&methods, &reader) {
-        encode_block_coded::<false, R, O>
-    } else {
-        encode_block_coded::<true, R, O>
-    };
-    encode(caller, methods, entries, reader, iv, out, buffered)
-}
-
-/// [`encode_block`], with the packed bytes checksummed only if `PACK_CRC`:
-/// see [`copies_only`].
-fn encode_block_coded<const PACK_CRC: bool, R: Read, O: Write>(
-    caller: &'static str,
-    methods: Arc<Vec<EncoderConfiguration>>,
-    entries: Vec<ArchiveEntry>,
-    reader: Vec<SourceReader<R>>,
-    iv: BlockIv,
-    out: O,
-    buffered: bool,
-) -> Result<EncodedBlock> {
     if methods.is_empty() {
         return Err(Error::invalid_argument(format!(
             "{caller}: `methods` must not be empty"
         )));
     }
 
-    let mut entries = entries;
     let mut r = SeqReader::new(reader);
     if r.reader_len() != entries.len() {
         return Err(Error::invalid_argument(format!(
@@ -2639,13 +2625,94 @@ fn encode_block_coded<const PACK_CRC: bool, R: Read, O: Write>(
         )));
     }
 
-    let (head, folder) = folder_size(&entries, &mut r).map_err(|e| {
+    // Asked before anything is read here.
+    let unread = sources_unread(&r);
+    let read_error = |e| {
         Error::io_msg(
             e,
             format!("{caller}: read source:{}", entries_names(&entries)),
         )
-    })?;
-    let methods = folder_methods(&methods, folder, iv.folder_iv())?;
+    };
+    let (mut head, folder) = folder_size(&entries, &mut r).map_err(read_error)?;
+    let mut methods = methods;
+    if let Some(stored) = stored_chain(&methods, &entries) {
+        // A file of undeclared size has been read ahead already, as far. A
+        // declared size is not gone by: the file may have changed since.
+        if head.is_empty() {
+            head = store_sample::read_sample(&mut r, folder).map_err(read_error)?;
+        }
+        if store_sample::looks_incompressible(&head) {
+            methods = Arc::new(stored);
+        }
+    }
+    let block = OpenBlock {
+        methods: folder_methods(&methods, folder, iv.folder_iv())?,
+        entries,
+        sources: r,
+        head,
+        folder,
+    };
+    if unread && copies_only(&block.methods) {
+        encode_open_block::<false, R, O>(caller, block, out, buffered)
+    } else {
+        encode_open_block::<true, R, O>(caller, block, out, buffered)
+    }
+}
+
+/// The chain that stores what `methods` would code, if they ask for that (see
+/// [`Lzma2Options::set_store_incompressible`]) and the block may be stored on
+/// the strength of its start: it holds one file with data, which LZMA2 meets
+/// as it is, and nothing but AES comes after.
+///
+/// [`Lzma2Options::set_store_incompressible`]: crate::encoder_options::Lzma2Options::set_store_incompressible
+fn stored_chain(
+    methods: &[EncoderConfiguration],
+    entries: &[ArchiveEntry],
+) -> Option<Vec<EncoderConfiguration>> {
+    let (first, rest) = methods.split_last()?;
+    let asked = first.method.id() == EncoderMethod::ID_LZMA2
+        && matches!(
+            &first.options,
+            Some(crate::encoder_options::EncoderOptions::Lzma2(options))
+                if options.store_incompressible
+        );
+    let one_file = entries.iter().filter(|entry| entry.has_stream).count() == 1;
+    let only_aes = rest
+        .iter()
+        .all(|mc| mc.method.id() == EncoderMethod::ID_AES256_SHA256);
+    (asked && one_file && only_aes).then(|| {
+        rest.iter()
+            .cloned()
+            .chain([EncoderMethod::COPY.into()])
+            .collect()
+    })
+}
+
+/// A block about to be coded: its chain, sized for it and with its IV, and
+/// its sources, of which `head` has been read.
+struct OpenBlock<R> {
+    methods: Arc<Vec<EncoderConfiguration>>,
+    entries: Vec<ArchiveEntry>,
+    sources: SeqReader<SourceReader<R>>,
+    head: Vec<u8>,
+    folder: Option<u64>,
+}
+
+/// The rest of [`encode_block`], with the packed bytes checksummed only if
+/// `PACK_CRC`: see [`copies_only`].
+fn encode_open_block<const PACK_CRC: bool, R: Read, O: Write>(
+    caller: &'static str,
+    block: OpenBlock<R>,
+    out: O,
+    buffered: bool,
+) -> Result<EncodedBlock> {
+    let OpenBlock {
+        methods,
+        mut entries,
+        sources: mut r,
+        head,
+        folder,
+    } = block;
     let mut more_sizes: Vec<Rc<Cell<u64>>> = Vec::with_capacity(methods.len() - 1);
     let mut bcj2 = None;
 
@@ -2709,13 +2776,23 @@ struct BlockCoding<'a> {
 /// so a source that checks for cancellation as it is read still does so as
 /// often. A failed read is kept, to be returned as the source's own error,
 /// and hidden from the coder, which would retry an `Interrupted` one.
+///
+/// What was read ahead of the coder comes first, and is freed once it is read.
 struct BlockSource<'a, R> {
+    head: Cursor<Vec<u8>>,
     inner: &'a mut R,
     error: Option<std::io::Error>,
 }
 
 impl<R: Read> Read for BlockSource<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if !self.head.get_ref().is_empty() {
+            let n = self.head.read(buf)?;
+            if self.head.position() == self.head.get_ref().len() as u64 {
+                self.head = Cursor::default();
+            }
+            return Ok(n);
+        }
         let len = buf.len().min(SOURCE_READ_LEN);
         self.inner.read(&mut buf[..len]).map_err(|error| {
             self.error = Some(error);
@@ -2740,7 +2817,7 @@ impl BlockCoding<'_> {
             None => None,
         };
         match pulled {
-            Some(pulled) => self.code_pulled(&pulled, &head, r, out),
+            Some(pulled) => self.code_pulled(&pulled, head, r, out),
             None if self.lends() => self.code_lent(head, r, out),
             None => self.code_pushed(head, r, out),
         }
@@ -2751,13 +2828,14 @@ impl BlockCoding<'_> {
     fn code_pulled<R: Read, O: Write>(
         &mut self,
         pulled: &encoder::PulledCoder,
-        head: &[u8],
+        head: Vec<u8>,
         r: &mut R,
         mut out: O,
     ) -> Result<u64> {
         let caller = self.caller;
         let entries = self.entries;
         let mut source = BlockSource {
+            head: Cursor::new(head),
             inner: r,
             error: None,
         };
@@ -2767,7 +2845,7 @@ impl BlockCoding<'_> {
             pulled,
             &mut encoder::FolderCoder::default(),
             &mut FolderInput::Local(&mut source),
-            head,
+            &[],
             &mut out,
             self.more_sizes,
             self.bcj2,
@@ -3112,6 +3190,151 @@ mod block_source_tests {
                     for (i, part) in parts.iter().enumerate() {
                         let read = reader.read_file(&format!("member-{i}")).unwrap();
                         assert!(read == *part, "{what}: member {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Bytes no coder shrinks.
+    fn noise(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    /// Whether a file is stored depends on its bytes, whatever size its entry
+    /// declares.
+    #[test]
+    fn a_wrong_declared_size_does_not_change_what_is_stored() {
+        let mut turns = noise(1 << 16);
+        turns.extend(data(1 << 18).iter().cycle().take(3 << 20));
+        for options in [
+            Lzma2Options::from_level(1),
+            Lzma2Options::from_level_mt(1, 3, 1 << 20),
+        ] {
+            let mut asked = options;
+            asked.set_store_incompressible(true);
+            let methods = Arc::new(vec![asked.into()]);
+            for (bytes, wrong, stored) in [
+                (&noise(5 << 20), 32 << 10, true),
+                (&noise(5 << 20), 1, true),
+                (&noise(1 << 16), 9 << 20, true),
+                (&turns, 64 << 10, false),
+                (&turns, 9 << 20, false),
+            ] {
+                // Zero declares nothing.
+                for size in [0, bytes.len() as u64, wrong] {
+                    let what = format!("{} bytes declared {size}", bytes.len());
+                    let mut entry = ArchiveEntry::new_file("member-0");
+                    entry.size = size;
+                    let sources = vec![SourceReader::new(bytes.as_slice())];
+                    let block =
+                        prepare_block_with_iv(Arc::clone(&methods), vec![entry], sources, IV)
+                            .unwrap();
+                    let chain: Vec<_> = block.methods.iter().map(|mc| mc.method.id()).collect();
+                    let coder = if stored {
+                        EncoderMethod::ID_COPY
+                    } else {
+                        EncoderMethod::ID_LZMA2
+                    };
+                    assert_eq!(chain, [coder], "{what}");
+                    assert_eq!(block.sizes, [bytes.len() as u64], "{what}");
+
+                    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+                    writer.push_prepared_block(block).unwrap();
+                    let archive = Cursor::new(writer.finish().unwrap().into_inner());
+                    let mut reader = ArchiveReader::new(archive, Password::empty()).unwrap();
+                    assert!(reader.read_file("member-0").unwrap() == *bytes, "{what}");
+                }
+            }
+        }
+    }
+
+    /// With [`Lzma2Options::set_store_incompressible`], a block of one file
+    /// that looks incompressible is the block COPY makes of it, and any other
+    /// is the block coded without the option; on one thread and several, with
+    /// the size declared and not, from short reads and full ones.
+    #[test]
+    fn an_incompressible_file_is_stored_and_any_other_coded_as_without_the_option() {
+        let noise = noise((5 << 19) + 77);
+        let text: Vec<u8> = (0..1u32 << 19)
+            .flat_map(|i| (i / 3).to_le_bytes())
+            .collect();
+        // Stored whole for its start, whatever follows.
+        let turns: Vec<u8> = noise[..1 << 20].iter().chain(&text).copied().collect();
+        let files: [(&str, &[&[u8]], bool); 7] = [
+            ("noise", &[&noise], true),
+            ("one chunk", &[&noise[..1 << 16]], true),
+            ("turns", &[&turns], true),
+            ("text", &[&text], false),
+            ("tiny noise", &[&noise[..(1 << 16) - 1]], false),
+            ("one byte", &[&noise[..1]], false),
+            ("solid", &[&noise[..1 << 20], &text], false),
+        ];
+        #[cfg_attr(not(feature = "aes256"), allow(unused_mut))]
+        let mut before: Vec<Vec<EncoderConfiguration>> = vec![vec![]];
+        #[cfg(feature = "aes256")]
+        before.push(vec![
+            crate::encoder_options::AesEncoderOptions::new(Password::new("block")).into(),
+        ]);
+        for before in before {
+            for options in [
+                Lzma2Options::from_level(1),
+                Lzma2Options::from_level_mt(1, 3, 1 << 20),
+            ] {
+                let chain = |coder: EncoderConfiguration| {
+                    Arc::new(before.iter().cloned().chain([coder]).collect::<Vec<_>>())
+                };
+                let mut asked = options.clone();
+                asked.set_store_incompressible(true);
+                for (name, parts, stored) in files {
+                    for (declared, most) in
+                        [(true, usize::MAX), (false, usize::MAX), (true, 70_001)]
+                    {
+                        let what = format!(
+                            "{name}, {} threads, {} coders, declared {declared}, reads of {most}",
+                            options.threads,
+                            before.len() + 1
+                        );
+                        let block = |methods| {
+                            let sources = parts
+                                .iter()
+                                .map(|bytes| {
+                                    SourceReader::new(Pieces {
+                                        bytes,
+                                        most,
+                                        reads: Rc::default(),
+                                    })
+                                })
+                                .collect();
+                            prepare_block_with_iv(methods, entries(parts, declared), sources, IV)
+                                .unwrap()
+                        };
+                        let got = block(chain(asked.clone().into()));
+                        let want = block(chain(if stored {
+                            EncoderMethod::COPY.into()
+                        } else {
+                            options.clone().into()
+                        }));
+                        assert!(got.compressed == want.compressed, "{what}: packed bytes");
+                        assert_eq!(got.compressed_crc, want.compressed_crc, "{what}");
+                        assert_eq!(got.sizes, want.sizes, "{what}");
+                        assert_eq!(got.crc, want.crc, "{what}");
+                        assert_eq!(got.crc, crc32_of(&parts.concat()), "{what}");
+                        assert_eq!(got.sub_stream_sizes, want.sub_stream_sizes, "{what}");
+                        assert_eq!(got.sub_stream_crcs, want.sub_stream_crcs, "{what}");
+                        assert_eq!(
+                            unpack_info::folder_descriptor(&got.methods),
+                            unpack_info::folder_descriptor(&want.methods),
+                            "{what}"
+                        );
                     }
                 }
             }

@@ -54,6 +54,8 @@ pub struct Lzma2Options {
     /// How much input one independently compressed block covers when
     /// `threads` is above one; `None` is one solid stream.
     pub(crate) chunk_size: Option<NonZeroU64>,
+    /// See [`Lzma2Options::set_store_incompressible`].
+    pub(crate) store_incompressible: bool,
 }
 
 #[cfg(feature = "compress")]
@@ -80,6 +82,7 @@ impl Lzma2Options {
             settings: LzmaSettings::sdk(level),
             threads: 1,
             chunk_size: None,
+            store_incompressible: false,
         }
     }
 
@@ -101,6 +104,7 @@ impl Lzma2Options {
             // Zero is "the dictionary's size", as it always was:
             // `block_size` raises anything smaller to the dictionary.
             chunk_size: NonZeroU64::new(chunk_size.max(1)),
+            store_incompressible: false,
         }
     }
 
@@ -156,6 +160,38 @@ impl Lzma2Options {
     /// is 7-Zip's rule.
     pub fn set_min_chunk_saving(&mut self, per_mille: u16) {
         self.settings.set_min_chunk_saving(per_mille);
+    }
+
+    /// Whether a file that looks incompressible from its start is stored
+    /// whole, as the COPY method stores it, with no encoder built for it. Off
+    /// by default. A file that does not look so is coded as with this off.
+    ///
+    /// [`stream_block`](crate::stream_block),
+    /// [`prepare_block`](crate::prepare_block) and
+    /// [`prepare_block_with_iv`](crate::prepare_block_with_iv) go by it, for a
+    /// block that holds one file with data and is coded with LZMA2 alone or
+    /// with AES-256 after it. Blocks of several files, other chains, and the
+    /// `push_*` methods of [`ArchiveWriter`](crate::ArchiveWriter) that code
+    /// what they are given do not.
+    ///
+    /// The choice is made from the file's first 1 MiB, or all of a shorter
+    /// one, whatever size its entry declares, before anything is written; the bytes are read once. The file is
+    /// stored if its byte values are spread evenly in all but one in sixteen
+    /// of the sample's 64 KiB chunks, and no more than about a sixteenth of
+    /// the sample repeats earlier parts of it. A file shorter than 64 KiB is
+    /// always coded.
+    ///
+    /// What follows the sample is not looked at: a file that starts
+    /// incompressible and turns compressible later, or repeats itself further
+    /// apart than the sample is long, is stored whole and takes its full size
+    /// in the archive. So is one whose byte values are spread evenly although
+    /// each depends on those before it, as in some raw audio or tables of
+    /// numbers. Leave this off where that matters more than the time.
+    ///
+    /// The other settings are not checked for a file that is stored. The
+    /// sample of one that is coded is held until the encoder has read it.
+    pub fn set_store_incompressible(&mut self, store: bool) {
+        self.store_incompressible = store;
     }
 
     /// The block size in force: the chunk size, but never below the
