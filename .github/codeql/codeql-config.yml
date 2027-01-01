@@ -1,0 +1,9 @@
+# Code that is not built into the published crate is not analysed: it holds
+# fixed passwords and keys by design, and prints errors in assertions.
+paths-ignore:
+  - tests
+  - examples
+  - bench
+  - fuzz
+  - tools
+  - xtask
