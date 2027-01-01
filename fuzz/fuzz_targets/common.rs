@@ -121,7 +121,9 @@ pub fn exercise(bytes: Vec<u8>) {
 
 /// [`exercise`] through [`sevenz_turbo::ArchiveReader::for_each_entries_unordered`]
 /// over a positional source with several threads, so folders the header
-/// describes as independent are decoded side by side.
+/// describes as independent are decoded side by side, then through
+/// [`sevenz_turbo::ArchiveReader::for_each_entries_unordered_in`] over every
+/// second folder.
 pub fn exercise_unordered(bytes: Vec<u8>) {
     use sevenz_turbo::{ArchiveReader, Password, UnorderedEntry};
 
@@ -135,6 +137,29 @@ pub fn exercise_unordered(bytes: Vec<u8>) {
         let _ = reader.for_each_entries_unordered(|event| {
             if let UnorderedEntry::Data { bytes, .. } = event {
                 handed += bytes.len() as u64;
+            }
+            Ok(handed <= 1 << 24)
+        });
+
+        let blocks = reader.archive().blocks.len();
+        let past = reader.for_each_entries_unordered_in(&[blocks], |_| Ok(true));
+        assert!(past.is_err(), "a folder past the last one was accepted");
+        // Backwards and with the first named twice: neither may matter.
+        let chosen: Vec<usize> = (0..blocks)
+            .step_by(2)
+            .rev()
+            .chain((blocks > 0).then_some(0))
+            .collect();
+        let owner = reader.archive().stream_map.file_block_index.clone();
+        let mut handed = 0u64;
+        let _ = reader.for_each_entries_unordered_in(&chosen, |event| {
+            match event {
+                UnorderedEntry::Begin { file_index, .. } => assert!(
+                    owner[file_index].is_some_and(|block| block % 2 == 0),
+                    "an entry of a folder that was not asked for"
+                ),
+                UnorderedEntry::Data { bytes, .. } => handed += bytes.len() as u64,
+                _ => {}
             }
             Ok(handed <= 1 << 24)
         });

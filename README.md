@@ -136,6 +136,8 @@ it needs first:
   file's bytes over with their offset as they are decoded. Each worker is
   charged its share of `ArchiveLimits::memory`. `ArchiveReader::entry_order`
   is the order `for_each_entries` would hand the same files over in.
+  `for_each_entries_unordered_in` does the same for the blocks it is given
+  only.
 - `set_block_complete_hook` reports each block once it is decoded and
   checked, and `set_sub_stream_complete_hook` each file with its CRC-32, so
   nothing has to be read twice to report integrity.

@@ -4,7 +4,8 @@
 //! `for_each_entries_unordered` with a positional source and four threads, so
 //! the plan that decides which folders decode side by side, and how the memory
 //! limit is shared among them, is sized by numbers the fuzzer chooses: no
-//! panic, no allocation above the ceiling, no run that does not end.
+//! panic, no allocation above the ceiling, no run that does not end. Every
+//! second folder is then read again through `for_each_entries_unordered_in`.
 #![no_main]
 
 mod common;

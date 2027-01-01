@@ -3785,6 +3785,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         }
         let unpacked = crate::pipeline::parallel_lzma2_coder(block)
             .map(|index| block.get_unpack_size_at_index(index))?;
+        // The bound `Lzma2Plan::for_block` decodes on one thread at.
         if unpacked <= crate::codec::lzma_turbo::MT_MIN_BLOCK_BYTES {
             return None;
         }
@@ -4258,7 +4259,13 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     blocks,
                     workers,
                     threads_per_folder,
-                } => self.decode_blocks_parallel(blocks, workers, threads_per_folder, &mut each)?,
+                } => self.decode_blocks_parallel(
+                    EveryFolder,
+                    blocks,
+                    workers,
+                    threads_per_folder,
+                    &mut each,
+                )?,
                 // Never planned without threads; walked in order if it were.
                 #[cfg(target_arch = "wasm32")]
                 FolderPhase::Parallel { blocks, .. } => {
@@ -4389,21 +4396,24 @@ impl<R: Read + Seek> ArchiveReader<R> {
     }
 
     /// A run of small folders, decoded `workers` at a time from the
-    /// positional source and handed to `each` in archive order.
+    /// positional source and handed to `each` in archive order. `blocks` are
+    /// positions in `set`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_blocks_parallel<F>(
+    fn decode_blocks_parallel<S, F>(
         &mut self,
+        set: S,
         blocks: std::ops::Range<usize>,
         workers: u32,
         threads_per_folder: u32,
         each: &mut F,
     ) -> Result<(), Error>
     where
+        S: FolderSet,
         F: EntrySink,
     {
         let Some(source) = self.positional.clone() else {
             for block in blocks {
-                self.decode_block_alone(block, each)?;
+                self.decode_block_alone(set.block(block), each)?;
             }
             return Ok(());
         };
@@ -4414,7 +4424,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // its place. The ceiling still holds. It starts at the reader's own
         // count, where a block's coder puts it as it is built, and follows
         // the handle from there: see `FolderWorker::folders_at_once`.
-        self.lzma2.set_block_index(first);
+        self.lzma2.set_block_index(set.block(first));
         self.lzma2.set_threads(self.thread_count);
         let worker_side = FolderWorker {
             archive: &self.archive,
@@ -4435,9 +4445,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             FOLDER_WINDOW_PER_WORKER * workers,
             FOLDER_STAGE_BYTES as usize,
             &|| worker_side.folders_at_once(),
-            |job, tx| worker_side.decode(first + job, tx),
+            |job, tx| worker_side.decode(set.block(first + job), tx),
             |job, rx| {
-                let block_index = first + job;
+                let block_index = set.block(first + job);
                 let outcome = replay_folder(
                     archive,
                     archive.blocks[block_index].is_encrypted(),
@@ -4465,7 +4475,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             // Not one worker could be started: decode the run here instead.
             None => {
                 for block in blocks {
-                    self.decode_block_alone(block, each)?;
+                    self.decode_block_alone(set.block(block), each)?;
                 }
                 Ok(())
             }
@@ -4544,51 +4554,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
     where
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
-        let map = &self.archive.stream_map;
-        if map.file_block_index.len() != self.archive.files.len()
-            || map.block_first_file_index.len() != self.archive.blocks.len()
-            || map
-                .file_block_index
-                .iter()
-                .flatten()
-                .any(|&block| block >= self.archive.blocks.len())
-        {
-            return Err(Error::corrupted(
-                "the archive's stream map does not match it",
-            ));
-        }
-        for phase in self.unordered_phases() {
-            let go_on = match phase {
-                UnorderedPhase::Ordered(phase) => self.decode_phase_in_order(phase, &mut each)?,
-                #[cfg(not(target_arch = "wasm32"))]
-                UnorderedPhase::Unordered {
-                    blocks,
-                    workers,
-                    threads_per_folder,
-                    worker_memory,
-                } => self.decode_blocks_unordered(
-                    blocks,
-                    workers,
-                    threads_per_folder,
-                    worker_memory,
-                    &mut each,
-                )?,
-                #[cfg(target_arch = "wasm32")]
-                UnorderedPhase::Unordered { blocks, .. } => {
-                    let mut go_on = true;
-                    for block in blocks {
-                        go_on =
-                            self.decode_phase_in_order(FolderPhase::Alone { block }, &mut each)?;
-                        if !go_on {
-                            break;
-                        }
-                    }
-                    go_on
-                }
-            };
-            if !go_on {
-                return Ok(());
-            }
+        if !self.walk_unordered(EveryFolder, &mut each)? {
+            return Ok(());
         }
         for file_index in 0..self.archive.files.len() {
             if self.archive.stream_map.file_block_index[file_index].is_some() {
@@ -4609,12 +4576,112 @@ impl<R: Read + Seek> ArchiveReader<R> {
         Ok(())
     }
 
-    /// How [`ArchiveReader::for_each_entries_unordered`] walks the folders.
-    fn unordered_phases(&self) -> Vec<UnorderedPhase> {
-        let folders: Vec<(u64, u64, bool, bool)> = self
-            .archive
-            .blocks
-            .iter()
+    /// As [`ArchiveReader::for_each_entries_unordered`], decoding only the
+    /// folders `folders` names by their index into [`Archive::blocks`].
+    ///
+    /// This is for a caller that takes some folders' bytes another way, such
+    /// as stored ones straight from the volumes, and wants the rest decoded
+    /// side by side. Nothing is read from, planned or charged for a folder
+    /// that is not named, and the named ones are planned as if they were the
+    /// whole archive: those that can decode side by side do, also where
+    /// folders not named lie between them.
+    ///
+    /// Every entry of a named folder is handed over, one with no bytes that
+    /// belongs to it included. Entries of other folders, and the entries that
+    /// belong to no folder at all, such as directories and empty files, are
+    /// not. The events, checks, errors, hooks, memory and threads are
+    /// otherwise those of [`ArchiveReader::for_each_entries_unordered`].
+    ///
+    /// The order of `folders` does not matter and a folder named twice is
+    /// decoded once: they are taken in archive order. Naming none decodes
+    /// nothing and returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FileNotFound`], before anything is decoded, if an index is
+    /// past the last block; otherwise as the whole walk.
+    pub fn for_each_entries_unordered_in<F>(
+        &mut self,
+        folders: &[usize],
+        mut each: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        let blocks = self.archive.blocks.len();
+        if folders.iter().any(|&folder| folder >= blocks) {
+            return Err(Error::FileNotFound);
+        }
+        let mut folders = folders.to_vec();
+        folders.sort_unstable();
+        folders.dedup();
+        self.walk_unordered(ChosenFolders(&folders), &mut each)?;
+        Ok(())
+    }
+
+    /// The folders of `set`, decoded as
+    /// [`ArchiveReader::for_each_entries_unordered`] decodes an archive's.
+    /// Returns whether `each` let the walk go on.
+    fn walk_unordered<S, F>(&mut self, set: S, each: &mut F) -> Result<bool, Error>
+    where
+        S: FolderSet,
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        let map = &self.archive.stream_map;
+        if map.file_block_index.len() != self.archive.files.len()
+            || map.block_first_file_index.len() != self.archive.blocks.len()
+            || map
+                .file_block_index
+                .iter()
+                .flatten()
+                .any(|&block| block >= self.archive.blocks.len())
+        {
+            return Err(Error::corrupted(
+                "the archive's stream map does not match it",
+            ));
+        }
+        for phase in self.unordered_phases(set) {
+            let go_on = match phase {
+                UnorderedPhase::Ordered(phase) => self.decode_phase_in_order(set, phase, each)?,
+                #[cfg(not(target_arch = "wasm32"))]
+                UnorderedPhase::Unordered {
+                    blocks,
+                    workers,
+                    threads_per_folder,
+                    worker_memory,
+                } => self.decode_blocks_unordered(
+                    set,
+                    blocks,
+                    workers,
+                    threads_per_folder,
+                    worker_memory,
+                    each,
+                )?,
+                #[cfg(target_arch = "wasm32")]
+                UnorderedPhase::Unordered { blocks, .. } => {
+                    let mut go_on = true;
+                    for block in blocks {
+                        go_on =
+                            self.decode_phase_in_order(set, FolderPhase::Alone { block }, each)?;
+                        if !go_on {
+                            break;
+                        }
+                    }
+                    go_on
+                }
+            };
+            if !go_on {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// How [`ArchiveReader::for_each_entries_unordered`] walks the folders of
+    /// `set`. The phases name them by their position in it.
+    fn unordered_phases<S: FolderSet>(&self, set: S) -> Vec<UnorderedPhase> {
+        let folders: Vec<(u64, u64, bool, bool)> = set
+            .blocks(&self.archive.blocks)
             .map(|block| {
                 let estimate = crate::container::block_coders_resident(block, &self.limits);
                 (
@@ -4635,8 +4702,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
     /// One phase of the ordered plan, its entries handed to `each` as
     /// [`UnorderedEntry`] events. Returns whether `each` let the walk go on.
-    fn decode_phase_in_order<F>(&mut self, phase: FolderPhase, each: &mut F) -> Result<bool, Error>
+    fn decode_phase_in_order<S, F>(
+        &mut self,
+        set: S,
+        phase: FolderPhase,
+        each: &mut F,
+    ) -> Result<bool, Error>
     where
+        S: FolderSet,
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
         let mut adapter = InOrder {
@@ -4648,18 +4721,20 @@ impl<R: Read + Seek> ArchiveReader<R> {
             stopped: false,
         };
         let result = match phase {
-            FolderPhase::Alone { block } => self.decode_block_alone(block, &mut adapter),
+            FolderPhase::Alone { block } => self.decode_block_alone(set.block(block), &mut adapter),
             #[cfg(not(target_arch = "wasm32"))]
             FolderPhase::Parallel {
                 blocks,
                 workers,
                 threads_per_folder,
-            } => self.decode_blocks_parallel(blocks, workers, threads_per_folder, &mut adapter),
+            } => {
+                self.decode_blocks_parallel(set, blocks, workers, threads_per_folder, &mut adapter)
+            }
             #[cfg(target_arch = "wasm32")]
             FolderPhase::Parallel { blocks, .. } => {
                 let mut result = Ok(());
                 for block in blocks {
-                    result = self.decode_block_alone(block, &mut adapter);
+                    result = self.decode_block_alone(set.block(block), &mut adapter);
                     if result.is_err() {
                         break;
                     }
@@ -4676,10 +4751,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
     /// A run of folders of at most one file each, decoded `workers` at a
     /// time from the positional source, their entries handed to `each` as
-    /// they come. Returns whether `each` let the walk go on.
+    /// they come. `blocks` are positions in `set`. Returns whether `each`
+    /// let the walk go on.
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_blocks_unordered<F>(
+    fn decode_blocks_unordered<S, F>(
         &mut self,
+        set: S,
         blocks: std::ops::Range<usize>,
         workers: u32,
         threads_per_folder: u32,
@@ -4687,11 +4764,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
         each: &mut F,
     ) -> Result<bool, Error>
     where
+        S: FolderSet,
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
         let Some(source) = self.positional.clone() else {
             for block in blocks {
-                if !self.decode_phase_in_order(FolderPhase::Alone { block }, each)? {
+                if !self.decode_phase_in_order(set, FolderPhase::Alone { block }, each)? {
                     return Ok(false);
                 }
             }
@@ -4699,7 +4777,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         };
         let first = blocks.start;
         let count = blocks.len();
-        self.lzma2.set_block_index(first);
+        self.lzma2.set_block_index(set.block(first));
         self.lzma2.set_threads(self.thread_count);
         let worker_side = FolderWorker {
             archive: &self.archive,
@@ -4727,9 +4805,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             workers as usize,
             UNORDERED_QUEUE_BYTES,
             &|| worker_side.folders_at_once(),
-            |job, tx| worker_side.decode(first + job, tx),
+            |job, tx| worker_side.decode(set.block(first + job), tx),
             |job, message| {
-                let block_index = first + job;
+                let block_index = set.block(first + job);
                 let step = folders[job].take(
                     archive,
                     block_index,
@@ -4781,7 +4859,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         if started.is_none() {
             // Not one worker could be started: decode the run here instead.
             for block in blocks {
-                if !self.decode_phase_in_order(FolderPhase::Alone { block }, each)? {
+                if !self.decode_phase_in_order(set, FolderPhase::Alone { block }, each)? {
                     return Ok(false);
                 }
             }
@@ -4790,7 +4868,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // Every folder either finished or failed, unless the workers were
         // all gone with folders left: those were never decoded.
         if let Some(job) = folders.iter().position(|folder| !folder.finished) {
-            return Err(lost_folder(archive, first + job));
+            return Err(lost_folder(archive, set.block(first + job)));
         }
         Ok(true)
     }
@@ -6052,6 +6130,50 @@ pub enum UnorderedEntry<'a> {
         /// Where the entry is in [`Archive::files`].
         file_index: usize,
     },
+}
+
+/// The folders a walk decodes. A plan names them by their position among
+/// them, so that chosen folders with others between them still run side by
+/// side.
+///
+/// A type rather than a value looked at for every folder, so that the walk of
+/// a whole archive is compiled without any of what choosing costs.
+trait FolderSet: Copy + Sync {
+    /// The set's folders of an archive's `blocks`, in order.
+    fn blocks(self, blocks: &[Block]) -> impl Iterator<Item = &Block>;
+
+    /// The block index of the folder at `position`.
+    fn block(self, position: usize) -> usize;
+}
+
+/// Every folder: a position is a block index.
+#[derive(Clone, Copy)]
+struct EveryFolder;
+
+impl FolderSet for EveryFolder {
+    fn blocks(self, blocks: &[Block]) -> impl Iterator<Item = &Block> {
+        blocks.iter()
+    }
+
+    #[inline(always)]
+    fn block(self, position: usize) -> usize {
+        position
+    }
+}
+
+/// The folders at these indices into [`Archive::blocks`], ascending, distinct
+/// and in range.
+#[derive(Clone, Copy)]
+struct ChosenFolders<'a>(&'a [usize]);
+
+impl FolderSet for ChosenFolders<'_> {
+    fn blocks(self, blocks: &[Block]) -> impl Iterator<Item = &Block> {
+        self.0.iter().map(move |&block| &blocks[block])
+    }
+
+    fn block(self, position: usize) -> usize {
+        self.0[position]
+    }
 }
 
 /// One step of [`ArchiveReader::for_each_entries_unordered`].
@@ -7917,7 +8039,7 @@ mod chain_plan_tests {
             let mut reader =
                 ArchiveReader::from_read_at(bytes.clone(), Password::empty(), limits).unwrap();
             reader.set_threads(3);
-            let phases = reader.unordered_phases();
+            let phases = reader.unordered_phases(EveryFolder);
             (reader, phases)
         };
 
@@ -8027,7 +8149,7 @@ mod chain_plan_tests {
                 assert!(planned <= limit, "{phase:?} plans {planned} over {limit}");
             }
         }
-        for phase in reader.unordered_phases() {
+        for phase in reader.unordered_phases(EveryFolder) {
             if let UnorderedPhase::Unordered {
                 workers,
                 worker_memory,
