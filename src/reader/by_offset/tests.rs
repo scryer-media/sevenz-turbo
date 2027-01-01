@@ -466,7 +466,8 @@ fn assert_refused_as_in_order(open: impl Fn() -> Reader, what: &str) {
     assert!(got.is_err(), "{what}");
 }
 
-#[cfg(feature = "aes256")]
+// Built unthreaded, the writer makes one LZMA2 run, which nothing shares.
+#[cfg(all(feature = "aes256", not(sevenz_turbo_unthreaded)))]
 #[test]
 fn encrypted_folders_match_the_walk_in_order() {
     let several = encrypted_folder();
@@ -509,7 +510,8 @@ fn encrypted_folders_match_the_walk_in_order() {
     }
 }
 
-#[cfg(feature = "aes256")]
+// Built unthreaded, the writer makes one LZMA2 run, which nothing shares.
+#[cfg(all(feature = "aes256", not(sevenz_turbo_unthreaded)))]
 #[test]
 fn damaged_ciphertext_fails_as_in_order_after_the_files_before_it() {
     let bytes = encrypted_folder();
@@ -650,7 +652,8 @@ fn encrypted_folders_of_other_shapes_come_in_order() {
 
 /// Planning ahead derives no key twice, which the caller's budget of
 /// rounds would be charged for.
-#[cfg(feature = "aes256")]
+// Built unthreaded, the writer makes one LZMA2 run, which nothing shares.
+#[cfg(all(feature = "aes256", not(sevenz_turbo_unthreaded)))]
 #[test]
 fn many_keys_are_each_derived_once() {
     let data = encrypted::sample(9 * MIB, 5);

@@ -706,11 +706,11 @@ fn ring_extract_rejects_crc_damage_and_unsafe_names() {
     ));
 }
 
-#[cfg(feature = "aes256")]
+#[cfg(all(feature = "aes256", not(sevenz_turbo_unthreaded)))]
 use super::super::by_offset::encrypted as fixtures;
 
 /// An encrypted member of several runs.
-#[cfg(feature = "aes256")]
+#[cfg(all(feature = "aes256", not(sevenz_turbo_unthreaded)))]
 fn encrypted() -> (ArchiveReader<Cursor<Vec<u8>>>, Vec<u8>) {
     let expected = fixtures::sample((5 << 20) + 17, 3);
     let methods = vec![fixtures::aes(1), fixtures::runs()];
@@ -722,7 +722,8 @@ fn encrypted() -> (ArchiveReader<Cursor<Vec<u8>>>, Vec<u8>) {
     (reader, expected)
 }
 
-#[cfg(feature = "aes256")]
+// Built unthreaded, the writer makes one LZMA2 run, which nothing shares.
+#[cfg(all(feature = "aes256", not(sevenz_turbo_unthreaded)))]
 #[test]
 fn ring_extract_takes_encrypted_runs_within_the_limit() {
     let (mut reader, expected) = encrypted();
@@ -755,7 +756,8 @@ fn ring_extract_takes_encrypted_runs_within_the_limit() {
     assert!(std::fs::read(dest.path().join("member")).unwrap() == expected);
 }
 
-#[cfg(feature = "aes256")]
+// Built unthreaded, the writer makes one LZMA2 run, which nothing shares.
+#[cfg(all(feature = "aes256", not(sevenz_turbo_unthreaded)))]
 #[test]
 fn ring_extract_reports_encrypted_damage_as_the_ordinary_walk_does() {
     let (mut reader, _) = encrypted();
