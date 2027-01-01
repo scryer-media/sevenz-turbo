@@ -527,6 +527,9 @@ arm, and this crate can add a variant without a breaking release.
   instead of through a small copy buffer.
 - Writing a folder whose only coder is COPY checksums its bytes once.
 - `write_stored` encrypts AES entries in place in its output buffer.
+- `stream_block` and `prepare_block` read a one-thread LZMA or LZMA2 block's
+  sources straight into the encoder on the calling thread, without an encoder
+  thread or staging buffers.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without
   losing input already read.
 - The `decompress_progress`, `mt_decompress` and `advance` examples use
