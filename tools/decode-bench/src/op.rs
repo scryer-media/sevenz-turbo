@@ -12,17 +12,95 @@
 //! decode-bench op list   --archive A [--password P]
 //! decode-bench op decode --archive A [--threads N] [--password P]
 //!                        [--memory-limit BYTES] [--no-verify] [--stream]
-//!                        [--adaptive [--poll-ms MS]]
+//!                        [--fed] [--read] [--adaptive [--poll-ms MS]]
 //!                        [--engine turbo|upstream] [--digest] [--ledger]
+//! decode-bench op decode --unordered [--copy|--coded-only] --archive A
+//!                        [--threads N] [--password P] [--memory-limit BYTES]
+//!                        [--no-verify] [--digest]
+//! decode-bench op decode --by-offset [--copy|--coded-only] --archive A
+//!                        [--threads N] [--password P] [--memory-limit BYTES]
+//!                        [--no-verify] [--digest]
+//! decode-bench op decode --folders --archive A [--threads N]
+//!                        [--password P] [--memory-limit BYTES] [--no-verify]
+//!                        [--digest]
+//! decode-bench op extract A --out DIR [--threads N] [--password P]
+//!                        [--memory-limit BYTES]
+//! decode-bench op extract --unordered [--coded-only]|--folders A --out DIR
+//!                        [--threads N] [--password P] [--memory-limit BYTES]
+//!                        [--no-verify] [--digest]
 //! decode-bench op encode --input DIR --out FILE [--level L] [--threads N]
-//!                        [--non-solid] [--password P] [--filter bcj2]
-//!                        [--engine turbo|upstream]
+//!                        [--non-solid] [--password P] [--filter FILTER]
+//!                        [--engine turbo|upstream] [--encode-memory-limit BYTES]
+//!                        [--store-incompressible]
+//! decode-bench op tree   --input PATH --out FILE [--route ROUTE] [--level L] [--store]
+//!                        [--threads N] [--password P]
+//!                        [--store-incompressible] [--encode-memory-limit BYTES]
+//!                        [--filter FILTER] [--lz4-frame BYTES]
+//!                        FILTER: x86|arm64|delta4, and bcj2 with encode
+//!                        ROUTE: solid|non-solid|stored|streamed|streamed-at|mixed|compress
 //! ```
 //!
 //! A decode counts the bytes it drains and does nothing else with them, as
 //! `7zz t` does: the timed rows are run without `--digest`. The harness asks
 //! for the order-sensitive digest of the output in a separate, untimed run,
 //! to hold every engine to the same bytes.
+//!
+//! The decoder's own output is what a decode is handed. `--read` takes each
+//! entry through `Read::read` instead, into one 1 MiB buffer used for all of
+//! them, as a consumer that reads its entries does; the options and the JSON
+//! are otherwise the same.
+//!
+//! `--fed` leaves the reader untold that the archive is all there, as a
+//! consumer decoding one that is still arriving does: a parallel LZMA2 decode
+//! is then fed through the reader's own cursor instead of having its workers
+//! read the archive themselves, and folders go one after another. It goes
+//! with `--unordered` and `--folders` too, where folders that decode side by
+//! side still do, but not with `--by-offset`, which needs the whole archive.
+//! To feed a decode of an archive that is known to be complete, set
+//! `SEVENZ_TURBO_MT_FED=1` in the environment instead.
+//!
+//! An extract writes the archive's files under `--out` with
+//! `ArchiveReader::extract_to`, so unlike a decode it measures the writes too.
+//! `--out` must be missing or an empty directory. Nothing here removes files
+//! or reads them back: clearing the directory between runs and comparing the
+//! trees is the caller's.
+//!
+//! `--unordered` walks with `ArchiveReader::for_each_entries_unordered` on a
+//! reader set up the way Weaver's 7z run sets one up: see [`open_unordered`].
+//! Its decode only counts the bytes. Its extract does with each piece what
+//! Weaver does: see [`extract_unordered`]. Under `--digest` the unordered
+//! decode and the ordered one both report `digest_entries`, one digest per
+//! entry keyed by the entry's index and summed, so it does not depend on the
+//! order the entries came in and the two walks can be compared. An extract
+//! with `--digest` reports it over what it wrote, which is the same for an
+//! archive with no links in it.
+//!
+//! `--folders` is Weaver's other 7z route, for a set that mixes stored and
+//! coded folders: the coded ones alone, one after another, each through a
+//! `block_decoder` of its own. Weaver streams the stored ones without the
+//! crate, so this lane leaves them out and says how many in
+//! `folders_skipped`; see [`walk_folders`].
+//!
+//! `--unordered --coded-only` decodes the folders `--folders` does, side by
+//! side with `ArchiveReader::for_each_entries_unordered_in`. It copies and
+//! sends its pieces as `--folders` does, and the two report the same
+//! `folders_decoded`, `folders_skipped` and `digest_entries`.
+//!
+//! `--by-offset` is `--unordered` through
+//! `ArchiveReader::for_each_entries_by_offset`, or its `_in` with
+//! `--coded-only`. Its `digest_entries` is
+//! the other walks': under `--digest` pieces that come early are held until
+//! those before them have been digested.
+//!
+//! `by_offset`, in the JSON of an unordered decode and of any extract, says
+//! whether a folder was decoded by offset, and `by_offset_folders` how many
+//! were. `false` beside `--by-offset` means that every folder took the walk in
+//! order.
+//!
+//! `handoff` says what became of each piece. `copy`, which is every extract
+//! and `--folders` by default and an unordered decode with `--copy` or
+//! `--coded-only`, copies it into an allocation of its own and sends that to
+//! another thread, as Weaver does. `count` is the plain unordered decode.
 //!
 //! `--ledger` asks the reader to keep a ledger of its parallel LZMA2 decode
 //! (`Lzma2Handle::keep_ledger`) and adds it to the JSON as `ledger_*` fields:
@@ -156,7 +234,10 @@ impl Seek for UpstreamInput {
     }
 }
 
-const USAGE: &str = "usage: decode-bench op version|list|decode|encode [options]";
+/// The buffer `op decode --read` reads every entry into.
+const READ_LEN: usize = 1 << 20;
+
+const USAGE: &str = "usage: decode-bench op version|list|decode|extract|encode|tree [options]";
 
 #[derive(Default)]
 struct Opts {
@@ -168,15 +249,43 @@ struct Opts {
     memory_limit: Option<u64>,
     no_verify: bool,
     stream: bool,
+    /// The reader is not told that its input is complete.
+    fed: bool,
+    /// Entries are read into a buffer and not handed over.
+    read: bool,
     adaptive: bool,
     poll_ms: u64,
     digest: bool,
     ledger: bool,
+    unordered: bool,
+    folders: bool,
+    /// The unordered walk over the folders `--folders` decodes.
+    coded_only: bool,
+    copy: bool,
+    /// The unordered walk, its entries' pieces in any order.
+    by_offset: bool,
     engine: String,
     level: u32,
     non_solid: bool,
-    /// The filter an encode puts before LZMA2: "" for none, or "bcj2".
+    /// The filter an encode puts before LZMA2: "" for none, or one
+    /// that [`filter_before`] names.
     filter: String,
+    /// The crate helper `op tree` adds the source with; "" for `solid`.
+    route: String,
+    /// `op tree` stores the members instead of coding them.
+    store: bool,
+    store_incompressible: bool,
+    /// Codes a tree with LZ4 in frames of this many bytes, not with LZMA2.
+    lz4_frame: Option<u32>,
+    /// `Lzma2Options::set_memory_limit` for what an encode codes.
+    encode_memory_limit: Option<u64>,
+}
+
+impl Opts {
+    /// Whether the operation is on one of Weaver's walks.
+    fn walks(&self) -> bool {
+        self.unordered || self.folders
+    }
 }
 
 /// Runs one operation and exits.
@@ -184,21 +293,25 @@ pub fn main(args: Vec<String>) -> ! {
     let Some((kind, rest)) = args.split_first() else {
         usage("op needs a kind")
     };
-    let opts = parse(rest);
+    let opts = parse(kind, rest);
     let started = Instant::now();
     let result = match kind.as_str() {
         "version" => Ok(version()),
         "list" => list(&opts),
+        "decode" if opts.walks() => decode_unordered(&opts),
         "decode" => match opts.engine.as_str() {
             "" | "turbo" => decode_turbo(&opts),
             "upstream" => decode_upstream(&opts),
             other => usage(&format!("unknown engine {other}")),
         },
+        "extract" if opts.walks() => extract_unordered(&opts),
+        "extract" => extract(&opts),
         "encode" => match opts.engine.as_str() {
             "" | "turbo" => encode(&opts),
             "upstream" => encode_upstream(&opts),
             other => usage(&format!("unknown engine {other}")),
         },
+        "tree" => tree(&opts),
         other => usage(&format!("unknown op {other}")),
     };
     match result {
@@ -229,7 +342,7 @@ fn usage(message: &str) -> ! {
     std::process::exit(2);
 }
 
-fn parse(args: &[String]) -> Opts {
+fn parse(kind: &str, args: &[String]) -> Opts {
     let mut opts = Opts {
         threads: 1,
         level: 5,
@@ -238,6 +351,30 @@ fn parse(args: &[String]) -> Opts {
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
+        if kind == "extract" {
+            if !arg.starts_with('-') && opts.archive.is_none() {
+                opts.archive = Some(PathBuf::from(arg));
+                continue;
+            }
+            // An option that would change nothing is refused rather than
+            // ignored; those from `--no-verify` go with Weaver's walks only,
+            // below.
+            const TAKES: [&str; 10] = [
+                "--archive",
+                "--out",
+                "--threads",
+                "--password",
+                "--unordered",
+                "--folders",
+                "--coded-only",
+                "--memory-limit",
+                "--no-verify",
+                "--digest",
+            ];
+            if !TAKES.contains(&arg.as_str()) {
+                usage(&format!("extract does not take {arg}"));
+            }
+        }
         let mut value = || {
             args.next()
                 .cloned()
@@ -266,6 +403,8 @@ fn parse(args: &[String]) -> Opts {
             }
             "--no-verify" => opts.no_verify = true,
             "--stream" => opts.stream = true,
+            "--fed" => opts.fed = true,
+            "--read" => opts.read = true,
             "--adaptive" => opts.adaptive = true,
             "--poll-ms" => {
                 opts.poll_ms = value()
@@ -274,6 +413,14 @@ fn parse(args: &[String]) -> Opts {
             }
             "--digest" => opts.digest = true,
             "--ledger" => opts.ledger = true,
+            "--unordered" => opts.unordered = true,
+            "--folders" => opts.folders = true,
+            "--coded-only" => opts.coded_only = true,
+            "--copy" => opts.copy = true,
+            "--by-offset" => {
+                opts.by_offset = true;
+                opts.unordered = true;
+            }
             "--engine" => opts.engine = value(),
             "--level" => {
                 opts.level = value()
@@ -281,14 +428,89 @@ fn parse(args: &[String]) -> Opts {
                     .unwrap_or_else(|_| usage("--level takes 0-9"));
             }
             "--non-solid" => opts.non_solid = true,
+            "--route" => opts.route = value(),
+            "--store" => opts.store = true,
+            "--store-incompressible" => opts.store_incompressible = true,
+            "--lz4-frame" => {
+                opts.lz4_frame = Some(
+                    value()
+                        .parse()
+                        .ok()
+                        .filter(|&bytes| bytes > 0)
+                        .unwrap_or_else(|| usage("--lz4-frame takes bytes")),
+                );
+            }
+            "--encode-memory-limit" => {
+                opts.encode_memory_limit = Some(
+                    value()
+                        .parse()
+                        .unwrap_or_else(|_| usage("--encode-memory-limit takes bytes")),
+                );
+            }
             "--filter" => {
                 opts.filter = value();
-                if opts.filter != "bcj2" {
-                    usage("--filter takes bcj2");
+                if filter_before(&opts.filter).is_none() {
+                    usage("--filter takes x86, arm64, delta4 or bcj2");
                 }
             }
             other => usage(&format!("unknown option {other}")),
         }
+    }
+    if opts.by_offset && kind != "decode" {
+        usage("--by-offset goes with decode");
+    }
+    if opts.walks() {
+        if !["decode", "extract"].contains(&kind) {
+            usage(&format!("{kind} does not take --unordered or --folders"));
+        }
+        if kind == "decode" && opts.out.is_some() {
+            usage("decode does not take --out");
+        }
+        if opts.unordered && opts.folders {
+            usage("--folders is a walk of its own");
+        }
+        if opts.stream || opts.adaptive || opts.ledger || opts.engine == "upstream" {
+            usage(
+                "--unordered and --folders do not go with --stream, --adaptive, --ledger or upstream",
+            );
+        }
+    } else if kind == "extract" && (opts.no_verify || opts.digest) {
+        // The reader runs as `ArchiveReader::open_with_limits` leaves it.
+        usage("extract takes --no-verify and --digest with --unordered or --folders only");
+    }
+    if opts.read && (kind != "decode" || opts.walks() || opts.engine == "upstream") {
+        usage("--read goes with the ordered decode of --engine turbo");
+    }
+    if opts.fed && ((kind != "decode" && !opts.walks()) || opts.engine == "upstream") {
+        usage("--fed goes with a decode, --unordered or --folders of --engine turbo");
+    }
+    if opts.fed && opts.by_offset {
+        usage("--by-offset needs a complete input, which --fed does not say it has");
+    }
+    if opts.encode_memory_limit.is_some()
+        && (!["encode", "tree"].contains(&kind) || opts.engine == "upstream")
+    {
+        usage("--encode-memory-limit goes with encode and tree of --engine turbo");
+    }
+    if opts.store_incompressible
+        && !(kind == "tree"
+            || kind == "encode"
+                && opts.non_solid
+                && opts.filter.is_empty()
+                && opts.engine != "upstream")
+    {
+        usage(
+            "--store-incompressible goes with tree, and with encode --non-solid of --engine turbo without --filter",
+        );
+    }
+    if opts.lz4_frame.is_some() && kind != "tree" {
+        usage("--lz4-frame goes with tree");
+    }
+    if opts.copy && !opts.unordered {
+        usage("--copy goes with --unordered");
+    }
+    if opts.coded_only && !opts.unordered {
+        usage("--coded-only goes with --unordered");
     }
     opts
 }
@@ -462,11 +684,16 @@ struct DirectSink<'a> {
     handle: &'a sevenz_turbo::Lzma2Handle,
     max_spawned: u32,
     parallel_seen: bool,
+    /// The entry being written, digested on its own for `digest_entries`.
+    entry: Option<Sink>,
 }
 
 impl std::io::Write for DirectSink<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.out.update(bytes);
+        if let Some(entry) = &mut self.entry {
+            entry.update(bytes);
+        }
         if let Some(progress) = self.handle.progress() {
             self.parallel_seen = true;
             self.max_spawned = self.max_spawned.max(progress.spawned_threads);
@@ -516,6 +743,16 @@ impl Output {
             fields.push(("digest", Json::Str(format!("{:016x}", sink.finish()))));
         }
     }
+}
+
+/// One entry's part of `digest_entries`: the digest of its bytes, hashed with
+/// its index. The parts are summed, which is what makes the whole independent
+/// of the order the entries finish in.
+fn keyed_digest(file_index: usize, mut bytes: Sink) -> u64 {
+    let mut keyed = Sink::default();
+    keyed.update(&(file_index as u64).to_le_bytes());
+    keyed.update(&bytes.finish().to_le_bytes());
+    keyed.finish()
 }
 
 fn archive_path(opts: &Opts) -> &PathBuf {
@@ -645,6 +882,8 @@ impl Drop for Governor {
 }
 
 fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
+    use std::io::Write as _;
+
     let path = archive_path(opts);
     let file = File::open(path).map_err(|e| e.to_string())?;
     let started = Instant::now();
@@ -660,7 +899,7 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
     reader.set_positional_source(positional);
     // Retained fixtures are complete local files, as with ArchiveReader::open.
     // The stream flag changes entry delivery, not download availability.
-    reader.set_input_complete(true);
+    reader.set_input_complete(!opts.fed);
     let parse = started.elapsed().as_secs_f64();
     let ceiling = opts.threads.max(1);
     if opts.adaptive {
@@ -684,20 +923,43 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
 
     // The entries are written to the sink from the decoder's own output, as
     // 7-Zip writes from its block buffer: there is no buffer here to read
-    // them into.
+    // them into, except under `--read`.
+    let mut read_buf = vec![0; if opts.read { READ_LEN } else { 0 }];
     let mut sink = DirectSink {
         out: Output::new(opts.digest),
         handle: &handle,
         max_spawned: 0,
         parallel_seen: false,
+        entry: None,
     };
     let mut entries = 0u64;
+    // The index of each entry the ordered walk hands over. The streaming lane
+    // leaves out the entries of no folder, so it takes no such digest.
+    let mut order = (opts.digest && !opts.stream).then(|| reader.entry_order().into_iter());
+    let mut digest_entries = 0u64;
     let mut each = |entry: &sevenz_turbo::ArchiveEntry,
                     rd: &mut dyn sevenz_turbo::EntryRead|
      -> Result<bool, sevenz_turbo::Error> {
+        let file_index = order.as_mut().and_then(Iterator::next);
         if !entry.is_directory() {
             entries += 1;
-            rd.write_rest(&mut sink)?;
+            sink.entry = file_index.map(|_| Sink::default());
+            if opts.read {
+                loop {
+                    let n = match rd.read(&mut read_buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e.into()),
+                    };
+                    sink.write_all(&read_buf[..n])?;
+                }
+            } else {
+                rd.write_rest(&mut sink)?;
+            }
+            if let (Some(file_index), Some(bytes)) = (file_index, sink.entry.take()) {
+                digest_entries = digest_entries.wrapping_add(keyed_digest(file_index, bytes));
+            }
         }
         Ok(true)
     };
@@ -760,6 +1022,12 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
         ("blocks", Json::Int(blocks)),
     ];
     sink.fields(&mut fields);
+    if opts.digest && !opts.stream {
+        fields.push((
+            "digest_entries",
+            Json::Str(format!("{digest_entries:016x}")),
+        ));
+    }
     fields.extend([
         ("parse_seconds", Json::Float(parse)),
         ("verify", Json::Bool(!opts.no_verify)),
@@ -773,6 +1041,12 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
         fields.push(("adaptive", Json::Bool(true)));
         fields.push(("widest_threads", Json::Int(u64::from(widest))));
     }
+    if opts.read {
+        fields.push(("read", Json::Bool(true)));
+    }
+    if opts.fed {
+        fields.push(("fed", Json::Bool(true)));
+    }
     if opts.stream {
         fields.push(("stream", Json::Bool(true)));
         fields.push(("pack_ranges", Json::Int(pack_ranges)));
@@ -783,6 +1057,754 @@ fn decode_turbo(opts: &Opts) -> Result<Fields, String> {
         ledger_fields(&ledger, &mut fields);
     }
     Ok(fields)
+}
+
+/// A full extraction to `--out` through `ArchiveReader::extract_to`, on the
+/// reader `ArchiveReader::open` gives.
+///
+/// No `Lzma2Handle` is taken and no hook is set: either would send a parallel
+/// extraction down a different path from the one a consumer gets. `entries`
+/// and `bytes_out` come from the parsed header, as the sizes of the files the
+/// extraction wrote, so that counting them costs the extraction nothing.
+fn extract(opts: &Opts) -> Result<Fields, String> {
+    let path = archive_path(opts);
+    let out = opts
+        .out
+        .as_ref()
+        .unwrap_or_else(|| usage("--out is required"));
+    missing_or_empty(out)?;
+
+    let threads = opts.threads.max(1);
+    let started = Instant::now();
+    let mut reader = sevenz_turbo::ArchiveReader::open_with_limits(
+        path,
+        fork_password(opts.password.as_deref()),
+        limits(opts),
+    )
+    .map_err(|e| e.to_string())?;
+    let parse = started.elapsed().as_secs_f64();
+    reader.set_threads(threads);
+    reader.extract_to(out).map_err(|e| e.to_string())?;
+
+    let archive = reader.archive();
+    let files = || archive.files.iter().filter(|file| !file.is_directory());
+    let mut fields = vec![
+        ("engine", str("sevenz-turbo")),
+        ("git_commit", str(env!("DECODE_BENCH_GIT_COMMIT"))),
+        ("git_dirty", str(env!("DECODE_BENCH_GIT_DIRTY"))),
+        ("crypto_backend", str(sevenz_turbo::crypto_backend())),
+        ("threads", Json::Int(u64::from(threads))),
+        ("entries", Json::Int(files().count() as u64)),
+        ("blocks", Json::Int(archive.blocks.len() as u64)),
+        ("bytes_out", Json::Int(files().map(|file| file.size).sum())),
+        ("parse_seconds", Json::Float(parse)),
+        ("verify", Json::Bool(true)),
+        by_offset(reader.folders_decoded_by_offset()),
+        by_offset_folders(reader.folders_decoded_by_offset()),
+    ];
+    if let Some(limit) = opts.memory_limit {
+        fields.push(("memory_limit", Json::Int(limit)));
+    }
+    Ok(fields)
+}
+
+/// Whether any folder was decoded by offset, as opposed to asked for so.
+fn by_offset(folders: u64) -> (&'static str, Json) {
+    ("by_offset", Json::Bool(folders > 0))
+}
+
+fn by_offset_folders(folders: u64) -> (&'static str, Json) {
+    ("by_offset_folders", Json::Int(folders))
+}
+
+/// Refuses an `--out` that is anything but missing or an empty directory.
+fn missing_or_empty(out: &Path) -> Result<(), String> {
+    match std::fs::read_dir(out) {
+        Ok(mut dir) => match dir.next() {
+            Some(_) => Err(format!("--out {} is not empty", out.display())),
+            None => Ok(()),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("--out {}: {e}", out.display())),
+    }
+}
+
+type UnorderedReader = sevenz_turbo::ArchiveReader<sevenz_turbo::ReadAtCursor<File>>;
+
+/// The reader as Weaver's 7z run opens it: one positional source, read by a
+/// cursor for the header and handed to the reader for its workers; the end
+/// header held to the memory limit as well as to its own; every other limit
+/// the default. No handle or hook is taken. The archive is a whole file here,
+/// so the reader is told that its input is complete, which Weaver has to say
+/// for itself; `--fed` leaves it unsaid. Weaver may also lend the decoder its
+/// windows and lower the thread count to fit them; that is left out.
+fn open_unordered(opts: &Opts) -> Result<UnorderedReader, sevenz_turbo::Error> {
+    let file = std::sync::Arc::new(File::open(archive_path(opts))?);
+    let mut limits = limits(opts);
+    limits.max_end_header_bytes = limits.max_end_header_bytes.min(limits.memory_limit_bytes);
+    let password = fork_password(opts.password.as_deref());
+    let mut cursor = sevenz_turbo::ReadAtCursor::new(std::sync::Arc::clone(&file));
+    let archive = sevenz_turbo::Archive::read_with_limits(&mut cursor, &password, &limits)?;
+    let mut reader =
+        sevenz_turbo::ArchiveReader::from_archive_with_limits(archive, cursor, password, limits)?;
+    reader.set_positional_source(file);
+    reader.set_threads(opts.threads.max(1));
+    reader.set_verify_checksums(!opts.no_verify);
+    reader.set_input_complete(!opts.fed);
+    Ok(reader)
+}
+
+/// What an unordered walk handed over, counted once a piece.
+#[derive(Default)]
+struct Pieces {
+    entries: u64,
+    bytes: u64,
+    count: u64,
+    largest: u64,
+}
+
+impl Pieces {
+    fn add(&mut self, bytes: &[u8]) {
+        let len = bytes.len() as u64;
+        self.bytes += len;
+        self.count += 1;
+        self.largest = self.largest.max(len);
+    }
+
+    fn fields(
+        &self,
+        opts: &Opts,
+        reader: &UnorderedReader,
+        parse: f64,
+        folders: Option<Folders>,
+    ) -> Fields {
+        let handoff = if sends(opts) { "copy" } else { "count" };
+        let mut fields = vec![
+            ("engine", str("sevenz-turbo")),
+            ("git_commit", str(env!("DECODE_BENCH_GIT_COMMIT"))),
+            ("git_dirty", str(env!("DECODE_BENCH_GIT_DIRTY"))),
+            ("crypto_backend", str(sevenz_turbo::crypto_backend())),
+            ("unordered", Json::Bool(opts.unordered)),
+            by_offset(reader.folders_decoded_by_offset()),
+            by_offset_folders(reader.folders_decoded_by_offset()),
+            ("fed", Json::Bool(opts.fed)),
+            ("coded_only", Json::Bool(opts.coded_only)),
+            ("handoff", str(handoff)),
+            ("threads", Json::Int(u64::from(opts.threads.max(1)))),
+            ("entries", Json::Int(self.entries)),
+            ("blocks", Json::Int(reader.archive().blocks.len() as u64)),
+            ("bytes_out", Json::Int(self.bytes)),
+            ("pieces", Json::Int(self.count)),
+            ("largest_piece", Json::Int(self.largest)),
+            ("parse_seconds", Json::Float(parse)),
+            ("verify", Json::Bool(!opts.no_verify)),
+        ];
+        if let Some(limit) = opts.memory_limit {
+            fields.push(("memory_limit", Json::Int(limit)));
+        }
+        if let Some(folders) = folders {
+            fields.push(("folders_decoded", Json::Int(folders.decoded)));
+            fields.push(("folders_skipped", Json::Int(folders.skipped)));
+        }
+        fields
+    }
+}
+
+/// Whether the pieces go to another thread. An extract's always do.
+fn sends(opts: &Opts) -> bool {
+    opts.out.is_some() || opts.copy || opts.folders || opts.coded_only
+}
+
+/// What either walk tells its callback.
+enum Walked<'a> {
+    Begin {
+        file_index: usize,
+        entry: &'a sevenz_turbo::ArchiveEntry,
+    },
+    Piece {
+        file_index: usize,
+        offset: u64,
+        bytes: &'a [u8],
+    },
+    End {
+        file_index: usize,
+    },
+}
+
+impl<'a> Walked<'a> {
+    fn of(event: sevenz_turbo::UnorderedEntry<'a>) -> Option<Self> {
+        use sevenz_turbo::UnorderedEntry;
+        Some(match event {
+            UnorderedEntry::Begin { file_index, entry } => Walked::Begin { file_index, entry },
+            UnorderedEntry::Data {
+                file_index,
+                offset,
+                bytes,
+            } => Walked::Piece {
+                file_index,
+                offset,
+                bytes,
+            },
+            UnorderedEntry::End { file_index } => Walked::End { file_index },
+            _ => return None,
+        })
+    }
+}
+
+/// How many folders `--folders` or `--coded-only` decoded and left to the
+/// store.
+#[derive(Clone, Copy, Default)]
+struct Folders {
+    decoded: u64,
+    skipped: u64,
+}
+
+/// The walk the options ask for, until `each` says to stop. Says how many
+/// folders were decoded when the walk picks them.
+fn walk<F>(
+    opts: &Opts,
+    reader: &mut UnorderedReader,
+    mut each: F,
+) -> Result<Option<Folders>, sevenz_turbo::Error>
+where
+    F: FnMut(Walked<'_>) -> Result<bool, sevenz_turbo::Error>,
+{
+    if opts.folders {
+        return walk_folders(reader, &mut each).map(Some);
+    }
+    let each =
+        |event: sevenz_turbo::UnorderedEntry<'_>| Walked::of(event).map_or(Ok(true), &mut each);
+    if opts.coded_only {
+        let blocks = &reader.archive().blocks;
+        let coded: Vec<usize> = (0..blocks.len())
+            .filter(|&folder| !is_stored(&blocks[folder]))
+            .collect();
+        let folders = Folders {
+            decoded: coded.len() as u64,
+            skipped: (blocks.len() - coded.len()) as u64,
+        };
+        if opts.by_offset {
+            reader.for_each_entries_by_offset_in(&coded, each)?;
+        } else {
+            reader.for_each_entries_unordered_in(&coded, each)?;
+        }
+        return Ok(Some(folders));
+    }
+    if opts.by_offset {
+        reader.for_each_entries_by_offset(each)?;
+    } else {
+        reader.for_each_entries_unordered(each)?;
+    }
+    Ok(None)
+}
+
+/// Weaver's walk of a set that mixes stored and coded folders: each coded
+/// folder in turn through a `block_decoder` of its own, its entries begun,
+/// written on and ended. Entries of no folder are not met, as Weaver's store
+/// makes them.
+fn walk_folders<F>(
+    reader: &mut UnorderedReader,
+    each: &mut F,
+) -> Result<Folders, sevenz_turbo::Error>
+where
+    F: FnMut(Walked<'_>) -> Result<bool, sevenz_turbo::Error>,
+{
+    let first = reader.archive().stream_map.block_first_file_index.clone();
+    let mut folders = Folders::default();
+    for (folder, &first) in first.iter().enumerate() {
+        if is_stored(&reader.archive().blocks[folder]) {
+            folders.skipped += 1;
+            continue;
+        }
+        folders.decoded += 1;
+        let mut next = first;
+        let go_on = reader
+            .block_decoder(folder)?
+            .for_each_entries_direct(&mut |entry, read| {
+                let file_index = next;
+                next += 1;
+                if !each(Walked::Begin { file_index, entry })? {
+                    return Ok(false);
+                }
+                let mut out = PieceWriter {
+                    each: &mut *each,
+                    file_index,
+                    offset: 0,
+                    stopped: None,
+                };
+                let written = read.write_rest(&mut out);
+                if let Some(answer) = out.stopped.take() {
+                    return answer.map(|()| false);
+                }
+                written?;
+                each(Walked::End { file_index })
+            })?;
+        if !go_on {
+            break;
+        }
+    }
+    Ok(folders)
+}
+
+/// Whether Weaver's store streams the folder itself: Copy, or AES and Copy,
+/// one stream in and one out of each.
+fn is_stored(block: &sevenz_turbo::Block) -> bool {
+    use sevenz_turbo::EncoderMethod;
+    const COPY: &[u8] = EncoderMethod::ID_COPY;
+    const AES: &[u8] = EncoderMethod::ID_AES256_SHA256;
+    let methods: Vec<&[u8]> = block
+        .ordered_coder_iter()
+        .map(|(_, coder)| coder.encoder_method_id())
+        .collect();
+    block
+        .coders
+        .iter()
+        .all(|coder| coder.num_input_streams() == 1 && coder.num_output_streams() == 1)
+        && [&[COPY][..], &[AES, COPY], &[COPY, AES]].contains(&&methods[..])
+}
+
+/// An entry's bytes as the decoder writes them on, each write one piece.
+struct PieceWriter<'a, F> {
+    each: &'a mut F,
+    file_index: usize,
+    offset: u64,
+    /// The callback's own error, or its wish to stop.
+    stopped: Option<Result<(), sevenz_turbo::Error>>,
+}
+
+impl<F> std::io::Write for PieceWriter<'_, F>
+where
+    F: FnMut(Walked<'_>) -> Result<bool, sevenz_turbo::Error>,
+{
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let answer = (self.each)(Walked::Piece {
+            file_index: self.file_index,
+            offset: self.offset,
+            bytes,
+        });
+        self.offset += bytes.len() as u64;
+        self.stopped = match answer {
+            Ok(true) => return Ok(bytes.len()),
+            Ok(false) => Some(Ok(())),
+            Err(error) => Some(Err(error)),
+        };
+        Err(std::io::Error::other("the walk stopped"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The entries begun and not ended, each with its own digest, and the sum of
+/// the ended ones': folders decoded side by side interleave, and an end can
+/// come late.
+#[derive(Default)]
+struct EntryDigests {
+    open: std::collections::HashMap<usize, Sink>,
+    /// The pieces that came before one that goes before them, by entry and
+    /// offset, when the walk may do that.
+    early: Option<std::collections::BTreeMap<(usize, u64), Vec<u8>>>,
+    sum: u64,
+}
+
+impl EntryDigests {
+    fn new(by_offset: bool) -> Self {
+        Self {
+            early: by_offset.then(Default::default),
+            ..Self::default()
+        }
+    }
+
+    fn begin(&mut self, file_index: usize) {
+        self.open.insert(file_index, Sink::default());
+    }
+
+    fn piece(
+        &mut self,
+        file_index: usize,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Result<(), sevenz_turbo::Error> {
+        let sink = self.open.get_mut(&file_index).ok_or(OUT_OF_ORDER)?;
+        if sink.bytes != offset {
+            return match &mut self.early {
+                Some(early) if offset > sink.bytes => {
+                    early.insert((file_index, offset), bytes.to_vec());
+                    Ok(())
+                }
+                _ => Err(OUT_OF_ORDER),
+            };
+        }
+        sink.update(bytes);
+        if let Some(early) = &mut self.early {
+            while let Some(bytes) = early.remove(&(file_index, sink.bytes)) {
+                sink.update(&bytes);
+            }
+        }
+        Ok(())
+    }
+
+    fn end(&mut self, file_index: usize) {
+        if let Some(sink) = self.open.remove(&file_index) {
+            self.sum = self.sum.wrapping_add(keyed_digest(file_index, sink));
+        }
+    }
+
+    fn field(&self, fields: &mut Fields) -> Result<(), String> {
+        if !self.open.is_empty() {
+            return Err(format!("{} entries never ended", self.open.len()));
+        }
+        if self.early.as_ref().is_some_and(|early| !early.is_empty()) {
+            return Err("an entry ended with bytes missing".into());
+        }
+        fields.push(("digest_entries", Json::Str(format!("{:016x}", self.sum))));
+        Ok(())
+    }
+}
+
+/// A full decode on one of Weaver's walks. Each piece is counted and dropped,
+/// or sent to another thread that drops it: see [`sends`]. Without `--digest`
+/// nothing reads the bytes but the copy, so what is timed is the crate and
+/// the handoff.
+fn decode_unordered(opts: &Opts) -> Result<Fields, String> {
+    let started = Instant::now();
+    let mut reader = open_unordered(opts).map_err(|e| e.to_string())?;
+    let parse = started.elapsed().as_secs_f64();
+    if sends(opts) {
+        return decode_sent(opts, &mut reader, parse);
+    }
+
+    let mut pieces = Pieces::default();
+    let mut digests = EntryDigests::new(opts.by_offset);
+    let folders = walk(opts, &mut reader, |event| {
+        match event {
+            Walked::Begin { file_index, entry } => {
+                if !entry.is_directory() {
+                    pieces.entries += 1;
+                    if opts.digest {
+                        digests.begin(file_index);
+                    }
+                }
+            }
+            Walked::Piece {
+                file_index,
+                offset,
+                bytes,
+            } => {
+                pieces.add(bytes);
+                if opts.digest {
+                    digests.piece(file_index, offset, bytes)?;
+                }
+            }
+            Walked::End { file_index } => digests.end(file_index),
+        }
+        Ok(true)
+    })
+    .map_err(|e| e.to_string())?;
+
+    let mut fields = pieces.fields(opts, &reader, parse, folders);
+    if opts.digest {
+        digests.field(&mut fields)?;
+    }
+    Ok(fields)
+}
+
+/// What a decode that sends its pieces tells the thread that takes them.
+enum Sent {
+    Begin(usize),
+    Piece {
+        file_index: usize,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+    End(usize),
+}
+
+/// [`decode_unordered`] with each piece kept and sent, through a channel as
+/// deep as the extract's, to a thread that digests it if asked to and frees
+/// it.
+fn decode_sent(opts: &Opts, reader: &mut UnorderedReader, parse: f64) -> Result<Fields, String> {
+    let mut pieces = Pieces::default();
+    let (send, receive) = std::sync::mpsc::sync_channel(WRITER_QUEUE);
+    let digest = opts.digest;
+    let by_offset = opts.by_offset;
+    let (walked, taken) = std::thread::scope(|scope| {
+        let taker = scope.spawn(move || {
+            let mut digests = EntryDigests::new(by_offset);
+            for message in receive {
+                match message {
+                    Sent::Begin(file_index) if digest => digests.begin(file_index),
+                    Sent::Piece {
+                        file_index,
+                        offset,
+                        bytes,
+                    } if digest => digests.piece(file_index, offset, &bytes)?,
+                    Sent::End(file_index) if digest => digests.end(file_index),
+                    _ => {}
+                }
+            }
+            Ok::<_, sevenz_turbo::Error>(digests)
+        });
+        let walked = walk(opts, reader, |event| {
+            let message = match event {
+                Walked::Begin { entry, .. } if entry.is_directory() => return Ok(true),
+                Walked::Begin { file_index, .. } => {
+                    pieces.entries += 1;
+                    Sent::Begin(file_index)
+                }
+                Walked::Piece {
+                    file_index,
+                    offset,
+                    bytes,
+                } => {
+                    pieces.add(bytes);
+                    Sent::Piece {
+                        file_index,
+                        offset,
+                        bytes: bytes.to_vec(),
+                    }
+                }
+                Walked::End { file_index } => Sent::End(file_index),
+            };
+            // A thread that is gone has failed, and its error is the one told.
+            Ok(send.send(message).is_ok())
+        });
+        drop(send);
+        (walked, taker.join())
+    });
+    let digests = taken
+        .map_err(|_| "the receiving thread panicked".to_string())?
+        .map_err(|e| e.to_string())?;
+    let folders = walked.map_err(|e| e.to_string())?;
+
+    let mut fields = pieces.fields(opts, reader, parse, folders);
+    if digest {
+        digests.field(&mut fields)?;
+    }
+    Ok(fields)
+}
+
+const OUT_OF_ORDER: sevenz_turbo::Error = sevenz_turbo::Error::Other(std::borrow::Cow::Borrowed(
+    "an entry's bytes did not come in order",
+));
+
+/// How many messages may wait for the writer: the capacity of the channel
+/// Weaver's run speaks into.
+const WRITER_QUEUE: usize = 64;
+
+/// What the walk tells the writer thread.
+enum ToWriter {
+    Directory(PathBuf),
+    File {
+        file_index: usize,
+        path: PathBuf,
+        size: u64,
+    },
+    Piece {
+        file_index: usize,
+        offset: u64,
+        bytes: Vec<u8>,
+    },
+}
+
+/// A full extraction on one of Weaver's walks. As in Weaver, the callback
+/// copies each piece whole into an allocation of its own and sends it on, and one
+/// writer thread puts it in the entry's file with one write of that size. Weaver's
+/// pieces pass through its job loop on the way, which also keeps the job's
+/// records; here they go straight to the writer. Weaver writes at the piece's
+/// offset; here the writer checks that the offset is where the file stands.
+///
+/// Directories are made; links and other entries that are not plain files are
+/// left out, as Weaver leaves them out, and counted in `entries_skipped`. No
+/// time, mode or attribute is restored.
+fn extract_unordered(opts: &Opts) -> Result<Fields, String> {
+    let out = opts
+        .out
+        .as_ref()
+        .unwrap_or_else(|| usage("--out is required"));
+    missing_or_empty(out)?;
+
+    let started = Instant::now();
+    let mut reader = open_unordered(opts).map_err(|e| e.to_string())?;
+    let parse = started.elapsed().as_secs_f64();
+
+    let mut pieces = Pieces::default();
+    let mut skipped = 0u64;
+    // Which entries are files being written: the others' bytes are dropped.
+    let mut kept = vec![false; reader.archive().files.len()];
+    let (send, receive) = std::sync::mpsc::sync_channel(WRITER_QUEUE);
+    let digest = opts.digest;
+    let (walked, written) = std::thread::scope(|scope| {
+        let writer = scope.spawn(move || write_entries(out, &receive, digest));
+        let walked = walk(opts, &mut reader, |event| {
+            let message = match event {
+                Walked::Begin { file_index, entry } => {
+                    if entry.is_anti_item() || entry.is_symlink() || !is_plain(entry) {
+                        skipped += 1;
+                        return Ok(true);
+                    }
+                    let path = out.join(relative_path(entry.name())?);
+                    if entry.is_directory() {
+                        ToWriter::Directory(path)
+                    } else {
+                        pieces.entries += 1;
+                        kept[file_index] = true;
+                        ToWriter::File {
+                            file_index,
+                            path,
+                            size: entry.size(),
+                        }
+                    }
+                }
+                Walked::Piece {
+                    file_index,
+                    offset,
+                    bytes,
+                } if kept[file_index] && !bytes.is_empty() => {
+                    pieces.add(bytes);
+                    ToWriter::Piece {
+                        file_index,
+                        offset,
+                        bytes: bytes.to_vec(),
+                    }
+                }
+                _ => return Ok(true),
+            };
+            // A writer that is gone has failed, and its error is the one told.
+            Ok(send.send(message).is_ok())
+        });
+        // The writer ends when nothing more can be sent.
+        drop(send);
+        (walked, writer.join())
+    });
+    let (short, digest_entries) =
+        written.map_err(|_| "the writer thread panicked".to_string())??;
+    let folders = walked.map_err(|e| e.to_string())?;
+    if short > 0 {
+        return Err(format!("{short} files are short of their size"));
+    }
+
+    let mut fields = pieces.fields(opts, &reader, parse, folders);
+    fields.push(("entries_skipped", Json::Int(skipped)));
+    if digest {
+        fields.push((
+            "digest_entries",
+            Json::Str(format!("{digest_entries:016x}")),
+        ));
+    }
+    Ok(fields)
+}
+
+/// The writer thread: makes what it is told to and writes each piece as it
+/// comes. A file is let go at its last byte rather than at its entry's end,
+/// which for a solid folder can come only with the folder's. Returns how many
+/// files are short of their size once nothing more comes, and the files'
+/// `digest_entries` if `digest` asks for it.
+fn write_entries(
+    out: &Path,
+    messages: &std::sync::mpsc::Receiver<ToWriter>,
+    digest: bool,
+) -> Result<(usize, u64), String> {
+    use std::io::Write as _;
+    struct Open {
+        file: File,
+        path: PathBuf,
+        at: u64,
+        size: u64,
+    }
+    let failed = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    std::fs::create_dir_all(out).map_err(|e| failed(out, e))?;
+    let mut open = std::collections::HashMap::<usize, Open>::new();
+    let mut digests = EntryDigests::default();
+    for message in messages {
+        match message {
+            ToWriter::Directory(path) => {
+                std::fs::create_dir_all(&path).map_err(|e| failed(&path, e))?;
+            }
+            ToWriter::File {
+                file_index,
+                path,
+                size,
+            } => {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent).map_err(|e| failed(parent, e))?;
+                }
+                let file = File::create_new(&path).map_err(|e| failed(&path, e))?;
+                if digest {
+                    digests.begin(file_index);
+                }
+                if size > 0 {
+                    let at = 0;
+                    open.insert(
+                        file_index,
+                        Open {
+                            file,
+                            path,
+                            at,
+                            size,
+                        },
+                    );
+                } else {
+                    digests.end(file_index);
+                }
+            }
+            ToWriter::Piece {
+                file_index,
+                offset,
+                bytes,
+            } => {
+                let entry = open
+                    .get_mut(&file_index)
+                    .filter(|entry| entry.at == offset)
+                    .ok_or_else(|| OUT_OF_ORDER.to_string())?;
+                entry
+                    .file
+                    .write_all(&bytes)
+                    .map_err(|e| failed(&entry.path, e))?;
+                entry.at += bytes.len() as u64;
+                if digest {
+                    digests
+                        .piece(file_index, offset, &bytes)
+                        .map_err(|e| e.to_string())?;
+                }
+                if entry.at >= entry.size {
+                    digests.end(file_index);
+                    open.remove(&file_index);
+                }
+            }
+        }
+    }
+    Ok((open.len(), digests.sum))
+}
+
+/// Whether Weaver takes the entry for a file or a directory: a mode that says
+/// anything else (a device, a socket) is no member.
+fn is_plain(entry: &sevenz_turbo::ArchiveEntry) -> bool {
+    const KIND: u32 = 0o170_000;
+    const FILE: u32 = 0o100_000;
+    entry.is_directory()
+        || entry
+            .unix_mode()
+            .is_none_or(|mode| matches!(mode & KIND, 0 | FILE))
+}
+
+/// An entry's name as a path that stays under `--out`. The name comes from
+/// the archive, so one that is absolute, climbs, or names a drive or a stream
+/// is refused. Files are made with `create_new` and no links are, so a name
+/// under `--out` cannot lead out of it.
+fn relative_path(name: &str) -> Result<PathBuf, sevenz_turbo::Error> {
+    use std::path::Component;
+    let path = Path::new(name);
+    let normal = path
+        .components()
+        .all(|part| matches!(part, Component::Normal(_)));
+    if name.is_empty() || !normal || (cfg!(windows) && name.contains(':')) {
+        return Err(sevenz_turbo::Error::Other(
+            format!("entry name {name:?} does not stay under --out").into(),
+        ));
+    }
+    Ok(path.to_path_buf())
 }
 
 /// The reader's ledger of its parallel LZMA2 decode, as `ledger_*` fields.
@@ -1036,6 +2058,28 @@ impl Read for LazyFile {
     }
 }
 
+/// The filter `--filter` names.
+fn filter_before(name: &str) -> Option<sevenz_turbo::EncoderConfiguration> {
+    use sevenz_turbo::{EncoderMethod, encoder_options::DeltaOptions};
+
+    Some(match name {
+        "x86" => EncoderMethod::BCJ_X86_FILTER.into(),
+        "arm64" => EncoderMethod::BCJ_ARM64_FILTER.into(),
+        "delta4" => DeltaOptions::from_distance(4).into(),
+        "bcj2" => EncoderMethod::BCJ2_FILTER.into(),
+        _ => return None,
+    })
+}
+
+/// `--filter` as the JSON names it.
+fn filter_name(opts: &Opts) -> &str {
+    if opts.filter.is_empty() {
+        "none"
+    } else {
+        &opts.filter
+    }
+}
+
 /// The largest solid block the crate's own `push_source_path` builds.
 const MAX_SOLID_BLOCK: u64 = 4 << 30;
 
@@ -1045,7 +2089,8 @@ const MAX_SOLID_BLOCK: u64 = 4 << 30;
 /// `--filter bcj2` writes the BCJ2 chain 7zz writes for `-mf=BCJ2`: BCJ2
 /// first, its main stream into LZMA2 at `--level`, and its call and jump
 /// streams into the crate's own LZMA side coders. The crate does not combine
-/// BCJ2 with AES, so the two are refused together.
+/// BCJ2 with AES, so the two are refused together. `--filter x86`, `arm64` and
+/// `delta4` put that one filter before LZMA2.
 ///
 /// The members are walked once, before encoding, and that walk is where the
 /// reported file and byte counts come from: there is no second pass over the
@@ -1064,23 +2109,22 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
     let threads = opts.threads.max(1);
     let dict = EncoderOptions::from(Lzma2Options::from_level(opts.level)).get_lzma_dict_size();
     let block = mt_block_size(dict);
-    let lzma2 = if threads > 1 {
+    let mut lzma2 = if threads > 1 {
         Lzma2Options::from_level_mt(opts.level, threads, block)
     } else {
         Lzma2Options::from_level(opts.level)
     };
+    lzma2.set_memory_limit(opts.encode_memory_limit.unwrap_or(u64::MAX));
+    lzma2.set_store_incompressible(opts.store_incompressible);
     let mut methods = Vec::new();
     if let Some(password) = opts.password.as_deref() {
         methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
     }
     methods.push(lzma2.into());
-    let bcj2 = opts.filter == "bcj2";
-    if bcj2 {
-        if opts.password.is_some() {
-            return Err("--filter bcj2 cannot be combined with --password".into());
-        }
-        methods.push(sevenz_turbo::EncoderMethod::BCJ2_FILTER.into());
+    if opts.filter == "bcj2" && opts.password.is_some() {
+        return Err("--filter bcj2 cannot be combined with --password".into());
     }
+    methods.extend(filter_before(&opts.filter));
 
     let members = source_members(input)?;
     let files = members.len() as u64;
@@ -1151,7 +2195,7 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
     writer.finish().map_err(|e| e.to_string())?;
 
     let bytes_out = std::fs::metadata(out).map_err(|e| e.to_string())?.len();
-    Ok(vec![
+    let mut fields = vec![
         ("engine", str("sevenz-turbo")),
         ("crypto_backend", str(sevenz_turbo::crypto_backend())),
         ("threads", Json::Int(u64::from(threads))),
@@ -1159,18 +2203,283 @@ fn encode(opts: &Opts) -> Result<Fields, String> {
         ("dictionary", Json::Int(u64::from(dict))),
         ("block_size", Json::Int(if threads > 1 { block } else { 0 })),
         ("solid", Json::Bool(!opts.non_solid)),
-        ("filter", str(if bcj2 { "bcj2" } else { "none" })),
+        ("filter", str(filter_name(opts))),
+        (
+            "store_incompressible",
+            Json::Bool(opts.store_incompressible),
+        ),
         ("encrypted", Json::Bool(opts.password.is_some())),
         ("files", Json::Int(files)),
         ("bytes_in", Json::Int(bytes_in)),
         ("bytes_out", Json::Int(bytes_out)),
-    ])
+    ];
+    if let Some(limit) = opts.encode_memory_limit {
+        fields.push(("encode_memory_limit", Json::Int(limit)));
+    }
+    Ok(fields)
+}
+
+/// Writes an archive of `--input` through the crate's own tree helpers, which
+/// walk the source themselves; `encode` above does its own walk. `--route`
+/// picks `push_source_path` (`solid`, the default),
+/// `push_source_path_non_solid` (`non-solid`) or `compress`, which takes no
+/// coder settings. LZMA2 at `--level` on one thread, or stored with `--store`,
+/// where the walk and the opens are a larger share of the run; AES-256 over
+/// either with `--password`.
+///
+/// `--route stored` is a posting client's route instead: each member, in name
+/// order, goes through `start_stored_entry` and 1 MiB `write_stored` calls.
+/// `--route streamed` and `--route mixed` are the rest of it, and `--route
+/// streamed-at` is `streamed` with members read by position: see
+/// [`post_members`].
+///
+/// `--lz4-frame` codes `solid` and `non-solid` with LZ4 in frames of that size
+/// (64 KiB at least) in place of LZMA2.
+fn tree(opts: &Opts) -> Result<Fields, String> {
+    use sevenz_turbo::encoder_options::{AesEncoderOptions, Lzma2Options};
+
+    let input = opts
+        .input
+        .as_ref()
+        .unwrap_or_else(|| usage("--input is required"));
+    let out = opts
+        .out
+        .as_ref()
+        .unwrap_or_else(|| usage("--out is required"));
+    let route = match opts.route.as_str() {
+        "" => "solid",
+        route => route,
+    };
+    let posts = matches!(route, "streamed" | "streamed-at" | "mixed");
+    if opts.store_incompressible
+        && (opts.store || !matches!(route, "streamed" | "streamed-at" | "mixed" | "non-solid"))
+    {
+        usage(
+            "--store-incompressible goes with --route streamed, streamed-at, mixed or non-solid, without --store",
+        );
+    }
+    if !opts.filter.is_empty()
+        && (opts.filter == "bcj2"
+            || opts.store
+            || opts.store_incompressible
+            || matches!(route, "stored" | "compress"))
+    {
+        usage(
+            "tree takes --filter x86, arm64 or delta4 where it codes, without --store-incompressible",
+        );
+    }
+    if opts.lz4_frame.is_some()
+        && (opts.store
+            || opts.store_incompressible
+            || !opts.filter.is_empty()
+            || !matches!(route, "solid" | "non-solid"))
+    {
+        usage("--lz4-frame goes with --route solid or non-solid, and no other coder option");
+    }
+    if opts.encode_memory_limit.is_some() && !posts {
+        // The other routes store, or code on one thread.
+        usage("--encode-memory-limit goes with --route streamed, streamed-at or mixed");
+    }
+    if route == "compress" {
+        if opts.store || opts.password.is_some() {
+            usage("--route compress takes no --store or --password");
+        }
+        sevenz_turbo::compress_to_path(input, out).map_err(|e| e.to_string())?;
+    } else if posts {
+        if opts.store {
+            usage("--route streamed, streamed-at and mixed take no --store");
+        }
+        if route == "streamed-at" && opts.password.is_some() {
+            usage("--route streamed-at takes no --password");
+        }
+        post_members(opts, &source_members(input)?, out, route)?;
+    } else {
+        let mut writer = sevenz_turbo::ArchiveWriter::create(out).map_err(|e| e.to_string())?;
+        let mut methods = Vec::new();
+        if let Some(password) = opts.password.as_deref() {
+            methods.push(AesEncoderOptions::new(sevenz_turbo::Password::from(password)).into());
+        }
+        methods.push(if opts.store || route == "stored" {
+            sevenz_turbo::EncoderMethod::COPY.into()
+        } else if let Some(frame) = opts.lz4_frame {
+            sevenz_turbo::encoder_options::Lz4Options::default()
+                .with_skippable_frame_size(frame)
+                .into()
+        } else {
+            let mut options = Lzma2Options::from_level(opts.level);
+            options.set_store_incompressible(opts.store_incompressible);
+            options.into()
+        });
+        methods.extend(filter_before(&opts.filter));
+        writer.set_content_methods(methods);
+        match route {
+            "solid" => {
+                writer
+                    .push_source_path(input, |_| true)
+                    .map_err(|e| e.to_string())?;
+            }
+            "non-solid" => {
+                writer
+                    .push_source_path_non_solid(input, |_| true)
+                    .map_err(|e| e.to_string())?;
+            }
+            "stored" => {
+                let members = source_members(input)?;
+                store_members(&mut writer, &members.iter().collect::<Vec<_>>())?;
+            }
+            other => usage(&format!("unknown route {other}")),
+        }
+        writer.finish().map_err(|e| e.to_string())?;
+    }
+    let bytes_out = std::fs::metadata(out).map_err(|e| e.to_string())?.len();
+    let mut fields = vec![
+        ("engine", str("sevenz-turbo")),
+        ("route", str(route)),
+        ("store", Json::Bool(opts.store || route == "stored")),
+        ("filter", str(filter_name(opts))),
+        (
+            "store_incompressible",
+            Json::Bool(opts.store_incompressible),
+        ),
+        ("encrypted", Json::Bool(opts.password.is_some())),
+        ("bytes_out", Json::Int(bytes_out)),
+    ];
+    if let Some(limit) = opts.encode_memory_limit {
+        fields.push(("encode_memory_limit", Json::Int(limit)));
+    }
+    if let Some(frame) = opts.lz4_frame {
+        fields.push(("lz4_frame", Json::Int(u64::from(frame))));
+    }
+    Ok(fields)
+}
+
+/// Writes an archive of `members` as a posting client lays one out: the stored
+/// members first, then a block of LZMA2 at `--level` for each of the others,
+/// coded with `stream_block` straight into its place in the file before the
+/// stored members are written. With `mixed` every other member is stored;
+/// without it none is. A member shorter than one LZMA2 block, and every
+/// member at `--threads 1`, is coded on one thread. With
+/// `--store-incompressible` a member whose start looks incompressible is
+/// stored by `stream_block` instead. The `streamed-at` route is `streamed`
+/// through `stream_block_at`, whose block threads read the files themselves.
+fn post_members(opts: &Opts, members: &[Member], out: &Path, route: &str) -> Result<(), String> {
+    use sevenz_turbo::encoder_options::{AesEncoderOptions, EncoderOptions, Lzma2Options};
+    use sevenz_turbo::{
+        ArchiveEntry, ArchiveWriter, BlockIv, EncoderConfiguration, EncoderMethod, SourceReader,
+        stream_block, stream_block_at,
+    };
+
+    let entry = |m: &Member| ArchiveEntry::from_metadata(&m.meta, m.name.clone());
+    // One set of AES options, so that one key is derived for the archive.
+    let aes = opts
+        .password
+        .as_deref()
+        .map(|password| AesEncoderOptions::new(sevenz_turbo::Password::from(password)));
+    let chain = |coder: EncoderConfiguration| -> Vec<EncoderConfiguration> {
+        aes.iter().cloned().map(Into::into).chain([coder]).collect()
+    };
+    let (full, empty): (Vec<&Member>, Vec<&Member>) = members.iter().partition(|m| m.size > 0);
+    let (mut stored, mut coded) = (Vec::new(), Vec::new());
+    for (i, member) in full.into_iter().enumerate() {
+        if route == "mixed" && i % 2 == 0 {
+            stored.push(member);
+        } else {
+            coded.push(member);
+        }
+    }
+
+    let mut writer = ArchiveWriter::create(out).map_err(|e| e.to_string())?;
+    writer.set_content_methods(chain(EncoderMethod::COPY.into()));
+    writer.set_store_header(true);
+    // The blocks follow the 32-byte start header and the stored members.
+    let mut at = 32;
+    for member in &stored {
+        at += writer
+            .stored_packed_len(member.size)
+            .map_err(|e| e.to_string())?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(out)
+        .map_err(|e| e.to_string())?;
+    file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+    let single = Lzma2Options::from_level(opts.level);
+    let block = mt_block_size(EncoderOptions::from(single.clone()).get_lzma_dict_size());
+    let mut blocks = Vec::with_capacity(coded.len());
+    for member in coded {
+        let mut options = if opts.threads <= 1 || member.size < block {
+            single.clone()
+        } else {
+            let threads = member.size.div_ceil(block).min(u64::from(opts.threads)) as u32;
+            Lzma2Options::from_level_mt(opts.level, threads, block)
+        };
+        options.set_store_incompressible(opts.store_incompressible);
+        options.set_memory_limit(opts.encode_memory_limit.unwrap_or(u64::MAX));
+        let source = File::open(&member.path).map_err(|e| e.to_string())?;
+        let methods = std::sync::Arc::new(
+            chain(options.into())
+                .into_iter()
+                .chain(filter_before(&opts.filter))
+                .collect::<Vec<_>>(),
+        );
+        let block = if route == "streamed-at" {
+            stream_block_at(methods, vec![entry(member)], vec![source], &mut file)
+        } else {
+            stream_block(
+                methods,
+                vec![entry(member)],
+                vec![SourceReader::new(source)],
+                BlockIv::Random,
+                &mut file,
+            )
+        };
+        blocks.push(block.map_err(|e| e.to_string())?);
+    }
+    store_members(&mut writer, &stored)?;
+    for block in blocks {
+        writer
+            .push_streamed_block(block)
+            .map_err(|e| e.to_string())?;
+    }
+    for member in empty {
+        writer
+            .push_archive_entry::<&[u8]>(entry(member), None)
+            .map_err(|e| e.to_string())?;
+    }
+    writer.finish().map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Writes `members` a megabyte at a time through the stored-entry calls.
+fn store_members(
+    writer: &mut sevenz_turbo::ArchiveWriter<File>,
+    members: &[&Member],
+) -> Result<(), String> {
+    let mut chunk = vec![0u8; 1 << 20];
+    for member in members {
+        let entry = sevenz_turbo::ArchiveEntry::from_metadata(&member.meta, member.name.clone());
+        let mut source = File::open(&member.path).map_err(|e| e.to_string())?;
+        writer
+            .start_stored_entry(entry)
+            .map_err(|e| e.to_string())?;
+        loop {
+            let n = source.read(&mut chunk).map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            writer
+                .write_stored(&chunk[..n])
+                .map_err(|e| e.to_string())?;
+        }
+        writer.finish_stored_entry().map_err(|e| e.to_string())?;
+    }
+    Ok(())
 }
 
 /// The same encode through upstream `sevenz-rust2` 0.22.2, the secondary
 /// reference, for what it can write: LZMA2 at `--level` from the same xz
 /// preset table, solid or not, AES-256 with an encrypted header. It has no
-/// BCJ2 encoder, so `--filter bcj2` is refused.
+/// BCJ2 encoder, and no other filter is set up here, so `--filter` is refused.
 ///
 /// Solid, it is `push_archive_entries` under the same 4 GiB block rule, with
 /// LZMA2's own multi-threaded encoder at the crate's block size when
@@ -1186,8 +2495,8 @@ fn encode_upstream(opts: &Opts) -> Result<Fields, String> {
 
     use sevenz_rust2::encoder_options::{AesEncoderOptions, Lzma2Options};
 
-    if opts.filter == "bcj2" {
-        return Err("sevenz-rust2 0.22.2 has no BCJ2 encoder".into());
+    if !opts.filter.is_empty() {
+        return Err("--filter goes with --engine turbo".into());
     }
     let input = opts
         .input
@@ -1400,6 +2709,256 @@ mod tests {
         }
     }
 
+    /// `--read` gives the bytes the hand-over gives, for entries shorter and
+    /// longer than its buffer and folders with and without a filter.
+    #[test]
+    fn a_decode_that_reads_gives_the_same_bytes() {
+        use sevenz_turbo::{
+            ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod,
+            encoder_options::{DeltaOptions, Lzma2Options},
+        };
+
+        let scratch = Scratch::new("read");
+        let path = scratch.0.join("a.7z");
+        let lzma2 = || EncoderConfiguration::from(Lzma2Options::from_level(1));
+        let mut writer = ArchiveWriter::create(&path).unwrap();
+        let mut total = 0;
+        for (index, methods) in [
+            vec![EncoderConfiguration::new(EncoderMethod::COPY)],
+            vec![lzma2()],
+            vec![
+                EncoderConfiguration::new(EncoderMethod::BCJ_X86_FILTER),
+                lzma2(),
+            ],
+            vec![
+                EncoderConfiguration::new(EncoderMethod::BCJ_ARM64_FILTER),
+                lzma2(),
+            ],
+            vec![DeltaOptions::from_distance(4).into(), lzma2()],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writer.set_content_methods(methods);
+            for len in [70_001, 2_500_003] {
+                let data: Vec<u8> = (0..len)
+                    .map(|i| if i % 5 == 0 { 0xE8 } else { (i / 7) as u8 })
+                    .collect();
+                total += len;
+                writer
+                    .push_archive_entry(
+                        ArchiveEntry::new_file(&format!("{index}/{len}")),
+                        Some(data.as_slice()),
+                    )
+                    .unwrap();
+            }
+        }
+        writer.finish().unwrap();
+
+        let text = |fields: &super::Fields, key: &str| {
+            fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| match value {
+                    super::Json::Str(text) => text.clone(),
+                    super::Json::Int(n) => n.to_string(),
+                    _ => panic!("{key}"),
+                })
+        };
+        for (threads, stream) in [(1, false), (4, false), (1, true)] {
+            let run = |read| {
+                super::decode_turbo(&Opts {
+                    archive: Some(path.clone()),
+                    digest: true,
+                    threads,
+                    stream,
+                    read,
+                    ..Opts::default()
+                })
+                .unwrap()
+            };
+            let (handed, read) = (run(false), run(true));
+            assert_eq!(text(&read, "bytes_out"), Some(total.to_string()));
+            for key in ["entries", "bytes_out", "digest", "digest_entries"] {
+                assert_eq!(text(&read, key), text(&handed, key), "{key}");
+            }
+        }
+    }
+
+    /// Every walk of an archive that mixes stored, encrypted and LZMA2
+    /// folders gives the same digest, whatever becomes of the pieces, and
+    /// `--folders` and `--coded-only` decode the coded ones only.
+    #[test]
+    fn the_walks_agree_however_the_pieces_are_handed_over() {
+        use sevenz_turbo::{
+            ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod, Password,
+            encoder_options::{AesEncoderOptions, Lzma2Options},
+        };
+
+        let scratch = Scratch::new("walks");
+        let copy = || EncoderConfiguration::new(EncoderMethod::COPY);
+        let lzma2 = || EncoderConfiguration::from(Lzma2Options::from_level(1));
+        let aes = || AesEncoderOptions::new(Password::from("walks")).into();
+        let write = |name: &str, folders: &[Vec<EncoderConfiguration>]| {
+            let path = scratch.0.join(name);
+            let mut writer = ArchiveWriter::create(&path).unwrap();
+            for (index, methods) in folders.iter().enumerate() {
+                writer.set_content_methods(methods.clone());
+                let len = [2_500_000, 70_000, 0][index % 3];
+                let data: Vec<u8> = (0..len).map(|i| (i * (index + 3) / 7) as u8).collect();
+                writer
+                    .push_archive_entry(
+                        ArchiveEntry::new_file(&format!("dir/{index}")),
+                        (len > 0).then_some(data.as_slice()),
+                    )
+                    .unwrap();
+            }
+            writer.finish().unwrap();
+            path
+        };
+        let mixed = write(
+            "mixed.7z",
+            &[
+                vec![copy()],
+                vec![lzma2()],
+                vec![copy()],
+                vec![aes(), lzma2()],
+                vec![aes(), copy()],
+                vec![lzma2()],
+                vec![lzma2()],
+            ],
+        );
+        // The first folder is three runs.
+        let mut runs = Lzma2Options::from_level_mt(1, 2, 1 << 20);
+        runs.set_dictionary_size(1 << 16);
+        let coded = write("coded.7z", &[vec![runs.into()], vec![aes(), lzma2()]]);
+
+        let text = |fields: &super::Fields, key: &str| {
+            fields
+                .iter()
+                .find(|(name, _)| *name == key)
+                .map(|(_, value)| match value {
+                    super::Json::Str(text) => text.clone(),
+                    super::Json::Int(n) => n.to_string(),
+                    _ => panic!("{key}"),
+                })
+        };
+        let mut runs = 0;
+        for (archive, threads) in [(&mixed, 1), (&mixed, 4), (&coded, 1), (&coded, 4)] {
+            let base = || Opts {
+                archive: Some(archive.clone()),
+                password: Some("walks".into()),
+                memory_limit: Some(1 << 30),
+                digest: true,
+                threads,
+                ..Opts::default()
+            };
+            let mut seen = [None, None];
+            for (folders, coded_only) in [(false, false), (true, false), (false, true)] {
+                let coded_folders = folders || coded_only;
+                for copy in [false, true] {
+                    if copy && coded_folders {
+                        continue;
+                    }
+                    runs += 1;
+                    let walk = |out: Option<PathBuf>| Opts {
+                        unordered: !folders,
+                        folders,
+                        coded_only,
+                        copy: copy && out.is_none(),
+                        out,
+                        ..base()
+                    };
+                    let decoded = super::decode_unordered(&walk(None)).unwrap();
+                    if !folders {
+                        let by_offset = super::decode_unordered(&Opts {
+                            by_offset: true,
+                            ..walk(None)
+                        })
+                        .unwrap();
+                        for key in ["digest_entries", "bytes_out", "entries", "folders_decoded"] {
+                            assert_eq!(text(&by_offset, key), text(&decoded, key), "{key}");
+                        }
+                    }
+                    let fed = super::decode_unordered(&Opts {
+                        fed: true,
+                        ..walk(None)
+                    })
+                    .unwrap();
+                    for key in ["digest_entries", "bytes_out", "entries", "folders_decoded"] {
+                        assert_eq!(text(&fed, key), text(&decoded, key), "{key}, fed");
+                    }
+                    let out = scratch.0.join(format!("out-{runs}"));
+                    let extracted = super::extract_unordered(&walk(Some(out))).unwrap();
+                    let digest = text(&decoded, "digest_entries").unwrap();
+                    assert_eq!(text(&extracted, "digest_entries"), Some(digest.clone()));
+                    assert_eq!(text(&extracted, "bytes_out"), text(&decoded, "bytes_out"));
+                    let want = match (coded_folders, archive == &mixed) {
+                        (false, _) => (None, None),
+                        (true, true) => (Some("3"), Some("2")),
+                        (true, false) => (Some("2"), Some("0")),
+                    };
+                    assert_eq!(text(&decoded, "folders_decoded").as_deref(), want.0);
+                    assert_eq!(text(&decoded, "folders_skipped").as_deref(), want.1);
+                    let first = seen[usize::from(coded_folders)].get_or_insert(digest.clone());
+                    assert_eq!(*first, digest);
+                }
+            }
+            assert_eq!(seen[0] == seen[1], archive == &coded);
+        }
+    }
+
+    /// `by_offset` is what was done and not what was asked for.
+    #[test]
+    fn the_json_says_whether_a_folder_went_by_offset() {
+        use sevenz_turbo::{
+            ArchiveEntry, ArchiveWriter, Password,
+            encoder_options::{AesEncoderOptions, Lzma2Options},
+        };
+
+        let scratch = Scratch::new("by-offset");
+        let path = scratch.0.join("sealed.7z");
+        let mut runs = Lzma2Options::from_level_mt(1, 2, 1 << 20);
+        runs.set_dictionary_size(1 << 16);
+        let mut writer = ArchiveWriter::create(&path).unwrap();
+        writer.set_content_methods(vec![
+            AesEncoderOptions::new(Password::from("sealed")).into(),
+            runs.into(),
+        ]);
+        let data: Vec<u8> = (0..10_000_000u32).map(|i| (i / 7) as u8).collect();
+        writer
+            .push_archive_entry(ArchiveEntry::new_file("file"), Some(data.as_slice()))
+            .unwrap();
+        writer.finish().unwrap();
+
+        let said = |fields: super::Fields| {
+            let find = |key| fields.iter().find(|(name, _)| *name == key).unwrap();
+            match (&find("by_offset").1, &find("by_offset_folders").1) {
+                (super::Json::Bool(any), super::Json::Int(folders)) => (*any, *folders),
+                _ => panic!("another type"),
+            }
+        };
+        for (threads, want) in [(1, (false, 0)), (2, (true, 1))] {
+            let opts = |by_offset, out: Option<PathBuf>| Opts {
+                archive: Some(path.clone()),
+                password: Some("sealed".into()),
+                unordered: true,
+                by_offset,
+                threads,
+                out,
+                ..Opts::default()
+            };
+            assert_eq!(
+                said(super::decode_unordered(&opts(true, None)).unwrap()),
+                want
+            );
+            let in_order = super::decode_unordered(&opts(false, None)).unwrap();
+            assert_eq!(said(in_order), (false, 0));
+            let out = scratch.0.join(format!("out-{threads}"));
+            assert_eq!(said(super::extract(&opts(false, Some(out))).unwrap()), want);
+        }
+    }
+
     fn tree(root: &std::path::Path) {
         for (name, bytes) in [
             ("zeta.txt", &b"zeta"[..]),
@@ -1455,6 +3014,196 @@ mod tests {
                 ["alpha/a.bin", "alpha/b.bin", "mid/.nested-dot", "zeta.txt"],
                 "non_solid {non_solid}"
             );
+        }
+    }
+
+    /// The posting client's routes, plain and encrypted, write every member
+    /// and read back to the same bytes.
+    #[test]
+    fn a_posted_tree_round_trips() {
+        let scratch = Scratch::new("tree-posted");
+        let input = scratch.0.join("src");
+        tree(&input);
+        std::fs::write(input.join("empty"), b"").unwrap();
+        for (route, password) in ["stored", "streamed", "mixed"]
+            .into_iter()
+            .flat_map(|route| [(route, None), (route, Some("p"))])
+            .chain([("streamed-at", None)])
+        {
+            let out = scratch.0.join(format!("{route}-{}.7z", password.is_some()));
+            let opts = Opts {
+                input: Some(input.clone()),
+                out: Some(out.clone()),
+                route: route.into(),
+                level: 3,
+                password: password.map(str::to_string),
+                ..Opts::default()
+            };
+            super::tree(&opts).unwrap();
+            let password =
+                password.map_or_else(sevenz_turbo::Password::empty, sevenz_turbo::Password::from);
+            let mut reader = sevenz_turbo::ArchiveReader::open(&out, password).unwrap();
+            for (name, bytes) in [
+                ("alpha/a.bin", &b"a"[..]),
+                ("alpha/b.bin", b"bb"),
+                ("empty", b""),
+                ("mid/.nested-dot", b"kept"),
+                ("zeta.txt", b"zeta"),
+            ] {
+                let found = reader
+                    .archive()
+                    .files
+                    .iter()
+                    .map(|f| f.name.clone())
+                    .find(|n| n.replace('\\', "/") == name)
+                    .unwrap();
+                assert_eq!(reader.read_file(&found).unwrap(), bytes, "{route} {name}");
+            }
+        }
+    }
+
+    /// `--store-incompressible` stores the member that does not compress and
+    /// codes the other.
+    #[test]
+    fn a_posted_tree_stores_what_does_not_compress() {
+        let scratch = Scratch::new("tree-store-incompressible");
+        let input = scratch.0.join("src");
+        std::fs::create_dir_all(&input).unwrap();
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let noise: Vec<u8> = (0..300_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect();
+        std::fs::write(input.join("noise.bin"), &noise).unwrap();
+        std::fs::write(input.join("zeros.bin"), vec![0; 300_000]).unwrap();
+        for (route, threads) in [
+            ("streamed", 1),
+            ("streamed", 4),
+            ("streamed-at", 1),
+            ("streamed-at", 4),
+            ("non-solid", 1),
+            ("encode", 1),
+            ("encode", 4),
+        ] {
+            let out = scratch.0.join(format!("{route}-{threads}.7z"));
+            let mut opts = Opts {
+                input: Some(input.clone()),
+                out: Some(out.clone()),
+                level: 3,
+                threads,
+                store_incompressible: true,
+                ..Opts::default()
+            };
+            if route == "encode" {
+                opts.non_solid = true;
+                encode(&opts).unwrap();
+            } else {
+                opts.route = route.into();
+                super::tree(&opts).unwrap();
+            }
+            let mut reader =
+                sevenz_turbo::ArchiveReader::open(&out, sevenz_turbo::Password::empty()).unwrap();
+            let mut coders: Vec<_> = reader
+                .archive()
+                .blocks
+                .iter()
+                .map(|block| block.coders[0].encoder_method_id().to_vec())
+                .collect();
+            // The crate's own walk takes the files as the directory lists them.
+            coders.sort();
+            assert_eq!(
+                coders,
+                [
+                    sevenz_turbo::EncoderMethod::ID_COPY,
+                    sevenz_turbo::EncoderMethod::ID_LZMA2
+                ],
+                "{route}"
+            );
+            assert_eq!(reader.read_file("noise.bin").unwrap(), noise);
+        }
+    }
+
+    /// Every encode that takes one filter puts it before LZMA2, and the
+    /// members read back.
+    #[test]
+    fn a_filtered_encode_writes_the_filter_and_round_trips() {
+        let scratch = Scratch::new("encode-filter");
+        let input = scratch.0.join("src");
+        std::fs::create_dir_all(&input).unwrap();
+        let code: Vec<u8> = (0u32..60_000)
+            .flat_map(|i| ((i % 977).wrapping_mul(0x0100_0501) ^ 0x9400_00E8).to_le_bytes())
+            .collect();
+        std::fs::write(input.join("code.bin"), &code).unwrap();
+        for filter in ["x86", "arm64", "delta4"] {
+            for (route, threads) in [
+                ("solid", 1),
+                ("non-solid", 1),
+                ("streamed", 4),
+                ("encode", 1),
+                ("encode", 4),
+            ] {
+                let out = scratch.0.join(format!("{filter}-{route}-{threads}.7z"));
+                let mut opts = Opts {
+                    input: Some(input.clone()),
+                    out: Some(out.clone()),
+                    level: 3,
+                    threads,
+                    filter: filter.into(),
+                    ..Opts::default()
+                };
+                if route == "encode" {
+                    encode(&opts).unwrap();
+                } else {
+                    opts.route = route.into();
+                    super::tree(&opts).unwrap();
+                }
+                let mut reader =
+                    sevenz_turbo::ArchiveReader::open(&out, sevenz_turbo::Password::empty())
+                        .unwrap();
+                let coders = reader.archive().block_coders(0);
+                assert_eq!(coders.len(), 2, "{filter} {route}");
+                assert_eq!(
+                    coders[1].encoder_method_id(),
+                    super::filter_before(filter).unwrap().method.id(),
+                    "{filter} {route}"
+                );
+                assert_eq!(reader.read_file("code.bin").unwrap(), code);
+            }
+        }
+    }
+
+    /// A tree coded in LZ4 frames holds LZ4 folders that read back.
+    #[test]
+    fn an_lz4_tree_round_trips() {
+        let scratch = Scratch::new("tree-lz4");
+        let input = scratch.0.join("src");
+        std::fs::create_dir_all(&input).unwrap();
+        let bytes: Vec<u8> = (0u32..600_000)
+            .flat_map(|i| (i / 7).to_le_bytes())
+            .collect();
+        std::fs::write(input.join("a.bin"), &bytes).unwrap();
+        for route in ["solid", "non-solid"] {
+            let out = scratch.0.join(format!("{route}.7z"));
+            let opts = Opts {
+                input: Some(input.clone()),
+                out: Some(out.clone()),
+                route: route.into(),
+                lz4_frame: Some(1 << 20),
+                ..Opts::default()
+            };
+            super::tree(&opts).unwrap();
+            let mut reader =
+                sevenz_turbo::ArchiveReader::open(&out, sevenz_turbo::Password::empty()).unwrap();
+            assert_eq!(
+                reader.archive().block_coders(0)[0].encoder_method_id(),
+                sevenz_turbo::EncoderMethod::ID_LZ4,
+                "{route}"
+            );
+            assert_eq!(reader.read_file("a.bin").unwrap(), bytes);
         }
     }
 

@@ -9,7 +9,7 @@ readme = "README.md"
 repository = "https://github.com/scryer-media/sevenz-turbo"
 # Raised from upstream's 1.93: `lzma-turbo` requires 1.95.
 rust-version = "1.95"
-version = "0.31.10"
+version = "0.32.0"
 # Repository scaffolding that has no business in the crate archive.
 exclude = [".github/", ".githooks/", ".gitleaks.toml", ".gitattributes", "renovate.json", "AGENTS.md", ".cargo/", "xtask/", "rust-toolchain.toml"]
 
@@ -41,7 +41,9 @@ aes256_wasm = ["aes256", "getrandom/wasm_js"]
 # encoder's AES follows the same choice: `aes`/`cbc` come in only through
 # `native-crypto`, so `compress` adds no RustCrypto AES to an AWS-LC build.
 aws-lc-crypto = ["dep:aws-lc-rs", "lzma-turbo/crypto"]
-native-crypto = ["dep:aes", "dep:cbc", "lzma-turbo/native-crypto"]
+# On wasm32 it also brings `aes-wasm-turbo`, which is the AES of a build with
+# `simd128`; without `simd128` the AES stays RustCrypto's.
+native-crypto = ["dep:aes", "dep:cbc", "dep:aes-wasm-turbo", "lzma-turbo/native-crypto"]
 # Delegate the 7z `aes256` cryptography to the embedding host (see the `hooks`
 # module) instead of running it inside the guest: the bulk AES-256-CBC
 # *decrypt* through this crate's own hook, and the key derivation's SHA-256
@@ -77,10 +79,9 @@ bzip2 = ["dep:bzip2-turbo"]
 bzip2-permissive = ["dep:libbzip2"]
 # Writing archives. LZMA and LZMA2 are encoded by `lzma-turbo`'s port of the
 # SDK encoder (see `src/codec/lzma_turbo/writer.rs`); with `aes256`, the
-# AES-256 encryptor is the selected backend's (RustCrypto under
-# `native-crypto`, AWS-LC otherwise). `crypto-host` delegates decryption only,
-# so a wasm `crypto-host` build with `compress` and `aes256` also needs
-# `native-crypto`; without it the build is a compile error.
+# AES-256 encryptor is the selected backend's. `crypto-host` delegates
+# decryption only, so a wasm `crypto-host` build with `compress` and `aes256`
+# also needs `native-crypto`; without it the build is a compile error.
 compress = ["lzma-turbo/enc", "bzip2-turbo?/compress", "mbrotli?/compression", "mzstd?/compression"]
 deflate = ["dep:flate2"]
 lz4 = ["dep:lz4_flex"]
@@ -109,7 +110,7 @@ getrandom = { version = "0.4", optional = true }
 # A caret requirement: the floor this crate is known to need, not a pin.
 # `Cargo.lock` fixes the exact version that was tested, and CI builds with
 # `--locked`.
-lzma-turbo = { version = "0.12.5", default-features = false, features = ["std", "asm", "crc", "filters"] }
+lzma-turbo = { version = "0.12.7", default-features = false, features = ["std", "asm", "crc", "filters"] }
 ppmd-turbo = { version = "0.2", optional = true }
 lz4_flex = { version = "1.0.0", optional = true, default-features = false, features = ["frame"] }
 nt-time = { version = "0.15", optional = true }
@@ -117,6 +118,11 @@ zstd = { version = "0.14.5", optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cap-std = { version = "4.0.3", optional = true }
+
+# AES in `simd128` vectors. The crate builds for wasm32 only, so it is never in a
+# native build's graph.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+aes-wasm-turbo = { version = "0.1.0", optional = true }
 
 # The JavaScript bindings exist for the browser target only: WASI and
 # Emscripten builds are wasm32 too, but have no JavaScript host to bind to.

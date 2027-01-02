@@ -45,6 +45,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "by_offset"
+path = "fuzz_targets/by_offset.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "writer_state"
 path = "fuzz_targets/writer_state.rs"
 test = false

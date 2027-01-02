@@ -10,7 +10,8 @@
 //!
 //! CI builds it natively and for `wasm32-wasip1`, `wasm32-wasip2` and
 //! `wasm32-unknown-emscripten`, and requires every report to equal the
-//! native one byte for byte.
+//! native one byte for byte. The same program checks that a WebAssembly build
+//! with `simd128` has taken `aes-wasm-turbo` for its AES.
 //!
 //! Build (the feature set every lane uses):
 //!   cargo build --release --no-default-features \
@@ -76,7 +77,7 @@ fn extract<R: Read + Seek>(
 #[cfg(feature = "compress")]
 fn write_rows(root: &Path, lines: &mut Vec<String>) -> std::io::Result<()> {
     use sevenz_turbo::{
-        ArchiveEntry, ArchiveWriter, EncoderConfiguration,
+        ArchiveEntry, ArchiveWriter, EncoderConfiguration, EncoderMethod,
         encoder_options::{AesEncoderOptions, Lzma2Options},
     };
 
@@ -86,42 +87,49 @@ fn write_rows(root: &Path, lines: &mut Vec<String>) -> std::io::Result<()> {
         contents.push(std::fs::read(root.join(name))?);
     }
 
-    // Each method, whether its archive is the same bytes on every run, and
-    // the password to read it back with. AES draws a random salt and IV, so
-    // its archive differs each time and only its contents are comparable;
-    // writing it is still what proves the target has a source of randomness.
-    let mut methods: Vec<(&str, Vec<EncoderConfiguration>, bool, &str)> =
-        vec![("lzma2", vec![Lzma2Options::default().into()], true, "")];
+    // `new` draws a random salt and IV, which proves that the target has a
+    // source of randomness. Both are then fixed, here and with the writer's IV
+    // seed, so that the encrypted archives compare byte for byte as well. A
+    // real archive never does this: its salt and seed are random.
+    let aes = || {
+        let mut options = AesEncoderOptions::new(Password::new("portable"));
+        options.salt = [0x5a; 16];
+        EncoderConfiguration::from(options)
+    };
+
+    // Each method, and the password to read its archive back with.
+    let mut methods: Vec<(&str, Vec<EncoderConfiguration>, &str)> =
+        vec![("lzma2", vec![Lzma2Options::default().into()], "")];
     #[cfg(feature = "bzip2")]
     methods.push((
         "bzip2",
         vec![sevenz_turbo::encoder_options::Bzip2Options::default().into()],
-        true,
         "",
     ));
     #[cfg(feature = "ppmd")]
     methods.push((
         "ppmd",
         vec![sevenz_turbo::encoder_options::PpmdOptions::default().into()],
-        true,
         "",
     ));
     methods.push((
         "aes+lzma2",
-        vec![
-            AesEncoderOptions::new(Password::new("portable")).into(),
-            Lzma2Options::default().into(),
-        ],
-        false,
+        vec![aes(), Lzma2Options::default().into()],
+        "portable",
+    ));
+    methods.push((
+        "aes+copy",
+        vec![aes(), EncoderMethod::COPY.into()],
         "portable",
     ));
 
-    for (method, configuration, reproducible, password) in methods {
+    for (method, configuration, password) in methods {
         let label = format!("write {method}");
         let mut bytes = Vec::new();
         let written = (|| {
             let mut writer = ArchiveWriter::new(Cursor::new(&mut bytes))?;
             writer.set_content_methods(configuration);
+            writer.set_aes_iv_seed(Some([0xa5; 32]));
             for (name, content) in sources.iter().zip(&contents) {
                 writer
                     .push_archive_entry(ArchiveEntry::new_file(name), Some(content.as_slice()))?;
@@ -133,13 +141,11 @@ fn write_rows(root: &Path, lines: &mut Vec<String>) -> std::io::Result<()> {
             lines.push(format!("{label} | refused: {error}"));
             continue;
         }
-        if reproducible {
-            lines.push(format!(
-                "{label} | archive | {} bytes sha256 {}",
-                bytes.len(),
-                fingerprint(&bytes)
-            ));
-        }
+        lines.push(format!(
+            "{label} | archive | {} bytes sha256 {}",
+            bytes.len(),
+            fingerprint(&bytes)
+        ));
         let reader = ArchiveReader::new(Cursor::new(bytes.as_slice()), Password::from(password));
         extract(&label, reader, lines);
     }
@@ -179,6 +185,14 @@ fn report(root: &Path) -> std::io::Result<Vec<String>> {
 }
 
 fn main() {
+    // The report is the same whichever AES wrote it, so this is not in it.
+    #[cfg(all(
+        target_arch = "wasm32",
+        target_feature = "simd128",
+        not(feature = "crypto-host")
+    ))]
+    assert_eq!(sevenz_turbo::crypto_backend(), "aes-wasm-turbo");
+
     let root = std::env::args()
         .nth(1)
         .map(PathBuf::from)

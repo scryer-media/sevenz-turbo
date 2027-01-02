@@ -75,12 +75,13 @@ outstanding.
 What this crate does instead, in `src/crypto_backend.rs`: AES-256-CBC is
 written here and follows the same backend feature SHA-256 does —
 `aws_lc_rs::cipher::DecryptingKey::cbc` (AWS-LC's unpadded CBC mode) by
-default, RustCrypto's `aes`/`cbc` under `native-crypto` — while SHA-256 comes
-from `lzma_turbo::crypto::awslc` or `lzma_turbo::crypto::rustcrypto`. Neither
-lane needs a streaming CBC API: each chunk is decrypted with the current IV and
-its last ciphertext block becomes the next chunk's. The 7z derivation runs over
-a local `Sha256Like` trait, and the cipher over an `Aes256CbcLike` one, which
-is what makes the cross-backend differential tests possible.
+default, RustCrypto's `aes`/`cbc` under `native-crypto` (`aes-wasm-turbo` on
+`wasm32` with `simd128`) — while SHA-256 comes from `lzma_turbo::crypto::awslc`
+or `lzma_turbo::crypto::rustcrypto`. Neither lane needs a streaming CBC API:
+each chunk is decrypted with the current IV and its last ciphertext block
+becomes the next chunk's. The 7z derivation runs over a local `Sha256Like`
+trait, and the cipher over an `Aes256CbcLike` one, which is what makes the
+cross-backend differential tests possible.
 
 ### Worker-side checksums — landed, and this fork folds them
 
@@ -261,6 +262,19 @@ share straight off the run and holds a stored run to one thread.
 
 ## Outstanding
 
+### Per-run checksum records counted against the limit
+
+`Lzma2AdaptiveDecoder` keeps a `BlockChecks`, with a `Vec<Segment>` of its
+own, for every run that has landed since the last `take_checks`. Each is a
+hundred-odd bytes, a run can be four packed bytes, and `in_flight_bytes`
+counts none of it. What is wanted is either that the records are counted, or
+that the checksums of adjacent runs are combined as they land except at the
+split points, which `crc32_combine` already allows.
+
+**Work-around until then.** `Lzma2MtReader` hands over at most 4,096 runs a
+feed and takes the checks after every drain, then combines them itself
+(`FoldedChecks` in `src/codec/lzma_turbo.rs`).
+
 ### A limit the decoder holds to, or an account of what it does not — outstanding
 
 A caller limit is enforced against `in_flight_bytes`, and two things sit
@@ -282,6 +296,75 @@ it leaves out.
 inherits the same gap; the stall tests in `src/codec/lzma_turbo.rs` assert the
 bound that does hold, which is the limit plus those two terms.
 
+### Workers that read their own run from a positional source — outstanding
+
+`Lzma2AdaptiveDecoder` is fed a run's packed bytes before it can hand the run
+to a worker, and holds them until the worker is done. A thread therefore costs
+a run's packed and unpacked bytes together: about 240 MiB on a stream whose
+128 MiB runs pack to 112 MiB, and 256 MiB where they barely shrink. Where the
+packed stream can be read at an offset, a worker needs only the piece it is
+decoding. That is about 130 MiB a thread for either stream, so 512 MiB would
+hold three such runs instead of two, and 1 GiB seven instead of four. These
+are sums of the buffers, not measurements.
+
+`Lzma2ParallelDecoder::decode_at` already has its workers read their own runs,
+but each loads its run whole, the output goes to a `Write` in order, and the
+adaptive decoder's thread ceiling, limit and hand-over are not there. What is
+wanted is the adaptive decoder over a source instead of over what it is fed:
+
+```rust
+impl Lzma2AdaptiveDecoder {
+    /// Hands over a run by where it is. A worker reads it from `source` in
+    /// pieces of `piece` bytes, two at most held at once, and the limit
+    /// counts those and the run's output.
+    pub fn feed_run_at(&mut self, source: &Arc<dyn ReadAt + Send + Sync>, offset: u64,
+        run: Lzma2Run, piece: usize) -> Result<bool, Error>;
+}
+```
+
+`false` is a run refused for want of room, as a piece is now. A read that
+fails comes back located, like a run that does not decode, with the
+`io::Error` kept. This crate finds the runs by reading the chunk headers at
+their offsets, and its source decrypts by offset, so an encrypted stream needs
+nothing more.
+
+**Work-around until then.** None: `Lzma2MtReader` reads every run into pieces
+and the decoder holds them. A limit decides how many runs are out.
+
+### A mapped output block handed over by ownership — outstanding
+
+On macOS arm64 the block-parallel LZMA2 encoder keeps a finished block over
+8 MiB in mapped memory when the sink takes streamed blocks, and gives it to
+`SeqOutStream::write` in slices of about 64 KiB. This crate's sink is a bridge
+to the thread that owns the output, so it copies each slice into a queue
+message, and the writer then copies the message into its 256 KiB output buffer:
+two copies of every packed byte. On other targets, and for smaller blocks,
+`write_buffer` hands over the block's own `Vec` and neither copy is made.
+
+What is wanted is the same hand-over for a mapped block:
+
+```rust
+/// A finished block in the encoder's own storage. Dropping it gives the
+/// storage back to the slot it came from.
+pub struct EncodedBlock { /* private */ }
+impl AsRef<[u8]> for EncodedBlock;
+// Send, and owning its storage: the sink may drop it on another thread.
+
+pub trait SeqOutStream {
+    /// Writes a finished block. The default passes it to `write` in slices,
+    /// as now.
+    fn write_block(&mut self, block: EncodedBlock) -> Result<(), Error>;
+}
+```
+
+The slot waits for its storage before it codes another block, as it waits for
+`write_buffer` to return, so no more blocks are held than now. The bridge would
+queue the block itself, and the writer would pass it to the output in one
+write, which goes around the output buffer.
+
+**Work-around until then.** `ChannelSink::write` in
+`src/codec/lzma_turbo/writer.rs` copies each slice into a recycled buffer.
+
 ### Room to dispatch is the caller's to leave — noted, no change asked for
 
 A run is dispatched only if what is held *plus that run* fits under the limit,
@@ -292,6 +375,42 @@ into a single-threaded one and cost 3.4x before `feed_target` here started
 leaving a run's worth of the limit unspent. It is written down because it is
 not discoverable from the signatures: a limit is not all of itself to spend.
 
+
+### Decoder memory handed from one folder's reader to the next — outstanding
+
+An archive of small files that is not solid has a folder per file, and each
+folder is a new `Lzma2Reader` (or `LzmaReader`). Building one allocates and
+zeroes three buffers, whatever the folder's size: 64 KiB of input buffer, the
+28,544 byte probability table LZMA2 sizes for `lc + lp = 4`, and the
+dictionary. This crate already lowers the dictionary property to what the
+folder unpacks to, so the dictionary is not the declared one; for a 33 KiB
+file it is 48 KiB, and the three together are about 140 KiB allocated, zeroed
+and freed per file. `Lzma2Decoder::reset` keeps its buffers, but the readers
+give no way to reach it, or to take back a decoder or an input buffer. What is
+wanted is a value that holds the three and passes between readers:
+
+```rust
+#[derive(Default)]
+pub struct ReaderMemory { /* dictionary, probability table, input buffer */ }
+impl ReaderMemory {
+    pub fn capacity_bytes(&self) -> u64;
+}
+
+impl<R: Read> Lzma2Reader<R> {
+    pub fn with_memory(inner: R, dict_prop: u8, memory_limit: u64, memory: ReaderMemory)
+        -> io::Result<Self>;
+    pub fn into_memory(self) -> ReaderMemory;
+}
+// And the same pair on `LzmaReader`, which takes `props` and the length.
+```
+
+`memory_limit` has to be held against the capacities kept, not the lengths the
+new stream needs: a buffer that would pass it is freed, and one too short is
+replaced. The bytes a dictionary held for the stream before must stay out of
+reach, as they are for a lent window, whose contents may be anything.
+
+**Work-around until then.** None: every folder builds its decoder afresh. Only
+the dictionary is held down, by the property this crate passes.
 
 ### A run index over a stream this crate has not started decoding
 

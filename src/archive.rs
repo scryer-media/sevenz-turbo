@@ -1,3 +1,5 @@
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
 #[cfg(feature = "compress")]
 use crate::encoder_options::EncoderOptions;
 use crate::{NtTime, bitset::BitSet, block::*};
@@ -57,9 +59,65 @@ pub struct Archive {
     pub stream_map: StreamMap,
     /// Whether this is a solid archive (better compression, slower random access).
     pub is_solid: bool,
+    /// How many coders `blocks` hold, once something has asked.
+    pub(crate) coder_total: CoderTotal,
+}
+
+/// The number of coders in every block of a shared [`Archive`], counted once.
+///
+/// `blocks` is public, so a count is only good for as long as nobody can have
+/// changed them. It is kept with a [`Weak`] to the `Arc` it was counted
+/// through and answers for that allocation alone: while the `Weak` is held,
+/// `Arc::get_mut` refuses, `Arc::make_mut` and `Arc::try_unwrap` move the
+/// archive out, and no other `Arc` can be given the same address. An archive
+/// that was changed is therefore always in another allocation, and counted
+/// again. A clone starts with no count.
+#[derive(Default)]
+pub(crate) struct CoderTotal(Mutex<Option<(Weak<Archive>, u64)>>);
+
+impl Clone for CoderTotal {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl std::fmt::Debug for CoderTotal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The same whether or not it was counted: it says nothing about the
+        // archive that `blocks` does not.
+        f.write_str("CoderTotal")
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times this thread has walked an archive's blocks to count
+    /// their coders.
+    pub(crate) static CODER_COUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Archive {
+    /// The number of coders in every block: see [`CoderTotal`].
+    pub(crate) fn total_coders(self: &Arc<Self>) -> u64 {
+        let mut counted = self
+            .coder_total
+            .0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some((owner, total)) = counted.as_ref()
+            && std::ptr::eq(owner.as_ptr(), Arc::as_ptr(self))
+        {
+            return *total;
+        }
+        #[cfg(test)]
+        CODER_COUNTS.with(|counts| counts.set(counts.get() + 1));
+        let total = self.blocks.iter().fold(0u64, |total, block| {
+            total.saturating_add(block.coders.len() as u64)
+        });
+        *counted = Some((Arc::downgrade(self), total));
+        total
+    }
+
     /// Returns the offset from beginning of file + SIGNATURE_HEADER_SIZE to packed streams.
     /// Used for calculating byte offsets when streaming uncompressed (COPY) content.
     pub fn pack_pos(&self) -> u64 {

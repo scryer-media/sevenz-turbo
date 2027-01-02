@@ -1,60 +1,57 @@
-use std::{
-    fs::File,
-    io::Write,
-    path::{Component, Path, PathBuf},
+use std::{fs::File, io::Read};
+
+use sevenz_turbo::{
+    Archive, Password, decompress_with_extract_fn_and_password, default_entry_extract_fn,
 };
 
-/// Joins an untrusted archive entry name onto `dest`, rejecting any path that would escape
-/// the destination directory (Zip-Slip / CWE-22). Both `/` and `\` are treated as
-/// separators, and any `..`, root, or drive-prefix component is rejected. Always route
-/// `entry.name()` through a check like this instead of using `dest.join(entry.name())`.
-fn safe_join(dest: &Path, entry_name: &str) -> std::io::Result<PathBuf> {
-    let normalized = entry_name.replace('\\', "/");
-    let mut result = dest.to_path_buf();
-    for component in Path::new(&normalized).components() {
-        match component {
-            Component::Normal(part) => result.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unsafe entry path escapes destination: {entry_name}"),
-                ));
-            }
+/// Reports progress as an entry's bytes are read through it.
+struct Progress<'a> {
+    inner: &'a mut dyn Read,
+    done: &'a mut u64,
+    total: u64,
+}
+
+impl Read for Progress<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let read = self.inner.read(buf)?;
+        if read > 0 {
+            *self.done += read as u64;
+            println!(
+                "progress:{:.2}%",
+                *self.done as f64 / self.total as f64 * 100.0
+            );
         }
+        Ok(read)
     }
-    Ok(result)
 }
 
 fn main() {
-    let mut sz =
-        sevenz_turbo::ArchiveReader::open("examples/data/sample.7z", "pass".into()).unwrap();
-    let total_size: u64 = sz
-        .archive()
+    let src = "examples/data/sample.7z";
+    let password = Password::from("pass");
+    let archive = Archive::open_with_password(src, &password).unwrap();
+    let total = archive
         .files
         .iter()
         .filter(|e| e.has_stream())
         .map(|e| e.size())
         .sum();
-    let mut uncompressed_size = 0;
-    let dest = PathBuf::from("examples/data/sample");
-    sz.for_each_entries(|entry, reader| {
-        let mut buf = [0u8; 1024];
-        let path = safe_join(&dest, entry.name())?;
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let mut file = File::create(path).unwrap();
-        loop {
-            let read_size = reader.read(&mut buf)?;
-            if read_size == 0 {
-                break Ok(true);
-            }
-            file.write_all(&buf[..read_size])?;
-            uncompressed_size += read_size;
-            println!(
-                "progress:{:.2}%",
-                (uncompressed_size as f64 / total_size as f64) * 100f64
-            );
-        }
-    })
+
+    let mut done = 0;
+    decompress_with_extract_fn_and_password(
+        File::open(src).unwrap(),
+        "examples/data/sample",
+        password,
+        |entry, reader, dest| {
+            let mut reader = Progress {
+                inner: reader,
+                done: &mut done,
+                total,
+            };
+            // Only the reading is ours. The library creates the file: it keeps
+            // entries inside the destination and refuses to write through a
+            // link that is already there, which `File::create` would not.
+            default_entry_extract_fn(entry, &mut reader, dest)
+        },
+    )
     .unwrap();
 }

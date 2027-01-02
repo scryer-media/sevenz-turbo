@@ -1,0 +1,13 @@
+# Code that is not built into the published crate is not analysed: it holds
+# fixed passwords and keys by design, and prints errors in assertions. Unit
+# tests are kept in files of their own so that they can be named here.
+paths-ignore:
+  - tests
+  - examples
+  - bench
+  - fuzz
+  - tools
+  - xtask
+  - "src/**/tests.rs"
+  - "src/**/*_tests.rs"
+  - src/reader/by_offset/encrypted.rs

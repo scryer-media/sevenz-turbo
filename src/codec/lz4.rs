@@ -6,6 +6,7 @@ use lz4_flex::frame::FrameDecoder;
 #[cfg(feature = "compress")]
 use lz4_flex::frame::{FrameEncoder, FrameInfo};
 
+use super::{Opening, fill};
 #[cfg(feature = "compress")]
 use crate::ByteWriter;
 use crate::{ByteReader, Error};
@@ -16,17 +17,24 @@ const SKIPPABLE_FRAME_MAGIC: u32 = 0x184D2A50;
 /// Custom decoder to support the custom format first implemented by zstdmt, which allows to have
 /// optional skippable frames.
 pub(crate) struct Lz4Decoder<R: Read> {
-    inner: Option<FrameDecoder<InnerReader<R>>>,
+    inner: Opening<R, FrameDecoder<InnerReader<R>>>,
 }
 
 impl<R: Read> Lz4Decoder<R> {
-    pub(crate) fn new(mut input: R) -> Result<Self, Error> {
+    /// Reads nothing: the frame header is read, and an invalid one reported,
+    /// by the first read.
+    pub(crate) fn new(input: R) -> Result<Self, Error> {
+        Ok(Lz4Decoder {
+            inner: Opening::Input(input),
+        })
+    }
+
+    fn open(mut input: R) -> Result<FrameDecoder<InnerReader<R>>, Error> {
         let mut header = [0u8; 12];
-        let header_read = match Read::read(&mut input, &mut header) {
-            Ok(n) if n >= 4 => n,
-            Ok(_) => return Err(Error::corrupted("Input too short")),
-            Err(e) => return Err(e.into()),
-        };
+        let header_read = fill(&mut input, &mut header)?;
+        if header_read < 4 {
+            return Err(Error::corrupted("Input too short"));
+        }
 
         let magic_value = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
 
@@ -44,17 +52,16 @@ impl<R: Read> Lz4Decoder<R> {
             InnerReader::new_standard(input, header[..header_read].to_vec())
         };
 
-        let decoder = FrameDecoder::new(inner_reader);
-
-        Ok(Lz4Decoder {
-            inner: Some(decoder),
-        })
+        Ok(FrameDecoder::new(inner_reader))
     }
 }
 
 impl<R: Read> Read for Lz4Decoder<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if let Some(inner) = &mut self.inner {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if let Some(inner) = self.inner.decoder(Self::open)? {
             match inner.read(buf) {
                 Ok(0) => {
                     let inner_reader = inner.get_mut();
@@ -63,10 +70,10 @@ impl<R: Read> Read for Lz4Decoder<R> {
                         let reader = std::mem::replace(inner_reader, InnerReader::empty());
                         let mut deencoder = FrameDecoder::new(reader);
                         let result = deencoder.read(buf);
-                        self.inner = Some(deencoder);
+                        self.inner = Opening::Decoding(deencoder);
                         result
                     } else {
-                        self.inner = None;
+                        self.inner = Opening::Ended;
                         Ok(0)
                     }
                 }
@@ -260,8 +267,9 @@ enum InnerWriter<W: Write> {
         writer: W,
         frame_size: usize,
         compressed_data: Vec<u8>,
-        uncompressed_data: Vec<u8>,
-        uncompressed_data_size: usize,
+        /// The start of a frame that no write has held whole. Empty until
+        /// there is one, and never longer than a frame.
+        partial: Vec<u8>,
     },
 }
 
@@ -276,8 +284,7 @@ impl<W: Write> Lz4Encoder<W> {
                 writer,
                 frame_size,
                 compressed_data: Vec::with_capacity(frame_size),
-                uncompressed_data: vec![0; frame_size],
-                uncompressed_data_size: 0,
+                partial: Vec::new(),
             }
         };
 
@@ -319,15 +326,10 @@ impl<W: Write> Lz4Encoder<W> {
             InnerWriter::Framed {
                 mut writer,
                 mut compressed_data,
-                uncompressed_data,
-                uncompressed_data_size,
+                partial,
                 ..
             } => {
-                Self::write_frame(
-                    &mut writer,
-                    &mut compressed_data,
-                    &uncompressed_data[..uncompressed_data_size],
-                )?;
+                Self::write_frame(&mut writer, &mut compressed_data, &partial)?;
                 Ok(writer)
             }
         }
@@ -343,35 +345,31 @@ impl<W: Write> Write for Lz4Encoder<W> {
                 writer,
                 frame_size,
                 compressed_data,
-                uncompressed_data,
-                uncompressed_data_size,
+                partial,
             } => {
-                let mut bytes_consumed = 0;
-                let total_bytes = buf.len();
-
-                while bytes_consumed < total_bytes {
-                    let available_space = *frame_size - *uncompressed_data_size;
-                    let bytes_to_copy =
-                        std::cmp::min(total_bytes - bytes_consumed, available_space);
-
-                    uncompressed_data
-                        [*uncompressed_data_size..*uncompressed_data_size + bytes_to_copy]
-                        .copy_from_slice(&buf[bytes_consumed..bytes_consumed + bytes_to_copy]);
-
-                    *uncompressed_data_size += bytes_to_copy;
-                    bytes_consumed += bytes_to_copy;
-
-                    if *uncompressed_data_size >= *frame_size {
-                        Self::write_frame(
-                            writer,
-                            compressed_data,
-                            &uncompressed_data[..*uncompressed_data_size],
-                        )?;
-                        *uncompressed_data_size = 0;
+                let mut rest = buf;
+                if !partial.is_empty() {
+                    let (head, after) = rest.split_at(rest.len().min(*frame_size - partial.len()));
+                    partial.extend_from_slice(head);
+                    rest = after;
+                    if partial.len() < *frame_size {
+                        return Ok(buf.len());
                     }
+                    Self::write_frame(writer, compressed_data, partial)?;
+                    partial.clear();
+                }
+                // A frame `buf` holds whole is compressed where it is.
+                let mut frames = rest.chunks_exact(*frame_size);
+                for frame in &mut frames {
+                    Self::write_frame(writer, compressed_data, frame)?;
+                }
+                let tail = frames.remainder();
+                if !tail.is_empty() {
+                    partial.reserve_exact(*frame_size);
+                    partial.extend_from_slice(tail);
                 }
 
-                Ok(total_bytes)
+                Ok(buf.len())
             }
         }
     }
@@ -382,18 +380,112 @@ impl<W: Write> Write for Lz4Encoder<W> {
             InnerWriter::Framed {
                 writer,
                 compressed_data,
-                uncompressed_data,
-                uncompressed_data_size,
+                partial,
                 ..
             } => {
-                Self::write_frame(
-                    writer,
-                    compressed_data,
-                    &uncompressed_data[..*uncompressed_data_size],
-                )?;
-                *uncompressed_data_size = 0;
+                Self::write_frame(writer, compressed_data, partial)?;
+                partial.clear();
                 writer.flush()
             }
         }
+    }
+}
+
+#[cfg(all(test, feature = "compress"))]
+mod tests {
+    use super::*;
+
+    const FRAME: usize = 4096;
+
+    /// Runs of text and of noise.
+    fn sample(len: usize) -> Vec<u8> {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len)
+            .map(|i| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                if (i / 3000) % 2 == 0 {
+                    b"the quick brown fox "[i % 20]
+                } else {
+                    (state >> 24) as u8
+                }
+            })
+            .collect()
+    }
+
+    /// `segments`, each ended by a flush or the end, as frames cut from the
+    /// start of each.
+    fn framed(segments: &[&[u8]]) -> Vec<u8> {
+        let (mut out, mut compressed) = (Vec::new(), Vec::new());
+        for frame in segments.iter().flat_map(|segment| segment.chunks(FRAME)) {
+            Lz4Encoder::write_frame(&mut out, &mut compressed, frame).unwrap();
+        }
+        out
+    }
+
+    fn write_pieces(encoder: &mut Lz4Encoder<Vec<u8>>, bytes: &[u8], pieces: &[usize]) {
+        let mut rest = bytes;
+        for &piece in pieces.iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let (now, after) = rest.split_at(piece.min(rest.len()));
+            assert_eq!(encoder.write(now).unwrap(), now.len());
+            rest = after;
+        }
+    }
+
+    /// The frames are cut from the stream, not from the writes that brought
+    /// it, and a flush ends one early.
+    #[test]
+    fn frames_do_not_depend_on_how_the_input_is_written() {
+        let pieces: [&[usize]; 9] = [
+            &[1],
+            &[FRAME - 1],
+            &[FRAME],
+            &[FRAME + 1],
+            &[2 * FRAME],
+            &[3 * FRAME - 5],
+            &[100, FRAME, 2 * FRAME + 7],
+            &[1, 5 * FRAME],
+            &[usize::MAX],
+        ];
+        for len in [0, 1, FRAME - 1, FRAME, FRAME + 1, 3 * FRAME, 9 * FRAME + 77] {
+            let bytes = sample(len);
+            for flush_at in [0, len / 3, len / 2, len] {
+                let (first, second) = bytes.split_at(flush_at);
+                let expected = framed(&[first, second]);
+                for pieces in pieces {
+                    let what = format!("{len} bytes, flushed at {flush_at}, by {pieces:?}");
+                    let mut encoder = Lz4Encoder::new(Vec::new(), FRAME).unwrap();
+                    write_pieces(&mut encoder, first, pieces);
+                    encoder.flush().unwrap();
+                    write_pieces(&mut encoder, second, pieces);
+                    let out = encoder.finish().unwrap();
+                    assert!(out == expected, "{what}");
+                    if len > 0 {
+                        let mut back = Vec::new();
+                        Lz4Decoder::new(out.as_slice())
+                            .unwrap()
+                            .read_to_end(&mut back)
+                            .unwrap();
+                        assert!(back == bytes, "{what}: reads back");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Writes that end on a frame's end never reach the buffer.
+    #[test]
+    fn whole_frames_are_not_buffered() {
+        let bytes = sample(6 * FRAME);
+        let mut encoder = Lz4Encoder::new(Vec::new(), FRAME).unwrap();
+        write_pieces(&mut encoder, &bytes, &[FRAME, 2 * FRAME]);
+        let InnerWriter::Framed { partial, .. } = &encoder.inner else {
+            panic!("framed");
+        };
+        assert_eq!(partial.capacity(), 0);
     }
 }

@@ -136,6 +136,16 @@ it needs first:
   file's bytes over with their offset as they are decoded. Each worker is
   charged its share of `ArchiveLimits::memory`. `ArchiveReader::entry_order`
   is the order `for_each_entries` would hand the same files over in.
+  `for_each_entries_unordered_in` does the same for the blocks it is given
+  only.
+- `ArchiveReader::for_each_entries_by_offset` also decodes the runs inside a
+  large LZMA2 folder side by side, and hands one file's bytes over in any
+  order, each piece with its offset. It is for a caller that writes at
+  offsets, and holds a dictionary window for each thread instead of whole
+  runs. It needs `set_input_complete`, and takes any archive: folders it
+  cannot split come in order, and an LZMA2 folder under AES-256 is split as a
+  plain one is. `for_each_entries_by_offset_in` takes the blocks it is given
+  only.
 - `set_block_complete_hook` reports each block once it is decoded and
   checked, and `set_sub_stream_complete_hook` each file with its CRC-32, so
   nothing has to be read twice to report integrity.
@@ -170,7 +180,17 @@ LZMA2 stores input that does not compress without trying every chunk of it,
 which 7-Zip does not do: such input is written several times faster, and its
 packed bytes differ from 7-Zip's. `Lzma2Options::set_skip_incompressible(false)`
 turns that off, and `set_min_chunk_saving` also stores chunks that compress
-only a little.
+only a little. `set_store_incompressible`, off by default, stores a whole file
+when its first 1 MiB looks incompressible, where the file is a folder of its own.
+
+A multi-threaded LZMA2 encode needs memory for every block thread.
+`Lzma2Options::set_memory_limit` runs fewer of them so that they fit a limit
+together, but always at least one, which may then need more than the limit. The
+default is no limit.
+
+`stream_block_at` codes an LZMA2 block from sources that are read at an offset,
+such as files. Its block threads read their own parts of the input, so none
+first gathers a whole LZMA2 block in memory as `stream_block` must.
 
 ### Solid archives
 
@@ -274,7 +294,8 @@ On by default: `aes256`, `aws-lc-crypto`, `bzip2`, `compress`, `ppmd` and
 
 - `aes256`: encrypted archives. Needs `aws-lc-crypto` or `native-crypto`.
 - `aws-lc-crypto`: AES-256 and SHA-256 from AWS-LC. Needs a C compiler.
-- `native-crypto`: AES-256 and SHA-256 from RustCrypto, in pure Rust.
+- `native-crypto`: AES-256 and SHA-256 from RustCrypto, in pure Rust. On
+  WebAssembly with `simd128`, the AES is `aes-wasm-turbo`.
 - `bzip2`: BZip2 through `bzip2-turbo`, on one thread or several.
   LGPL-2.1-or-later.
 - `bzip2-permissive`: BZip2 through the `bzip2` crate and `libbz2-rs-sys`,
@@ -319,7 +340,8 @@ features only add, so `bzip2-permissive` can't turn `bzip2` off; that takes
 `default-features = false`. And if another crate in your dependency graph
 uses sevenz-turbo with its default features, Cargo merges them and you get
 the default backend back. To catch that, check
-`sevenz_turbo::crypto_backend()` (`"aws-lc"` or `"rustcrypto"`) or
+`sevenz_turbo::crypto_backend()` (`"aws-lc"` or `"rustcrypto"`, and
+`"aes-wasm-turbo"` or `"host"` on WebAssembly) or
 `sevenz_turbo::bzip2_backend()` (`"bzip2-turbo"` or `"libbz2-rs-sys"`) in a
 test.
 
@@ -338,6 +360,10 @@ RustCrypto, since AWS-LC needs C:
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown --no-default-features --features=default_wasm
 ```
 
+Adding `-C target-feature=+simd128` to `RUSTFLAGS` makes AES-256 and file
+names faster, in a runtime that has WebAssembly SIMD. AES-256 then comes from
+[`aes-wasm-turbo`](https://github.com/scryer-media/aes-wasm-turbo).
+
 With `util`, the module exports `decompress`, and `compress` as well when
 the `compress` feature is on. These `wasm-bindgen` exports, and
 `ArchiveLimits` as a JavaScript class, exist on `wasm32-unknown-unknown`
@@ -353,7 +379,8 @@ cargo build --target wasm32-wasip2 --no-default-features --features=aes256,nativ
 
 CI builds
 [`examples/wasm_portable_check.rs`](examples/wasm_portable_check.rs) with
-that feature set for all three targets, extracts every test archive and
+that feature set for all three targets, and for `wasm32-wasip1` with
+`simd128` too, extracts every test archive and
 writes and reads back one per method, and requires each report to equal the
 native one byte for byte.
 

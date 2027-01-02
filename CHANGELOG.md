@@ -498,6 +498,133 @@ arm, and this crate can add a variant without a breaking release.
   reading the binary fixtures `lzma-rust2` keeps in its repository, which are
   not ours to vendor.
 
+## 0.32.0 - 2027-01-01
+
+- Hold every coder that feeds another, in blocks and encoded headers, to its
+  declared unpacked size. Output past it is a corruption error.
+- `memory_limit_bytes` now covers a whole coder chain, filters and fixed-size
+  codecs included, before any coder is built, for encoded headers and for
+  `BlockDecoder` and `PositionalBlockDecoder`. Chained Zstandard coders share
+  the remaining memory for their windows. A finite limit can now refuse a
+  header or block it used to open.
+- A block's pack stream is read through a buffer only where its coder makes
+  small reads, and the buffer is no larger than the stream.
+- Recovery of a zeroed start header has a fixed 16 MiB work budget shared by
+  all empty candidates, reported as `Limit::RecoveryWork`.
+- A block with several sub-streams and no sub-stream sizes is rejected, as
+  7-Zip does, and file sizes that overflow return an error.
+- Read Brotli and LZ4 frame headers at the first read, so building a coder on
+  a thread of its own never waits for input. A header error now comes from
+  the first read instead of from construction.
+- Join LZMA2 run checksums between file boundaries, count queued run
+  positions against the memory limit, and keep LZMA2 queue copying
+  proportional to the input for streams of very small runs.
+- Bound what unordered folder decoding queues across all jobs, including jobs
+  that have ended.
+- Admitting many folders through `PositionalLzma2Folder` counts an archive's
+  coders once.
+- `ArchiveReader::for_each_entries_unordered_in` decodes only the folders it
+  is given, side by side as `for_each_entries_unordered` does, also where
+  other folders lie between them.
+- The Delta filter no longer corrupts its output when the next coder or the
+  output accepts only part of a write.
+- `ArchiveReader::extract_to` writes files straight from the decoder's output
+  instead of through a small copy buffer.
+- Extraction sets only the file times an entry has. On Windows an entry
+  without a creation or access time lost its modification time too, and
+  elsewhere the missing times were set to 1601.
+- On Unix, `ArchiveReader::extract_to` keeps the last directory open across
+  consecutive files in it, and checks before each file that its path still
+  names the same directories.
+- Reading a header decodes each name straight from the buffered header, where
+  the whole name is in the buffer.
+- Times and attributes that every entry defines are read straight from the
+  buffered header.
+- `compress`, `push_source_path` and `push_source_path_non_solid` look up the
+  metadata of a source path fewer times.
+- Writing a folder whose only coder is COPY checksums its bytes once.
+- `write_stored` encrypts AES entries in place in its output buffer.
+- `stream_block` and `prepare_block` read a one-thread LZMA or LZMA2 block's
+  sources straight into the encoder on the calling thread, without an encoder
+  thread or staging buffers.
+- `stream_block` and `prepare_block` hand a multi-threaded LZMA or LZMA2
+  encoder the buffers their sources are read into instead of copies of them.
+  The packed bytes of a block of several files can differ from before.
+- `Lzma2Options::set_store_incompressible` stores a file whole, as COPY does,
+  when its first 1 MiB looks incompressible. It holds for `stream_block` and
+  `prepare_block` with one file, and for the non-solid pushes of
+  `ArchiveWriter`. Off by default.
+- LZMA and LZMA2 behind one BCJ or Delta filter read their input as they do
+  without one: the filter works where the bytes are read to, in the encoder's
+  window or the buffer lent to it, with no buffers of its own. On one thread
+  no encoder thread is started for such a folder, and a non-solid push keeps
+  its encoder from one folder to the next. The packed bytes are the same,
+  except that where reads are short LZMA2 can skip other incompressible
+  chunks.
+- LZ4 with `Lz4Options::with_skippable_frame_size` compresses each frame that
+  one write holds whole without copying it first, and allocates its frame
+  buffer only for a frame that none does. The packed bytes are the same.
+- What the writer reads ahead of a folder is freed once the encoder has taken
+  it, not when the folder ends.
+- An interrupted read of a multi-threaded LZMA2 folder is retried without
+  losing input already read.
+- Folders decoded one after another on a thread reuse one LZMA or LZMA2
+  decoder's buffers, within the memory limit and for one extraction at most.
+- The workers of a parallel LZMA2 decode read their own input from a complete
+  positional source, decrypting it where AES is below the coder. A run is no
+  longer held packed while it is decoded. So do those of the large folders
+  `for_each_entries_unordered` decodes side by side, each within its share of
+  the memory limit, once `set_input_complete` has said the archive is all
+  there.
+- Under `memory_limit_bytes`, a parallel LZMA2 decode uses the dictionary's
+  share of the limit for its runs, and sets it aside before it decodes a run
+  on the calling thread. A run larger than the limit is no longer read in
+  whole before it is decoded, and where no run fits the limit, input is no
+  longer read ahead up to it.
+- `ArchiveReader::extract_to` decodes the runs of a single LZMA2 file straight
+  into the file under `memory_limit_bytes` too, on as many workers as the limit
+  holds dictionary windows for. Before, any limit turned this off. An error
+  from this route names the block's packed offset, as the others do.
+- `Lzma2Options::set_memory_limit` bounds what the block threads of a
+  multi-threaded LZMA2 encode take together by running fewer of them, never
+  fewer than one. No limit by default.
+- `stream_block_at` codes an LZMA2 block from sources read at an offset
+  (`ReadAt`). Its block threads read their own parts of the input through the
+  match finder's window, which `Lzma2Options::set_memory_limit` counts in
+  place of a copy of the LZMA2 block. The packed bytes can differ from those
+  of `stream_block` and decode to the same data.
+- `ArchiveReader::for_each_entries_by_offset` and
+  `for_each_entries_by_offset_in` hand over the bytes of one entry in any
+  order, each piece with its offset, so that a plain LZMA2 folder of one or
+  several files decodes its runs side by side through dictionary windows
+  within `memory_limit_bytes`. Every other folder is handed over as
+  `for_each_entries_unordered` does.
+- `extract_to` and `for_each_entries_by_offset` decode the runs of an LZMA2
+  folder encrypted with AES-256 the same way, each worker decrypting its own
+  run at its offset.
+- `extract_to` takes this route for each LZMA2 folder of several runs, also of
+  several files and beside other folders, directories and empty files. Before,
+  it took it only for an archive of one file. Files of such a folder are
+  created as their first bytes are decoded, and at most 64 of them are held
+  open at once. After an error, files of later entries of the same folder can
+  remain too.
+- `ArchiveReader::folders_decoded_by_offset` counts the folders those two
+  decoded by offset and not in order.
+- WebAssembly builds with `simd128` and `native-crypto` encrypt and decrypt
+  AES-256 through `aes-wasm-turbo`, a new dependency on `wasm32` only. The
+  archives are the same, and `crypto_backend()` returns `"aes-wasm-turbo"`.
+  Builds without `simd128` still use RustCrypto. See
+  [the measurements](docs/benchmarking.md#webassembly-aes-256).
+- The WebAssembly `compress` export works again: it failed with a write error
+  for every archive.
+- The WebAssembly `decompress` exports collect each member in a `Uint8Array`
+  as it is decoded, instead of first in the module's own memory.
+- Writing a folder of less than 512 KiB reads its source through a buffer of
+  about its size instead of 1 MiB.
+- The `decompress_progress`, `mt_decompress` and `advance` examples use
+  confined extraction, the library's thread scheduling and a private
+  temporary directory.
+
 ## 0.31.10 - 2026-12-27
 
 - WebAssembly builds with `simd128` read and write ASCII file names eight

@@ -27,9 +27,9 @@ pub fn decompress(src: Uint8Array, pwd: &str, f: &Function) -> Result<(), String
     )
 }
 
-/// The declared output [`decompress`] accepts: 1 GiB. Each member is held
-/// twice while it is handed over, as a `Vec` and as the `Uint8Array` copied
-/// out of it, and a wasm32 guest has 4 GiB of memory in all.
+/// The declared output [`decompress`] accepts: 1 GiB. Each member is collected
+/// in a `Uint8Array` of its own, outside the guest's memory, and can be held
+/// one and a half times over while that array grows.
 const DECOMPRESS_MAX_UNPACK_BYTES: u64 = 1 << 30;
 
 /// Returns the default limits, with mutable fields for JavaScript callers.
@@ -55,7 +55,7 @@ pub fn decompress_with_limits(
     let mut seven = ArchiveReader::with_limits(src_reader, Password::from(pwd), limits)
         .map_err(|e| e.to_string())?;
     seven
-        .for_each_entries(|entry, reader| {
+        .for_each_entries_direct(|entry, reader| {
             if !entry.is_directory() {
                 let path = sanitize_entry_name(entry.name()).map_err(std::io::Error::other)?;
 
@@ -64,18 +64,16 @@ pub fn decompress_with_limits(
                     let len =
                         crate::util::wasm_rules::member_buffer_len(entry.size(), max_unpack_bytes)
                             .map_err(std::io::Error::other)?;
-                    let mut writer = Vec::with_capacity(len.min(crate::reader::MAX_PREALLOC_BYTES));
-                    reader.take(entry.size()).read_to_end(&mut writer)?;
+                    let len = u32::try_from(len).map_err(std::io::Error::other)?;
+                    let first = len.min(crate::reader::MAX_PREALLOC_BYTES as u32);
+                    let mut output = JsOutput::new(first, len)?;
+                    reader.write_rest(&mut output)?;
                     // A callback that throws ends the extraction: no later
                     // member is decoded, and the call fails with what it threw.
-                    f.call2(
-                        &JsValue::NULL,
-                        &JsValue::from(path),
-                        &Uint8Array::from(&writer[..]),
-                    )
-                    .map_err(|thrown| {
-                        crate::util::wasm_rules::callback_failure(js_error_string(&thrown))
-                    })?;
+                    f.call2(&JsValue::NULL, &JsValue::from(path), &output.into_array())
+                        .map_err(|thrown| {
+                            crate::util::wasm_rules::callback_failure(js_error_string(&thrown))
+                        })?;
                 }
             }
             Ok(true)
@@ -139,10 +137,8 @@ fn sanitize_entry_name(entry_name: &str) -> Result<String, String> {
 #[cfg(feature = "compress")]
 #[wasm_bindgen]
 pub fn compress(entries: Vec<JsString>, datas: Vec<Uint8Array>) -> Result<Uint8Array, String> {
-    let output = Uint8Array::new_with_length(32);
-    let writer = Uint8ArrayStream::new(output);
-
-    let mut sz = ArchiveWriter::new(writer).map_err(|e| e.to_string())?;
+    let output = JsOutput::new(FIRST_ARCHIVE_LEN, u32::MAX).map_err(|e| e.to_string())?;
+    let mut sz = ArchiveWriter::new(output).map_err(|e| e.to_string())?;
     let reader: Vec<SourceReader<_>> = datas
         .into_iter()
         .map(Uint8ArrayStream::new)
@@ -161,7 +157,102 @@ pub fn compress(entries: Vec<JsString>, datas: Vec<Uint8Array>) -> Result<Uint8A
         .map_err(|e| e.to_string())?;
     let out = sz.finish().map_err(|e| e.to_string())?;
 
-    Ok(out.data)
+    Ok(out.into_array())
+}
+
+/// What [`compress`] starts its output array with.
+#[cfg(feature = "compress")]
+const FIRST_ARCHIVE_LEN: u32 = 64 << 10;
+
+#[wasm_bindgen]
+extern "C" {
+    /// `Uint8Array`, with a constructor that reports a refused allocation.
+    type ByteArray;
+    #[wasm_bindgen(constructor, catch, js_class = "Uint8Array")]
+    fn allocate(len: u32) -> Result<ByteArray, JsValue>;
+}
+
+fn allocate(len: u32) -> std::io::Result<Uint8Array> {
+    ByteArray::allocate(len)
+        .map(|array| array.unchecked_into())
+        .map_err(|_| std::io::ErrorKind::OutOfMemory.into())
+}
+
+/// A `Uint8Array` that grows as it is written. The bytes are JavaScript's
+/// from the start: none are gathered in the guest's memory, which a module
+/// cannot give back.
+struct JsOutput {
+    /// Longer than [`Self::len`] between growths.
+    data: Uint8Array,
+    /// `data.length()`, without a call out to ask.
+    capacity: u32,
+    /// What doubling stops at.
+    most: u32,
+    /// How many bytes have been written.
+    len: u32,
+    pos: u64,
+}
+
+impl JsOutput {
+    fn new(capacity: u32, most: u32) -> std::io::Result<Self> {
+        Ok(Self {
+            data: allocate(capacity)?,
+            capacity,
+            most,
+            len: 0,
+            pos: 0,
+        })
+    }
+
+    /// The bytes written, as an array of exactly that length.
+    fn into_array(self) -> Uint8Array {
+        if self.len == self.capacity {
+            self.data
+        } else {
+            self.data.slice(0, self.len)
+        }
+    }
+}
+
+impl Write for JsOutput {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let needed = self.pos.saturating_add(buf.len() as u64);
+        if needed > u64::from(self.capacity) {
+            let capacity = crate::util::wasm_rules::grown_len(self.capacity, needed, self.most)
+                .ok_or(std::io::ErrorKind::FileTooLarge)?;
+            let data = allocate(capacity)?;
+            data.set(&self.data.subarray(0, self.len), 0);
+            self.data = data;
+            self.capacity = capacity;
+        }
+        // Both fit: `needed` is within the capacity. Bytes skipped by a seek
+        // past the end are the zeros the array was made with.
+        let end = needed as u32;
+        self.data.subarray(self.pos as u32, end).copy_from(buf);
+        self.pos = needed;
+        self.len = self.len.max(end);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(feature = "compress")]
+impl Seek for JsOutput {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        let to = match pos {
+            SeekFrom::Start(to) => Some(to),
+            SeekFrom::End(by) => u64::from(self.len).checked_add_signed(by),
+            SeekFrom::Current(by) => self.pos.checked_add_signed(by),
+        };
+        self.pos = to.ok_or(std::io::ErrorKind::InvalidInput)?;
+        Ok(self.pos)
+    }
 }
 
 struct Uint8ArrayStream {
@@ -219,32 +310,12 @@ impl Read for Uint8ArrayStream {
             return Ok(0);
         }
         let end = self.pos + len;
+        // A view: `slice` would copy the bytes once more on the way.
         self.data
-            .slice(self.pos as u32, end as u32)
+            .subarray(self.pos as u32, end as u32)
             .copy_to(&mut buf[..len]);
         self.pos = end;
         Ok(len)
-    }
-}
-
-impl Write for Uint8ArrayStream {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let len = buf
-            .len()
-            .min((self.data.length() as usize).saturating_sub(self.pos));
-        if len == 0 {
-            return Ok(0);
-        }
-        let end = self.pos + len;
-        self.data
-            .slice(self.pos as u32, end as u32)
-            .copy_from(&buf[..len]);
-        self.pos = end;
-        Ok(len)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 

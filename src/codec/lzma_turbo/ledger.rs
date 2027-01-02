@@ -13,7 +13,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use super::{Lzma2Handle, Lzma2MtReader};
+use super::{Lzma2Handle, Lzma2MtReader, Piece};
 
 /// Waves recorded one by one. A decode with more of them counts the rest in
 /// [`Lzma2Ledger::wave_count`] only.
@@ -70,8 +70,9 @@ pub struct Lzma2Ledger {
     /// The largest dictionary among those blocks.
     pub dictionary_bytes: u64,
     /// The largest allowance a coder was built with for what its decoder may
-    /// hold: the caller's limit less the coder's own cost, or the default for
-    /// the thread count where no limit was set.
+    /// hold: the caller's limit less the coder's own state, or the default for
+    /// the thread count where no limit was set. The dictionary of a run
+    /// decoded on the calling thread comes out of it once one is needed.
     pub budget_bytes: u64,
     /// The widest thread ceiling a coder applied.
     pub threads: u64,
@@ -388,7 +389,7 @@ impl<R: Read> Lzma2MtReader<R> {
             workers: self.decoder.spawned_threads() as u64,
             held: self.decoder.held_bytes(),
             queue: self.held as u64,
-            queue_capacity: self.segs.iter().map(Vec::capacity).sum::<usize>() as u64,
+            queue_capacity: self.segs.iter().map(Piece::capacity).sum::<usize>() as u64,
             spill: spill as u64,
             claimed: self.decoder.runs_claimed(),
             delivered: self.runs_delivered,

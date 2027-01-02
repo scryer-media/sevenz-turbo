@@ -27,6 +27,15 @@ fn member_buffer_len_within(
     }
 }
 
+/// The capacity of an output array that has to hold `needed` bytes and no
+/// longer does, having `capacity`: at least twice as much, so that what is
+/// copied over stays in proportion to the output, but no more than `most`
+/// unless `needed` is. `None` past what a `Uint8Array` is indexed with here.
+pub(crate) fn grown_len(capacity: u32, needed: u64, most: u32) -> Option<u32> {
+    let needed = u32::try_from(needed).ok()?;
+    Some(capacity.saturating_mul(2).min(most).max(needed))
+}
+
 /// The error a failed extraction callback ends the extraction with, from the
 /// string form of what it threw, when it has one.
 pub(crate) fn callback_failure(thrown: Option<String>) -> std::io::Error {
@@ -64,6 +73,19 @@ mod tests {
         assert!(
             member_buffer_len_within(u64::from(u32::MAX), u64::MAX, u64::from(u32::MAX)).is_ok()
         );
+    }
+
+    #[test]
+    fn an_output_array_at_least_doubles_up_to_its_bound() {
+        assert_eq!(grown_len(0, 1, 100), Some(1));
+        assert_eq!(grown_len(8, 9, 100), Some(16));
+        assert_eq!(grown_len(8, 50, 100), Some(50));
+        assert_eq!(grown_len(64, 65, 100), Some(100));
+        assert_eq!(grown_len(100, 101, 100), Some(101));
+        let most = u32::MAX;
+        assert_eq!(grown_len(1 << 31, (1 << 31) + 1, most), Some(most));
+        assert_eq!(grown_len(0, u64::from(most), most), Some(most));
+        assert_eq!(grown_len(0, u64::from(most) + 1, most), None);
     }
 
     #[test]

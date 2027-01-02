@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     collections::{HashMap, VecDeque},
     fs::File,
@@ -12,6 +13,8 @@ use lzma_turbo::crc::{Crc32, crc32};
 
 mod positional_block;
 pub use positional_block::PositionalBlockDecoder;
+#[cfg(not(target_arch = "wasm32"))]
+mod by_offset;
 #[cfg(all(feature = "util", not(target_arch = "wasm32")))]
 mod extract;
 #[cfg(not(target_arch = "wasm32"))]
@@ -23,11 +26,9 @@ use crate::{
     bitset::BitSet,
     block::*,
     codec::filter::bcj2::Bcj2Reader,
-    codec::lzma_turbo::{Lzma2Control, Lzma2Handle, Lzma2Progress, PackedInput},
+    codec::lzma_turbo::{Lzma2Control, Lzma2Handle, Lzma2Progress, PackedInput, ReaderSlot},
     container::{ArchiveLimits, BlockCompletion, SubStreamCompletion},
-    decoder::{
-        DecodeOptions, DecodeRead, add_decoder, check_chain_memory, unsized_coders_memory_kb,
-    },
+    decoder::{DecodeOptions, DecodeRead, add_decoder, admit_chain},
     error::{Error, Limit},
     pipeline::{Chain, Stage},
     positional::{ReadAt, ReadAtCursor},
@@ -54,6 +55,24 @@ pub struct BoundedReader<R: Read> {
     /// A `u64`, as the 7z sizes are: a 32-bit target must not cut a stream
     /// longer than 4 GiB down to its low bits.
     remain: u64,
+}
+
+/// A reader that seeks to `at`, if there is one, before its first read.
+struct PlacedOnRead<'r, R> {
+    inner: &'r mut R,
+    at: Option<u64>,
+}
+
+impl<R: Read + Seek> Read for PlacedOnRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(at) = self.at {
+            // Kept until the seek succeeds: a read retried after an
+            // interrupted seek is placed again.
+            self.inner.seek(SeekFrom::Start(at))?;
+            self.at = None;
+        }
+        self.inner.read(buf)
+    }
 }
 
 /// `len`, capped at `remain`. A `remain` beyond `usize` caps nothing.
@@ -464,9 +483,12 @@ fn write_pushed<R: DecodeRead + ?Sized>(reader: &mut R, sink: &mut dyn Write) ->
         if let Some(e) = failed {
             return Err(e);
         }
-        match pushed? {
-            0 => return Ok(total),
-            n => total += n as u64,
+        match pushed {
+            Ok(0) => return Ok(total),
+            Ok(n) => total += n as u64,
+            // Retried, as `io::copy` retries a read.
+            Err(e) if interrupted(&e) => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -637,6 +659,7 @@ mod borrowed_delivery_tests {
             io::Cursor::new(input),
             prop,
             Lzma2Plan::SingleThreaded,
+            None,
             None,
         )
         .unwrap();
@@ -852,6 +875,57 @@ mod borrowed_delivery_tests {
         }
         assert_eq!(write_pushed(&mut Eof, &mut RejectEmptyWrite).unwrap(), 0);
         assert_eq!(copy_rest(&mut Eof, &mut RejectEmptyWrite).unwrap(), 0);
+    }
+
+    /// An interrupted push is tried again, and a sink that failed in it is
+    /// still what the walk reports.
+    #[test]
+    fn an_interrupted_push_is_retried_unless_the_sink_failed() {
+        /// Interrupted before each piece; the second time with bytes handed
+        /// over first when `bytes_first`.
+        struct Interrupts {
+            pieces: std::vec::IntoIter<&'static [u8]>,
+            interrupt: bool,
+            bytes_first: bool,
+        }
+        impl Read for Interrupts {
+            fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+                panic!("a reader that pushes is not read")
+            }
+        }
+        impl DecodeRead for Interrupts {
+            fn push(&mut self, _: usize, sink: &mut dyn FnMut(&[u8])) -> Option<io::Result<usize>> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    if self.bytes_first {
+                        sink(b"lost");
+                    }
+                    return Some(Err(io::ErrorKind::Interrupted.into()));
+                }
+                let piece = self.pieces.next().unwrap_or_default();
+                if !piece.is_empty() {
+                    sink(piece);
+                }
+                Some(Ok(piece.len()))
+            }
+        }
+        let pieces: [&[u8]; 3] = [b"one", b"two", b"three"];
+        let reader = |bytes_first| Interrupts {
+            pieces: Vec::from(pieces).into_iter(),
+            interrupt: false,
+            bytes_first,
+        };
+
+        let mut out = Vec::new();
+        assert_eq!(write_pushed(&mut reader(false), &mut out).unwrap(), 11);
+        assert_eq!(out, b"onetwothree");
+
+        let mut full = Sink {
+            fail_after: Some(0),
+            ..Sink::default()
+        };
+        let error = write_pushed(&mut reader(true), &mut full).unwrap_err();
+        assert_ne!(error.kind(), io::ErrorKind::Interrupted);
     }
 
     #[test]
@@ -1189,6 +1263,7 @@ impl Archive {
                 password,
                 true,
                 &DecodeOptions::header(limits),
+                &std::cell::Cell::new(0),
             )
         } else {
             Self::try_to_locale_end_header(
@@ -1280,6 +1355,11 @@ impl Archive {
     /// The buffer is scratch of at most a megabyte and never over the memory
     /// limit. A candidate is charged for its own bytes, not for the bytes
     /// searched before it.
+    ///
+    /// A candidate that parses to no entries is passed over, and what it cost
+    /// counts against [`RECOVERY_WORK_BYTES`], shared by the whole search:
+    /// every candidate runs to the end of the file, so that a megabyte of them
+    /// could otherwise parse, or decode, the same bytes over and over.
     fn try_to_locale_end_header<R: Read + Seek>(
         reader: &mut R,
         reader_len: u64,
@@ -1308,6 +1388,7 @@ impl Archive {
         reader.seek(SeekFrom::Start(window_start))?;
         reader.read_exact(&mut window)?;
 
+        let work = std::cell::Cell::new(0);
         for pos in (window_start..reader_len - 1).rev() {
             let nid = window[(pos - window_start) as usize];
             if nid != K_ENCODED_HEADER && nid != K_HEADER {
@@ -1332,7 +1413,7 @@ impl Archive {
             let result = match header {
                 // Only the candidate is charged, as `init_archive` charges it.
                 Some(header) => {
-                    Self::parse_next_header(header, reader, password, opts, header.len())
+                    Self::parse_next_header(header, reader, password, opts, header.len(), &work)
                         .and_then(|archive| Self::finish_archive(archive, reader_len, opts))?
                 }
                 // Not inside the window: only when the start header is not at
@@ -1347,10 +1428,20 @@ impl Archive {
                     password,
                     false,
                     opts,
+                    &work,
                 )?,
             };
             if !result.files.is_empty() {
                 return Ok(result);
+            }
+            // Only candidates passed over are refused on, so an end header
+            // that is found costs what opening it in place would.
+            if work.get() > RECOVERY_WORK_BYTES {
+                return Err(Error::limit(
+                    Limit::RecoveryWork,
+                    RECOVERY_WORK_BYTES,
+                    work.get(),
+                ));
             }
         }
 
@@ -1417,7 +1508,14 @@ impl Archive {
                     next_header_size: reader_len - pos,
                     next_header_crc: 0,
                 };
-                let result = Self::init_archive(reader, start_header, password, false, opts)?;
+                let result = Self::init_archive(
+                    reader,
+                    start_header,
+                    password,
+                    false,
+                    opts,
+                    &std::cell::Cell::new(0),
+                )?;
 
                 if !result.files.is_empty() {
                     return Ok(result);
@@ -1435,6 +1533,7 @@ impl Archive {
         password: &Password,
         verify_crc: bool,
         opts: &DecodeOptions<'_>,
+        work: &std::cell::Cell<u64>,
     ) -> Result<Self, Error> {
         // The caller's own bound comes first: this number is read out of the
         // archive's first 32 bytes and the header below is buffered in full.
@@ -1497,7 +1596,7 @@ impl Archive {
             return Ok(Archive::default());
         }
 
-        let archive = Self::parse_next_header(&buf, reader, password, opts, buf.len())?;
+        let archive = Self::parse_next_header(&buf, reader, password, opts, buf.len(), work)?;
         // Like CDbEx::FillLinks, stream maps depend only on parsed metadata.
         // Release the plain header before allocating those final maps, rather
         // than keeping both complete representations live (a decoded header
@@ -1508,13 +1607,20 @@ impl Archive {
 
     /// Parses a next header of `next_header.len()` bytes, decoding it first if
     /// it is a compressed one, whose packed stream is read from `reader`.
+    ///
+    /// Adds to `work` the bytes this took: those parsed, the tables and
+    /// buffers they asked for, and, for a compressed header, its packed stream
+    /// and what every coder of its chain declares it produces. The last
+    /// coder's output counts as decoded and again as the buffer it fills.
     fn parse_next_header<R: Read + Seek>(
         next_header: &[u8],
         reader: &mut R,
         password: &Password,
         opts: &DecodeOptions<'_>,
         buffered: usize,
+        work: &std::cell::Cell<u64>,
     ) -> Result<Self, Error> {
+        let spend = |bytes: u64| work.set(work.get().saturating_add(bytes));
         let used = std::cell::Cell::new(buffered as u64);
         let bounds = HeaderBounds::new(next_header.len(), opts.limits, &used);
         let decoded;
@@ -1543,6 +1649,15 @@ impl Archive {
             // does: a damaged plain header is damage under any password.
             let encrypted = archive.blocks.first().is_some_and(Block::is_encrypted);
             decoded = read_decoded_header(&mut out_reader, buf_size, encrypted)?;
+            spend((next_header.len() - buf_reader.len()) as u64);
+            spend(archive.pack_sizes.first().copied().unwrap_or(0));
+            // Every coder's output, not only the last one's: a chain can
+            // expand a few bytes and reduce them again.
+            if let Some(block) = archive.blocks.first() {
+                for index in 0..block.coders.len() {
+                    spend(block.get_unpack_size_at_index(index));
+                }
+            }
             archive = Archive::default();
             buf_reader = decoded.as_slice();
             nid = buf_reader.read_u8()?;
@@ -1583,6 +1698,8 @@ impl Archive {
                 .iter()
                 .map(|block| block.num_unpack_sub_streams),
         )?;
+        spend(header.position());
+        spend(used.get() - buffered as u64);
         Ok(archive)
     }
 
@@ -1714,38 +1831,38 @@ impl Archive {
         }
         let unpack_size = usize::try_from(declared_unpack)
             .map_err(|_| Error::corrupted("encoded header unpack size out of range"))?;
-        // Each coder is checked against the memory limit as it is built, which
-        // alone lets a chain of them hold the limit several times over; the
-        // chain is refused here, as a whole, before any of them allocates.
+        // At most the sized coders are checked against the memory limit as
+        // they are built, each alone; the chain is admitted here as a whole,
+        // filters and fixed-size codecs included, before any of it allocates.
         bounds.charge::<u8>(unpack_size)?;
         let coder_sizes = || {
             block
                 .ordered_coder_iter()
                 .map(|(index, coder)| (coder, block.get_unpack_size_at_index(index)))
         };
-        let reserved_kb = check_chain_memory(coder_sizes(), opts.limits, 0)?;
-        let unsized_kb = unsized_coders_memory_kb(coder_sizes());
         let opts = &opts
-            .reserving(reserved_kb, unsized_kb)
+            .reserving(admit_chain(coder_sizes, opts.limits, 0)?)
             .decrypting(block.is_encrypted());
         let pack_size = archive.pack_sizes[first_pack_stream_index];
         let input_reader = BoundedReader::new(reader, pack_size);
         let mut decoder: Box<dyn Read> = Box::new(input_reader);
         let mut decoder = if coder_len > 0 {
-            for (index, coder) in block.ordered_coder_iter() {
+            let mut coders = block.ordered_coder_iter().peekable();
+            while let Some((index, coder)) = coders.next() {
                 if coder.num_in_streams() != 1 || coder.num_out_streams() != 1 {
                     return Err(Error::unsupported(
                         "Multi input/output stream coders are not yet supported",
                     ));
                 }
-                let next = add_decoder(
-                    decoder,
-                    block.get_unpack_size_at_index(index),
-                    coder,
-                    password,
-                    opts,
-                )?;
-                decoder = Box::new(next);
+                let len = block.get_unpack_size_at_index(index);
+                let next = add_decoder(decoder, len, coder, password, opts)?;
+                // The header itself is read to its size and no further; what
+                // one coder makes for the next is held to its size here.
+                decoder = if coders.peek().is_some() {
+                    Box::new(crate::pipeline::DeclaredOutput::new(next, len))
+                } else {
+                    Box::new(next)
+                };
             }
             decoder
         } else {
@@ -1909,64 +2026,36 @@ impl Archive {
                     }
                 }
                 K_C_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kCTime Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_creation_date = times_defined.contains(i);
-                        if file.has_creation_date {
-                            file.creation_date = header.read_u64()?.into();
+                    read_values(header, &mut files, "kCTime", |file, value| {
+                        file.has_creation_date = value.is_some();
+                        if let Some(value) = value {
+                            file.creation_date = u64::from_le_bytes(value).into();
                         }
-                    }
+                    })?;
                 }
                 K_A_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kATime Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_access_date = times_defined.contains(i);
-                        if file.has_access_date {
-                            file.access_date = header.read_u64()?.into();
+                    read_values(header, &mut files, "kATime", |file, value| {
+                        file.has_access_date = value.is_some();
+                        if let Some(value) = value {
+                            file.access_date = u64::from_le_bytes(value).into();
                         }
-                    }
+                    })?;
                 }
                 K_M_TIME => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kMTime Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_last_modified_date = times_defined.contains(i);
-                        if file.has_last_modified_date {
-                            file.last_modified_date = header.read_u64()?.into();
+                    read_values(header, &mut files, "kMTime", |file, value| {
+                        file.has_last_modified_date = value.is_some();
+                        if let Some(value) = value {
+                            file.last_modified_date = u64::from_le_bytes(value).into();
                         }
-                    }
+                    })?;
                 }
                 K_WIN_ATTRIBUTES => {
-                    let times_defined = read_all_or_bits(header, num_files)?;
-                    let external = header.read_u8()?;
-                    if external != 0 {
-                        return Err(Error::unsupported(format!(
-                            "kWinAttributes Unimplemented:external={external}"
-                        )));
-                    }
-                    for (i, file) in files.iter_mut().enumerate() {
-                        file.has_windows_attributes = times_defined.contains(i);
-                        if file.has_windows_attributes {
-                            file.windows_attributes = header.read_u32()?;
+                    read_values(header, &mut files, "kWinAttributes", |file, value| {
+                        file.has_windows_attributes = value.is_some();
+                        if let Some(value) = value {
+                            file.windows_attributes = u32::from_le_bytes(value);
                         }
-                    }
+                    })?;
                 }
                 K_START_POS => {
                     return Err(Error::unsupported(
@@ -2324,6 +2413,13 @@ impl Archive {
             if block.num_unpack_sub_streams == 0 {
                 continue;
             }
+            // Only the last size of a block is implied. 7-Zip refuses a header
+            // that leaves out the others too.
+            if block.num_unpack_sub_streams > 1 && nid != K_SIZE {
+                return Err(Error::corrupted(
+                    "block has several sub-streams and no sub-stream sizes",
+                ));
+            }
             let mut sum: u64 = 0;
             if nid == K_SIZE {
                 for _i in 0..block.num_unpack_sub_streams - 1 {
@@ -2678,6 +2774,11 @@ impl Archive {
     }
 }
 
+/// The most work, in bytes as `Archive::parse_next_header` counts them, that
+/// the search for a lost end header spends on candidates that hold no entries:
+/// sixteen times the megabyte it searches.
+const RECOVERY_WORK_BYTES: u64 = 16 << 20;
+
 /// What the header is allowed to claim, and what it is being read out of.
 ///
 /// Two independent bounds, and every count is checked against both.
@@ -2791,6 +2892,49 @@ fn read_variable_u64<R: Read>(reader: &mut R) -> io::Result<u64> {
     Ok(value)
 }
 
+/// Reads a property that holds one `N`-byte value for each entry that defines
+/// it, and hands every entry its value, or `None`.
+fn read_values<R: io::BufRead, const N: usize>(
+    header: &mut R,
+    files: &mut [ArchiveEntry],
+    property: &str,
+    set: impl Fn(&mut ArchiveEntry, Option<[u8; N]>),
+) -> Result<(), Error> {
+    let defined = match header.read_u8()? {
+        0 => Some(read_bits(header, files.len())?),
+        _ => None,
+    };
+    let external = header.read_u8()?;
+    if external != 0 {
+        return Err(Error::unsupported(format!(
+            "{property} Unimplemented:external={external}"
+        )));
+    }
+    if defined.is_none()
+        && let Ok(bytes) = header.fill_buf()
+        && let Some(values) = bytes.as_chunks::<N>().0.get(..files.len())
+    {
+        for (file, value) in files.iter_mut().zip(values) {
+            set(file, Some(*value));
+        }
+        header.consume(files.len() * N);
+        return Ok(());
+    }
+    // Some entries have no value, or the buffer does not hold them all: read
+    // a value at a time, which decides the error if the header ends early.
+    for (i, file) in files.iter_mut().enumerate() {
+        let value = if defined.as_ref().is_none_or(|defined| defined.contains(i)) {
+            let mut value = [0; N];
+            header.read_exact(&mut value)?;
+            Some(value)
+        } else {
+            None
+        };
+        set(file, value);
+    }
+    Ok(())
+}
+
 fn read_all_or_bits<R: Read>(header: &mut R, size: usize) -> io::Result<BitSet> {
     let all = header.read_u8()?;
     if all != 0 {
@@ -2835,17 +2979,22 @@ impl<R: io::BufRead> Iterator for NamesReader<'_, R> {
         if self.max_bytes <= self.read_bytes {
             return None;
         }
-        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
         if let Ok(bytes) = self.reader.fill_buf() {
             // Peek only within this property and allow one extra unit for the NUL.
             let limit = (self.max_name_bytes & !1).saturating_add(2);
             let len = bytes.len().min(self.max_bytes - self.read_bytes).min(limit);
-            if let Some((name, used)) = crate::names::read(&bytes[..len], &mut self.cache) {
+            #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+            let name = crate::names::read(&bytes[..len], &mut self.cache);
+            #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+            let name = read_buffered_name(&bytes[..len], &mut self.cache);
+            if let Some((name, used)) = name {
                 self.reader.consume(used);
                 self.read_bytes += used;
                 return Some(Ok(name));
             }
         }
+        // A name that is unterminated, over the limit, split across buffers or
+        // not valid UTF-16 is read a unit at a time, which decides its error.
         self.cache.clear();
         let mut buf = [0; 2];
         while self.read_bytes < self.max_bytes {
@@ -2869,6 +3018,186 @@ impl<R: io::BufRead> Iterator for NamesReader<'_, R> {
         }
 
         Some(String::from_utf16(&self.cache).map_err(|e| Error::corrupted(e.to_string())))
+    }
+}
+
+/// Decodes the NUL-terminated UTF-16LE name `bytes` starts with, and returns
+/// it with the bytes it took, its terminator included. `None`, with nothing
+/// consumed, if there is no terminator in `bytes` or the name is not valid.
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+fn read_buffered_name(bytes: &[u8], cache: &mut Vec<u16>) -> Option<(String, usize)> {
+    let (units, _) = bytes.as_chunks::<2>();
+    let end = units.iter().position(|unit| *unit == [0, 0])?;
+    let used = (end + 1) * 2;
+    let units = &units[..end];
+    let seen = units
+        .iter()
+        .fold(0, |seen, unit| seen | u16::from_le_bytes(*unit));
+    let name = if seen < 0x80 {
+        let ascii = units.iter().map(|unit| unit[0]).collect();
+        String::from_utf8(ascii).ok()?
+    } else {
+        cache.clear();
+        cache.extend(units.iter().map(|unit| u16::from_le_bytes(*unit)));
+        String::from_utf16(cache).ok()?
+    };
+    Some((name, used))
+}
+
+#[cfg(test)]
+mod value_property_tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    const PROPERTIES: [(u8, usize, &str); 4] = [
+        (K_C_TIME, 8, "kCTime"),
+        (K_A_TIME, 8, "kATime"),
+        (K_M_TIME, 8, "kMTime"),
+        (K_WIN_ATTRIBUTES, 4, "kWinAttributes"),
+    ];
+
+    /// The entries and what is left of the input, or the error.
+    fn read(mut input: impl io::BufRead + Seek) -> Result<(String, Vec<u8>), String> {
+        let limits = ArchiveLimits::default();
+        let used = Cell::new(0);
+        let mut archive = Archive::default();
+        // As if the section ended a longer header, so that the count is never
+        // what a short input is refused for.
+        let bounds = HeaderBounds::new(1024, &limits, &used);
+        Archive::read_files_info(&mut input, &mut archive, bounds).map_err(|e| format!("{e:?}"))?;
+        let mut rest = Vec::new();
+        input.read_to_end(&mut rest).unwrap();
+        Ok((format!("{:?}", archive.files), rest))
+    }
+
+    /// Reads `data` as the header is read, and again through one-byte
+    /// buffers, which never hold a value and so take the value-at-a-time path.
+    fn read_both(data: &[u8]) -> Result<(String, Vec<u8>), String> {
+        let buffered = read(Cursor::new(data));
+        let single = io::BufReader::with_capacity(1, Cursor::new(data));
+        assert_eq!(buffered, read(single), "{data:?}");
+        buffered
+    }
+
+    /// The `i`th entry's value, with no two bytes of a property alike.
+    fn value(i: usize, width: usize) -> Vec<u8> {
+        (0..width).map(|b| (i * width + b + 1) as u8).collect()
+    }
+
+    fn is_defined(mask: Option<u16>, i: usize) -> bool {
+        mask.is_none_or(|mask| mask & (0x8000 >> i) != 0)
+    }
+
+    /// A files-info section of `count` entries without streams, up to and
+    /// including the values of one property. `mask` is its defined bits, most
+    /// significant first, or `None` for the all-defined form.
+    fn section(id: u8, width: usize, count: usize, mask: Option<u16>, external: u8) -> Vec<u8> {
+        let bits = count.div_ceil(8);
+        let mut body = vec![u8::from(mask.is_none())];
+        if let Some(mask) = mask {
+            body.extend(&mask.to_be_bytes()[..bits]);
+        }
+        body.push(external);
+        for i in (0..count).filter(|i| is_defined(mask, *i)) {
+            body.extend(value(i, width));
+        }
+        let mut data = vec![count as u8, K_EMPTY_STREAM, bits as u8];
+        data.extend(std::iter::repeat_n(0xff, bits));
+        data.extend([id, body.len() as u8]);
+        data.extend(body);
+        data
+    }
+
+    #[test]
+    fn values_reach_their_entries_on_both_paths() {
+        for (id, width, _) in PROPERTIES {
+            for count in [0, 1, 7, 8, 9, 15] {
+                for mask in [None, Some(0), Some(0xffff), Some(0xa5c3), Some(0x8001)] {
+                    let mut data = section(id, width, count, mask, 0);
+                    data.extend([K_END, 0xaa, 0xbb]);
+                    let expected: Vec<_> = (0..count)
+                        .map(|i| {
+                            let mut file = ArchiveEntry {
+                                is_directory: true,
+                                ..Default::default()
+                            };
+                            if is_defined(mask, i) {
+                                let mut raw = [0; 8];
+                                raw[..width].copy_from_slice(&value(i, width));
+                                let raw = u64::from_le_bytes(raw);
+                                match id {
+                                    K_C_TIME => {
+                                        file.has_creation_date = true;
+                                        file.creation_date = raw.into();
+                                    }
+                                    K_A_TIME => {
+                                        file.has_access_date = true;
+                                        file.access_date = raw.into();
+                                    }
+                                    K_M_TIME => {
+                                        file.has_last_modified_date = true;
+                                        file.last_modified_date = raw.into();
+                                    }
+                                    _ => {
+                                        file.has_windows_attributes = true;
+                                        file.windows_attributes = raw as u32;
+                                    }
+                                }
+                            }
+                            file
+                        })
+                        .collect();
+                    let expected = (format!("{expected:?}"), vec![0xaa, 0xbb]);
+                    assert_eq!(read_both(&data), Ok(expected), "{id:#x} {count} {mask:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_values_fail_alike_on_both_paths() {
+        for (id, width, name) in PROPERTIES {
+            for mask in [None, Some(0xa5c3)] {
+                let data = section(id, width, 9, mask, 0);
+                for len in 0..=data.len() {
+                    // Without the end marker even the whole of it is short.
+                    read_both(&data[..len]).unwrap_err();
+                }
+
+                // The values win over the declared size, and bytes past them
+                // are read as the next property.
+                let size_at = 1 + 2 + 2 + 1;
+                for size in [0, 1, 0x7f] {
+                    let mut wrong = data.clone();
+                    wrong[size_at] = size;
+                    wrong.push(K_END);
+                    read_both(&wrong).unwrap();
+                }
+                let mut long = data.clone();
+                long[size_at] += 3;
+                long.extend([0x7e, 1, 0xff, K_END, 0xaa]);
+                assert_eq!(read_both(&long).unwrap().1, [0xaa]);
+
+                let external = section(id, width, 9, mask, 2);
+                let error = read_both(&external).unwrap_err();
+                assert!(
+                    error.contains(&format!("{name} Unimplemented:external=2")),
+                    "{error}"
+                );
+            }
+        }
+    }
+
+    /// A second, partly defined, property clears the flags of the first.
+    #[test]
+    fn a_repeated_property_keeps_undefined_values() {
+        for (id, width, _) in PROPERTIES {
+            let mut data = section(id, width, 9, None, 0);
+            data.extend(&section(id, width, 9, Some(0xa5c3), 0)[5..]);
+            data.push(K_END);
+            read_both(&data).unwrap();
+        }
     }
 }
 
@@ -2923,6 +3252,67 @@ mod name_property_tests {
         }
     }
 
+    /// Every name up to the first error, that error, and what is left of the
+    /// input if there was none.
+    fn read_names(
+        mut input: impl io::BufRead,
+        max_bytes: usize,
+        max_name_bytes: usize,
+    ) -> (Vec<String>, Result<Vec<u8>, String>) {
+        let mut names = Vec::new();
+        for name in NamesReader::new(&mut input, max_bytes, max_name_bytes) {
+            match name {
+                Ok(name) => names.push(name),
+                Err(e) => return (names, Err(format!("{e:?}"))),
+            }
+        }
+        let mut rest = Vec::new();
+        input.read_to_end(&mut rest).unwrap();
+        (names, Ok(rest))
+    }
+
+    #[test]
+    fn buffered_names_match_unit_at_a_time() {
+        let mut inputs: Vec<Vec<u8>> = [
+            "",
+            "\0",
+            "\0\0a\0",
+            "dir/file.txt\0b\0",
+            "\u{7f}\0\u{80}\0\u{ff}\0\u{100}\0",
+            "abcdefgh東京\0é\0🚀x\0",
+            "unterminated",
+            "a\0unterminated 東",
+        ]
+        .map(utf16)
+        .into();
+        // Lone surrogates: high before a unit, high before the NUL, low alone.
+        for units in [
+            &[0x61, 0xd800, 0x62, 0, 0x63, 0][..],
+            &[0x61, 0, 0xd83d, 0, 0x63, 0][..],
+            &[0xde80, 0, 0x63, 0][..],
+        ] {
+            inputs.push(
+                units
+                    .iter()
+                    .flat_map(|unit: &u16| unit.to_le_bytes())
+                    .collect(),
+            );
+        }
+        for data in &inputs {
+            // Properties that end early, on half a unit, and past the input.
+            for max_bytes in 0..=data.len() + 3 {
+                for limit in (0..=data.len() + 3).chain([usize::MAX - 1, usize::MAX]) {
+                    let buffered = read_names(Cursor::new(data), max_bytes, limit);
+                    // One byte never holds a unit, so every name here takes
+                    // the unit-at-a-time path.
+                    let single = io::BufReader::with_capacity(1, Cursor::new(data));
+                    let expected = read_names(single, max_bytes, limit);
+                    assert_eq!(buffered, expected, "{data:?} {max_bytes} {limit}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn malformed_name_after_ascii_prefix() {
         let mut data = utf16("12345678");
@@ -2964,6 +3354,11 @@ pub struct ArchiveReader<R: Read + Seek> {
     /// The same bytes as `source`, read at an offset, for decoding several
     /// folders at once. See [`ArchiveReader::set_positional_source`].
     positional: Option<Arc<dyn ReadAt>>,
+    /// The buffers of the last folder decoded on the calling thread, for the
+    /// next. A walk of the folders frees them as it ends.
+    reader_slot: Arc<ReaderSlot>,
+    /// See [`ArchiveReader::folders_decoded_by_offset`].
+    decoded_by_offset: u64,
 }
 
 #[cfg(any(
@@ -3126,15 +3521,29 @@ impl<R: Read + Seek> ArchiveReader<R> {
             on_block_complete: None,
             on_sub_stream_complete: None,
             positional: None,
+            reader_slot: ReaderSlot::new(u64::MAX),
+            decoded_by_offset: 0,
         }
+    }
+
+    /// How many folders this reader has decoded by offset so far, each worker
+    /// keeping a dictionary window instead of a whole LZMA2 run: in
+    /// [`ArchiveReader::for_each_entries_by_offset`], its `_in`, and
+    /// `extract_to`. Every other folder went through the walk in order, which
+    /// those fall back to. A folder counts once its decode starts, whether or
+    /// not it then succeeds.
+    pub fn folders_decoded_by_offset(&self) -> u64 {
+        self.decoded_by_offset
     }
 
     /// Allows bounded framing inspection anywhere in a complete input.
     ///
     /// This can reduce LZMA2 buffering, enable positional ring extraction,
-    /// let graph workers read complete positional inputs directly, and let a
-    /// parallel LZMA2 decode read a positional input on up to three threads
-    /// of its own.
+    /// let graph workers read complete positional inputs directly, and let the
+    /// workers of a parallel LZMA2 decode read their own input from a
+    /// positional source, or up to three threads read it ahead for them. The
+    /// folders [`Self::for_each_entries_unordered`] decodes side by side do
+    /// the first of these only.
     /// It defaults to false for custom sources: a seekable source may still
     /// be downloading, and inspection could wait for bytes beyond its ready
     /// prefix. [`Self::open`] enables it for its local file. Set it only when
@@ -3256,6 +3665,11 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// freshly opened reader per pass because the constructor took ownership.
     /// The decoder carries this reader's thread count and limits.
     ///
+    /// The buffers of a finished LZMA or LZMA2 decoder stay with the reader
+    /// for the next block decoded through it: one decoder's, within
+    /// [`ArchiveLimits::memory_limit_bytes`]. They are freed when a walk over
+    /// the entries ends, by [`ArchiveReader::read_file`], and with the reader.
+    ///
     /// # Errors
     ///
     /// [`Error::FileNotFound`] if `block_index` is past the last block.
@@ -3268,13 +3682,15 @@ impl<R: Read + Seek> ArchiveReader<R> {
             adaptive_lzma2: self.adaptive_lzma2,
             input_complete: self.input_complete,
             positional: self.positional.as_ref(),
+            lzma2_source: None,
             verify_checksums: self.verify_checksums,
             lzma2: Arc::clone(&self.lzma2),
             block_index,
             archive: &self.archive,
             password: &self.password,
             source: &mut self.source,
-            limits: self.limits.clone(),
+            limits: Cow::Borrowed(&self.limits),
+            reader_slot: Some(&self.reader_slot),
             on_sub_stream_complete: self
                 .on_sub_stream_complete
                 .as_mut()
@@ -3474,14 +3890,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
         crate::container::check_aes_coders(block.coders.iter(), opts.limits)?;
         // The chain as a whole against the memory limit, before any coder is
         // built; see `read_encoded_header`. Under `ArchiveReader::with_limits`
-        // this never refuses anything: the up-front check charges each sized
-        // coder the same figure this does, rounded to the same whole KiB (see
-        // `container::coder_memory_split`), and every other coder and the
-        // pack-stream buffer at no less. It is what bounds a `BlockDecoder`
-        // built with limits of its own.
-        let (reserved_kb, unsized_kb) = if block.total_input_streams()
-            > block.total_output_streams()
-        {
+        // this never refuses anything: the up-front check charges each coder
+        // at no less than this does, rounded to the same whole KiB (see
+        // `container::coder_memory_split`), and the pack-stream buffer as
+        // well. It is what bounds a `BlockDecoder` built with limits of its
+        // own.
+        let memory = if block.total_input_streams() > block.total_output_streams() {
             // Every coder of a multi-stream graph is built.
             let graph = || {
                 block
@@ -3490,10 +3904,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     .enumerate()
                     .map(|(index, coder)| (coder, block.get_unpack_size_at_index(index)))
             };
-            (
-                check_chain_memory(graph(), opts.limits, 0)?,
-                unsized_coders_memory_kb(graph()),
-            )
+            admit_chain(graph, opts.limits, 0)?
         } else {
             // Under the chain, the pack stream's read buffer (below).
             let chain = || {
@@ -3501,12 +3912,22 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     .ordered_coder_iter()
                     .map(|(index, coder)| (coder, block.get_unpack_size_at_index(index)))
             };
-            (
-                check_chain_memory(chain(), opts.limits, crate::decoder::INPUT_BUF_SIZE / 1024)?,
-                unsized_coders_memory_kb(chain()),
-            )
+            admit_chain(chain, opts.limits, crate::decoder::INPUT_BUF_SIZE / 1024)?
         };
-        let mut opts = opts.reserving(reserved_kb, unsized_kb);
+        let mut opts = opts.reserving(memory);
+        // What the folder before left is charged to nobody until a coder takes
+        // it, so under a limit it goes before a chain that will not, or that
+        // fits a window to the room it is in.
+        if let Some(slot) = opts.reader_slot
+            && opts.limits.memory_limit_bytes.min(slot.share()) != u64::MAX
+            && (opts.zstd_coders > 0
+                || !block.coders.iter().any(|coder| {
+                    [EncoderMethod::ID_LZMA, EncoderMethod::ID_LZMA2]
+                        .contains(&coder.encoder_method_id())
+                }))
+        {
+            slot.clear();
+        }
         if block.total_input_streams() > block.total_output_streams() {
             return Self::build_decode_stack2(source, archive, block_index, password, &opts);
         }
@@ -3600,7 +4021,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         });
         // An adaptive decode may stay at one thread, and a lone run is decoded
         // as it is read, so both read their input on this one.
-        let packed = (opts.input_complete
+        let packed = ((opts.input_complete || opts.lzma2_source.is_some())
             && opts.threads > 1
             && !opts.adaptive_lzma2
             && !opts.single_run_lzma2
@@ -3629,7 +4050,15 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // coders, so one that fits itself to what the limit leaves sees them.
         let mut chain = Chain::with_serial_coder(block, &mut opts, serial_coder);
         let opts = &opts;
-        let mut stage = Stage::Leaf(Box::new(BoundedReader::new(source, pack_size)));
+        // A coder given the packed input reads it at an offset as it is built,
+        // to see what its workers can take. Through a second handle on the
+        // same file that moves this cursor too (`positional`), so a stream
+        // that is then read here after all is placed again first.
+        let source = PlacedOnRead {
+            inner: source,
+            at: opts.lzma2_packed.is_some().then_some(block_offset),
+        };
+        let mut stage = Stage::Leaf(Box::new(BoundedReader::new(source, pack_size)), pack_size);
         for (index, coder) in block.ordered_coder_iter() {
             if coder.num_in_streams() != 1 || coder.num_out_streams() != 1 {
                 return Err(Error::unsupported(
@@ -3668,50 +4097,27 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// offset: the pack stream at `pack` (its offset and length) when the coder
     /// is the first of the chain, or that stream decrypted when AES alone is
     /// below it. What it reads under anything else is not in the archive.
+    ///
+    /// None for a coder too small to decode in parallel, which reads its input
+    /// through the chain.
     fn lzma2_packed_input(
         block: &Block,
         (offset, len): (u64, u64),
         password: &Password,
         opts: &DecodeOptions<'_>,
     ) -> Option<PackedInput> {
-        let source = opts.positional?;
-        let is = |coder: &Coder, method| coder.encoder_method_id() == method;
-        let lzma2 = |coder: &&Coder| is(coder, EncoderMethod::ID_LZMA2);
+        let source = opts.positional.or(opts.lzma2_source)?;
+        let lzma2 = |coder: &&Coder| coder.encoder_method_id() == EncoderMethod::ID_LZMA2;
         if block.coders.iter().filter(lzma2).count() != 1 {
             return None;
         }
-        let mut chain = block.ordered_coder_iter();
-        let (first, bottom) = chain.next()?;
-        if lzma2(&bottom) {
-            return Some(PackedInput {
-                source: Arc::clone(source),
-                offset,
-                len,
-            });
+        let unpacked = crate::pipeline::parallel_lzma2_coder(block)
+            .map(|index| block.get_unpack_size_at_index(index))?;
+        // The bound `Lzma2Plan::for_block` decodes on one thread at.
+        if unpacked <= crate::codec::lzma_turbo::MT_MIN_BLOCK_BYTES {
+            return None;
         }
-        #[cfg(feature = "aes256")]
-        if is(bottom, EncoderMethod::ID_AES256_SHA256)
-            && chain.next().is_some_and(|(_, coder)| lzma2(&coder))
-        {
-            // Derived here just before the chain's AES coder asks for the same
-            // key, which it then finds in the password's cache.
-            let plain = crate::encryption::Aes256ReadAt::new(
-                Arc::clone(source),
-                (offset, len),
-                bottom.properties(),
-                password,
-                opts.limits,
-            )?;
-            return Some(PackedInput {
-                source: Arc::new(plain),
-                offset: 0,
-                // Not the padding of the last block.
-                len: block.get_unpack_size_at_index(first).min(len),
-            });
-        }
-        #[cfg(not(feature = "aes256"))]
-        let _ = (first, password);
-        None
+        bottom_lzma2_input(block, source, (offset, len), password, opts.limits)
     }
 
     /// The decode chain of a stored folder (COPY, AES, or AES under COPY)
@@ -3976,6 +4382,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
             .iter()
             .position(|&i| i == in_stream_index as u64);
         if let Some(index) = index {
+            let (start, end) = sources[index].bounds;
+            let size = end - start;
             if opts.input_complete
                 && opts.threads > 1
                 && !opts.adaptive_lzma2
@@ -3984,13 +4392,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
                 // Every pack stream gets an independent cursor, including
                 // those consumed inline. Never mix positional worker reads
                 // with the caller's shared seek/read cursor on this graph.
-                let (start, end) = sources[index].bounds;
-                let size = end - start;
                 let mut cursor = ReadAtCursor::new(Arc::clone(positional));
                 cursor.seek(SeekFrom::Start(start))?;
-                return Ok(Stage::OwnedLeaf(Box::new(BoundedReader::new(cursor, size))));
+                return Ok(Stage::OwnedLeaf(
+                    Box::new(BoundedReader::new(cursor, size)),
+                    size,
+                ));
             }
-            return Ok(Stage::Leaf(Box::new(sources[index].clone())));
+            return Ok(Stage::Leaf(Box::new(sources[index].clone()), size));
         }
 
         let bp = block
@@ -4118,9 +4527,31 @@ impl<R: Read + Seek> ArchiveReader<R> {
     /// As [`ArchiveReader::for_each_entries`], handing each entry over as an
     /// [`EntryRead`], which can also write itself on with
     /// [`EntryRead::write_rest`] straight from the decoder's output.
-    pub fn for_each_entries_direct<F>(&mut self, mut each: F) -> Result<(), Error>
+    pub fn for_each_entries_direct<F>(&mut self, each: F) -> Result<(), Error>
     where
         F: FnMut(&ArchiveEntry, &mut dyn EntryRead) -> Result<bool, Error>,
+    {
+        let result = self.walk_ordered(each);
+        self.reader_slot.clear();
+        result
+    }
+
+    /// [`ArchiveReader::for_each_entries_direct`], leaving the last folder's
+    /// buffers in `reader_slot`.
+    fn walk_ordered<F>(&mut self, mut each: F) -> Result<(), Error>
+    where
+        F: FnMut(&ArchiveEntry, &mut dyn EntryRead) -> Result<bool, Error>,
+    {
+        self.walk_in_order(&mut each, |_, _, _| Ok(false))
+    }
+
+    /// Hands every entry to `each` in order. `take` is asked about each folder
+    /// that would be decoded alone, by its index, and says whether it has
+    /// dealt with that folder's entries itself.
+    fn walk_in_order<S, T>(&mut self, each: &mut S, mut take: T) -> Result<(), Error>
+    where
+        S: EntrySink,
+        T: FnMut(&mut Self, usize, &mut S) -> Result<bool, Error>,
     {
         // `Archive` is public and `ArchiveReader::from_archive` takes one as
         // it is: a map that does not cover the archive is refused here,
@@ -4141,18 +4572,28 @@ impl<R: Read + Seek> ArchiveReader<R> {
         }
         for phase in self.folder_phases() {
             match phase {
-                FolderPhase::Alone { block } => self.decode_block_alone(block, &mut each)?,
+                FolderPhase::Alone { block } => {
+                    if !take(self, block, each)? {
+                        self.decode_block_alone(block, each)?;
+                    }
+                }
                 #[cfg(not(target_arch = "wasm32"))]
                 FolderPhase::Parallel {
                     blocks,
                     workers,
                     threads_per_folder,
-                } => self.decode_blocks_parallel(blocks, workers, threads_per_folder, &mut each)?,
+                } => self.decode_blocks_parallel(
+                    EveryFolder,
+                    blocks,
+                    workers,
+                    threads_per_folder,
+                    each,
+                )?,
                 // Never planned without threads; walked in order if it were.
                 #[cfg(target_arch = "wasm32")]
                 FolderPhase::Parallel { blocks, .. } => {
                     for block in blocks {
-                        self.decode_block_alone(block, &mut each)?;
+                        self.decode_block_alone(block, each)?;
                     }
                 }
             }
@@ -4167,7 +4608,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     return Err(Error::ChecksumVerificationFailed);
                 }
                 let empty_reader: &mut dyn EntryRead = &mut ([0u8; 0].as_slice());
-                if !each(file, empty_reader)? {
+                if !each.entry(file, empty_reader)? {
                     return Ok(());
                 }
             }
@@ -4220,13 +4661,15 @@ impl<R: Read + Seek> ArchiveReader<R> {
             adaptive_lzma2: self.adaptive_lzma2,
             input_complete: self.input_complete,
             positional: self.positional.as_ref(),
+            lzma2_source: None,
             verify_checksums: self.verify_checksums,
             lzma2: Arc::clone(&self.lzma2),
             block_index,
             archive: &self.archive,
             password: &self.password,
             source: &mut self.source,
-            limits: self.limits.clone(),
+            limits: Cow::Borrowed(&self.limits),
+            reader_slot: Some(&self.reader_slot),
             on_sub_stream_complete: self
                 .on_sub_stream_complete
                 .as_mut()
@@ -4278,21 +4721,24 @@ impl<R: Read + Seek> ArchiveReader<R> {
     }
 
     /// A run of small folders, decoded `workers` at a time from the
-    /// positional source and handed to `each` in archive order.
+    /// positional source and handed to `each` in archive order. `blocks` are
+    /// positions in `set`.
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_blocks_parallel<F>(
+    fn decode_blocks_parallel<S, F>(
         &mut self,
+        set: S,
         blocks: std::ops::Range<usize>,
         workers: u32,
         threads_per_folder: u32,
         each: &mut F,
     ) -> Result<(), Error>
     where
+        S: FolderSet,
         F: EntrySink,
     {
         let Some(source) = self.positional.clone() else {
             for block in blocks {
-                self.decode_block_alone(block, each)?;
+                self.decode_block_alone(set.block(block), each)?;
             }
             return Ok(());
         };
@@ -4303,8 +4749,10 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // its place. The ceiling still holds. It starts at the reader's own
         // count, where a block's coder puts it as it is built, and follows
         // the handle from there: see `FolderWorker::folders_at_once`.
-        self.lzma2.set_block_index(first);
+        self.lzma2.set_block_index(set.block(first));
         self.lzma2.set_threads(self.thread_count);
+        // The workers were planned with the whole limit.
+        self.reader_slot.clear();
         let worker_side = FolderWorker {
             archive: &self.archive,
             password: &self.password,
@@ -4313,6 +4761,10 @@ impl<R: Read + Seek> ArchiveReader<R> {
             threads: threads_per_folder,
             ceiling: &self.lzma2,
             source: &source,
+            // Folders this small are held whole.
+            runs_from_source: false,
+            share: folder_worker_share(self.limits.memory_limit_bytes, workers as u64),
+            slots: std::sync::Mutex::new(Vec::new()),
         };
         let archive = &self.archive;
         let verify_checksums = self.verify_checksums;
@@ -4324,9 +4776,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             FOLDER_WINDOW_PER_WORKER * workers,
             FOLDER_STAGE_BYTES as usize,
             &|| worker_side.folders_at_once(),
-            |job, tx| worker_side.decode(first + job, tx),
+            |job, tx| worker_side.decode(set.block(first + job), tx),
             |job, rx| {
-                let block_index = first + job;
+                let block_index = set.block(first + job);
                 let outcome = replay_folder(
                     archive,
                     archive.blocks[block_index].is_encrypted(),
@@ -4354,7 +4806,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
             // Not one worker could be started: decode the run here instead.
             None => {
                 for block in blocks {
-                    self.decode_block_alone(block, each)?;
+                    self.decode_block_alone(set.block(block), each)?;
                 }
                 Ok(())
             }
@@ -4433,52 +4885,18 @@ impl<R: Read + Seek> ArchiveReader<R> {
     where
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
-        let map = &self.archive.stream_map;
-        if map.file_block_index.len() != self.archive.files.len()
-            || map.block_first_file_index.len() != self.archive.blocks.len()
-            || map
-                .file_block_index
-                .iter()
-                .flatten()
-                .any(|&block| block >= self.archive.blocks.len())
-        {
-            return Err(Error::corrupted(
-                "the archive's stream map does not match it",
-            ));
+        if !self.walk_unordered(EveryFolder, &mut each)? {
+            return Ok(());
         }
-        for phase in self.unordered_phases() {
-            let go_on = match phase {
-                UnorderedPhase::Ordered(phase) => self.decode_phase_in_order(phase, &mut each)?,
-                #[cfg(not(target_arch = "wasm32"))]
-                UnorderedPhase::Unordered {
-                    blocks,
-                    workers,
-                    threads_per_folder,
-                    worker_memory,
-                } => self.decode_blocks_unordered(
-                    blocks,
-                    workers,
-                    threads_per_folder,
-                    worker_memory,
-                    &mut each,
-                )?,
-                #[cfg(target_arch = "wasm32")]
-                UnorderedPhase::Unordered { blocks, .. } => {
-                    let mut go_on = true;
-                    for block in blocks {
-                        go_on =
-                            self.decode_phase_in_order(FolderPhase::Alone { block }, &mut each)?;
-                        if !go_on {
-                            break;
-                        }
-                    }
-                    go_on
-                }
-            };
-            if !go_on {
-                return Ok(());
-            }
-        }
+        self.entries_of_no_folder(&mut each)
+    }
+
+    /// The entries that belong to no folder, which the unordered walks of a
+    /// whole archive hand over last.
+    fn entries_of_no_folder<F>(&self, each: &mut F) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
         for file_index in 0..self.archive.files.len() {
             if self.archive.stream_map.file_block_index[file_index].is_some() {
                 continue;
@@ -4498,12 +4916,238 @@ impl<R: Read + Seek> ArchiveReader<R> {
         Ok(())
     }
 
-    /// How [`ArchiveReader::for_each_entries_unordered`] walks the folders.
-    fn unordered_phases(&self) -> Vec<UnorderedPhase> {
-        let folders: Vec<(u64, u64, bool, bool)> = self
-            .archive
-            .blocks
-            .iter()
+    /// As [`ArchiveReader::for_each_entries_unordered`], decoding only the
+    /// folders `folders` names by their index into [`Archive::blocks`].
+    ///
+    /// This is for a caller that takes some folders' bytes another way, such
+    /// as stored ones straight from the volumes, and wants the rest decoded
+    /// side by side. Nothing is read from, planned or charged for a folder
+    /// that is not named, and the named ones are planned as if they were the
+    /// whole archive: those that can decode side by side do, also where
+    /// folders not named lie between them.
+    ///
+    /// Every entry of a named folder is handed over, one with no bytes that
+    /// belongs to it included. Entries of other folders, and the entries that
+    /// belong to no folder at all, such as directories and empty files, are
+    /// not. The events, checks, errors, hooks, memory and threads are
+    /// otherwise those of [`ArchiveReader::for_each_entries_unordered`].
+    ///
+    /// The order of `folders` does not matter and a folder named twice is
+    /// decoded once: they are taken in archive order. Naming none decodes
+    /// nothing and returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FileNotFound`], before anything is decoded, if an index is
+    /// past the last block; otherwise as the whole walk.
+    pub fn for_each_entries_unordered_in<F>(
+        &mut self,
+        folders: &[usize],
+        mut each: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        let folders = self.chosen_folders(folders)?;
+        self.walk_unordered(ChosenFolders(&folders), &mut each)?;
+        Ok(())
+    }
+
+    /// `folders` ascending and once each, or an error if one does not exist.
+    fn chosen_folders(&self, folders: &[usize]) -> Result<Vec<usize>, Error> {
+        let blocks = self.archive.blocks.len();
+        if folders.iter().any(|&folder| folder >= blocks) {
+            return Err(Error::FileNotFound);
+        }
+        let mut folders = folders.to_vec();
+        folders.sort_unstable();
+        folders.dedup();
+        Ok(folders)
+    }
+
+    /// As [`ArchiveReader::for_each_entries_unordered`], but the bytes of one
+    /// entry may come in any order.
+    ///
+    /// A large folder of plain LZMA2 is a sequence of runs that decode on
+    /// their own. Handed over in order, each has to be held, packed and
+    /// unpacked, until those before it are done. Here each thread decodes a
+    /// run through a window no larger than the folder's dictionary and hands
+    /// its bytes over as they are made, each piece with its offset in its
+    /// entry.
+    ///
+    /// Folders that can be decoded this way are, one folder after another and
+    /// whether they hold one file or several. Every other folder is decoded
+    /// as [`ArchiveReader::for_each_entries_unordered`] decodes it, its bytes
+    /// in order, through the same events, so this takes any archive.
+    ///
+    /// **What the callback must do.** Put every [`UnorderedEntry::Data`] at
+    /// its `offset`, as with a positional write. It must not assume that:
+    ///
+    /// - an entry's offsets ascend, or that a piece starts where the last one
+    ///   of its entry ended;
+    /// - one entry's bytes are complete when a later entry begins, takes
+    ///   bytes or ends;
+    /// - the bytes it has been handed are valid before the entry's
+    ///   [`UnorderedEntry::End`].
+    ///
+    /// **What it is promised.**
+    ///
+    /// - The pieces of an entry neither overlap nor leave a gap, and all of
+    ///   them come before its end. Each is at most 1 MiB where a folder is
+    ///   decoded by offset.
+    /// - Entries of one folder begin in [`ArchiveReader::entry_order`], each
+    ///   before its first byte.
+    /// - In a folder decoded by offset, entries also end in that order. Each
+    ///   ends once every run up to its last byte is decoded and its CRC, if
+    ///   it has one, matched. The last entry with bytes ends after the
+    ///   folder's own CRC matched too.
+    /// - An entry whose CRC does not match never ends, and the call returns
+    ///   the error.
+    /// - The error is the failed folder's, and within it that of its earliest
+    ///   failed run. It names the folder as the ordered walk's does. Entries
+    ///   that lie wholly in earlier runs have ended by then; bytes past the
+    ///   failure may have been handed over.
+    /// - An error the callback returns ends the call and is returned as it
+    ///   is, and `false` ends it with `Ok`.
+    ///
+    /// **Which folders.** One unfiltered LZMA2 coder, alone or directly above
+    /// AES-256, whose dictionary is smaller than its output and is not lent by
+    /// [`ArchiveLimits::window_allocator`], with at least two and at most
+    /// 4096 runs. Encrypted folders are handed over in order where the
+    /// archive's use more than four different keys.
+    /// [`ArchiveReader::folders_decoded_by_offset`] counts the folders.
+    ///
+    /// The reader needs a positional source, more than one thread, checksum
+    /// verification on, and [`ArchiveReader::set_input_complete`], since the
+    /// runs are found by reading ahead through the folder. A reader with a
+    /// completion hook, adaptive LZMA2 or a live [`Lzma2Handle`] hands every
+    /// folder over in order. So does one on WebAssembly.
+    ///
+    /// **Memory.** [`ArchiveLimits::memory_limit_bytes`] covers every window,
+    /// input buffer and piece in hand or queued, and the plan of the folder.
+    /// As many threads decode as it has room for. Where the walk in order
+    /// could decode as many runs at once inside the limit, that walk is used.
+    pub fn for_each_entries_by_offset<F>(&mut self, mut each: F) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        #[cfg(not(target_arch = "wasm32"))]
+        let go_on = self.walk_by_offset(EveryFolder, &mut each)?;
+        #[cfg(target_arch = "wasm32")]
+        let go_on = self.walk_unordered(EveryFolder, &mut each)?;
+        if !go_on {
+            return Ok(());
+        }
+        self.entries_of_no_folder(&mut each)
+    }
+
+    /// As [`ArchiveReader::for_each_entries_by_offset`], decoding only the
+    /// folders `folders` names by their index into [`Archive::blocks`].
+    ///
+    /// Which entries are handed over, and how `folders` is read, is as for
+    /// [`ArchiveReader::for_each_entries_unordered_in`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::FileNotFound`], before anything is decoded, if an index is
+    /// past the last block; otherwise as the whole walk.
+    pub fn for_each_entries_by_offset_in<F>(
+        &mut self,
+        folders: &[usize],
+        mut each: F,
+    ) -> Result<(), Error>
+    where
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        let folders = self.chosen_folders(folders)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.walk_by_offset(ChosenFolders(&folders), &mut each)?;
+        #[cfg(target_arch = "wasm32")]
+        self.walk_unordered(ChosenFolders(&folders), &mut each)?;
+        Ok(())
+    }
+
+    /// The folders of `set`, decoded as
+    /// [`ArchiveReader::for_each_entries_unordered`] decodes an archive's.
+    /// Returns whether `each` let the walk go on.
+    fn walk_unordered<S, F>(&mut self, set: S, each: &mut F) -> Result<bool, Error>
+    where
+        S: FolderSet,
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        let result = self.walk_phases(set, each);
+        self.reader_slot.clear();
+        result
+    }
+
+    /// [`ArchiveReader::walk_unordered`], leaving the last folder's buffers in
+    /// `reader_slot`.
+    fn walk_phases<S, F>(&mut self, set: S, each: &mut F) -> Result<bool, Error>
+    where
+        S: FolderSet,
+        F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
+    {
+        self.check_stream_map()?;
+        for phase in self.unordered_phases(set) {
+            let go_on = match phase {
+                UnorderedPhase::Ordered(phase) => self.decode_phase_in_order(set, phase, each)?,
+                #[cfg(not(target_arch = "wasm32"))]
+                UnorderedPhase::Unordered {
+                    blocks,
+                    workers,
+                    threads_per_folder,
+                    worker_memory,
+                } => self.decode_blocks_unordered(
+                    set,
+                    blocks,
+                    workers,
+                    threads_per_folder,
+                    worker_memory,
+                    each,
+                )?,
+                #[cfg(target_arch = "wasm32")]
+                UnorderedPhase::Unordered { blocks, .. } => {
+                    let mut go_on = true;
+                    for block in blocks {
+                        go_on =
+                            self.decode_phase_in_order(set, FolderPhase::Alone { block }, each)?;
+                        if !go_on {
+                            break;
+                        }
+                    }
+                    go_on
+                }
+            };
+            if !go_on {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Refuses a stream map that is not of this archive's files and blocks.
+    fn check_stream_map(&self) -> Result<(), Error> {
+        let map = &self.archive.stream_map;
+        if map.file_block_index.len() != self.archive.files.len()
+            || map.block_first_file_index.len() != self.archive.blocks.len()
+            || map
+                .file_block_index
+                .iter()
+                .flatten()
+                .any(|&block| block >= self.archive.blocks.len())
+        {
+            return Err(Error::corrupted(
+                "the archive's stream map does not match it",
+            ));
+        }
+        Ok(())
+    }
+
+    /// How [`ArchiveReader::for_each_entries_unordered`] walks the folders of
+    /// `set`. The phases name them by their position in it.
+    fn unordered_phases<S: FolderSet>(&self, set: S) -> Vec<UnorderedPhase> {
+        let folders: Vec<(u64, u64, bool, bool)> = set
+            .blocks(&self.archive.blocks)
             .map(|block| {
                 let estimate = crate::container::block_coders_resident(block, &self.limits);
                 (
@@ -4524,8 +5168,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
     /// One phase of the ordered plan, its entries handed to `each` as
     /// [`UnorderedEntry`] events. Returns whether `each` let the walk go on.
-    fn decode_phase_in_order<F>(&mut self, phase: FolderPhase, each: &mut F) -> Result<bool, Error>
+    fn decode_phase_in_order<S, F>(
+        &mut self,
+        set: S,
+        phase: FolderPhase,
+        each: &mut F,
+    ) -> Result<bool, Error>
     where
+        S: FolderSet,
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
         let mut adapter = InOrder {
@@ -4537,18 +5187,20 @@ impl<R: Read + Seek> ArchiveReader<R> {
             stopped: false,
         };
         let result = match phase {
-            FolderPhase::Alone { block } => self.decode_block_alone(block, &mut adapter),
+            FolderPhase::Alone { block } => self.decode_block_alone(set.block(block), &mut adapter),
             #[cfg(not(target_arch = "wasm32"))]
             FolderPhase::Parallel {
                 blocks,
                 workers,
                 threads_per_folder,
-            } => self.decode_blocks_parallel(blocks, workers, threads_per_folder, &mut adapter),
+            } => {
+                self.decode_blocks_parallel(set, blocks, workers, threads_per_folder, &mut adapter)
+            }
             #[cfg(target_arch = "wasm32")]
             FolderPhase::Parallel { blocks, .. } => {
                 let mut result = Ok(());
                 for block in blocks {
-                    result = self.decode_block_alone(block, &mut adapter);
+                    result = self.decode_block_alone(set.block(block), &mut adapter);
                     if result.is_err() {
                         break;
                     }
@@ -4565,10 +5217,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
 
     /// A run of folders of at most one file each, decoded `workers` at a
     /// time from the positional source, their entries handed to `each` as
-    /// they come. Returns whether `each` let the walk go on.
+    /// they come. `blocks` are positions in `set`. Returns whether `each`
+    /// let the walk go on.
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_blocks_unordered<F>(
+    fn decode_blocks_unordered<S, F>(
         &mut self,
+        set: S,
         blocks: std::ops::Range<usize>,
         workers: u32,
         threads_per_folder: u32,
@@ -4576,11 +5230,12 @@ impl<R: Read + Seek> ArchiveReader<R> {
         each: &mut F,
     ) -> Result<bool, Error>
     where
+        S: FolderSet,
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
         let Some(source) = self.positional.clone() else {
             for block in blocks {
-                if !self.decode_phase_in_order(FolderPhase::Alone { block }, each)? {
+                if !self.decode_phase_in_order(set, FolderPhase::Alone { block }, each)? {
                     return Ok(false);
                 }
             }
@@ -4588,8 +5243,10 @@ impl<R: Read + Seek> ArchiveReader<R> {
         };
         let first = blocks.start;
         let count = blocks.len();
-        self.lzma2.set_block_index(first);
+        self.lzma2.set_block_index(set.block(first));
         self.lzma2.set_threads(self.thread_count);
+        // The workers were planned with the whole limit.
+        self.reader_slot.clear();
         let worker_side = FolderWorker {
             archive: &self.archive,
             password: &self.password,
@@ -4601,6 +5258,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             threads: threads_per_folder,
             ceiling: &self.lzma2,
             source: &source,
+            runs_from_source: self.input_complete,
+            share: worker_memory,
+            slots: std::sync::Mutex::new(Vec::new()),
         };
         let archive = &self.archive;
         let on_block = &mut self.on_block_complete;
@@ -4616,9 +5276,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             workers as usize,
             UNORDERED_QUEUE_BYTES,
             &|| worker_side.folders_at_once(),
-            |job, tx| worker_side.decode(first + job, tx),
+            |job, tx| worker_side.decode(set.block(first + job), tx),
             |job, message| {
-                let block_index = first + job;
+                let block_index = set.block(first + job);
                 let step = folders[job].take(
                     archive,
                     block_index,
@@ -4670,7 +5330,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         if started.is_none() {
             // Not one worker could be started: decode the run here instead.
             for block in blocks {
-                if !self.decode_phase_in_order(FolderPhase::Alone { block }, each)? {
+                if !self.decode_phase_in_order(set, FolderPhase::Alone { block }, each)? {
                     return Ok(false);
                 }
             }
@@ -4679,7 +5339,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // Every folder either finished or failed, unless the workers were
         // all gone with folders left: those were never decoded.
         if let Some(job) = folders.iter().position(|folder| !folder.finished) {
-            return Err(lost_folder(archive, first + job));
+            return Err(lost_folder(archive, set.block(first + job)));
         }
         Ok(true)
     }
@@ -4702,6 +5362,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
         let block_index = index_entry
             .block_index
             .ok_or_else(|| Error::corrupted("File has no associated block"))?;
+        // Nothing `block_decoder` left is held beside this decode.
+        self.reader_slot.clear();
 
         match self.archive.is_solid {
             true => {
@@ -4715,13 +5377,15 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     adaptive_lzma2: self.adaptive_lzma2,
                     input_complete: self.input_complete,
                     positional: self.positional.as_ref(),
+                    lzma2_source: None,
                     verify_checksums: self.verify_checksums,
                     lzma2: Arc::clone(&self.lzma2),
                     block_index,
                     archive: &self.archive,
                     password: &self.password,
                     source: &mut self.source,
-                    limits: self.limits.clone(),
+                    limits: Cow::Borrowed(&self.limits),
+                    reader_slot: None,
                     on_sub_stream_complete: self.on_sub_stream_complete.as_mut().map(|hook| {
                         &mut **hook as &mut (dyn FnMut(SubStreamCompletion) + Send + '_)
                     }),
@@ -4759,6 +5423,7 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     adaptive_lzma2: self.adaptive_lzma2,
                     input_complete: self.input_complete,
                     positional: self.positional.as_ref(),
+                    lzma2_source: None,
                     single_run_lzma2: false,
                     lzma2_packed: None,
                     verify_checksums: self.verify_checksums,
@@ -4770,7 +5435,10 @@ impl<R: Read + Seek> ArchiveReader<R> {
                     files_verified: true,
                     reserved_kb: 0,
                     unsized_kb: 0,
+                    zstd_coders: 0,
                     encrypted: self.archive.blocks[block_index].is_encrypted(),
+                    // One file, and nothing after it to keep buffers for.
+                    reader_slot: None,
                 };
                 self.lzma2.set_block_index(block_index);
                 let (mut block_reader, _size) = Self::build_decode_stack(
@@ -5187,13 +5855,18 @@ pub struct BlockDecoder<'a, R: Read + Seek> {
     adaptive_lzma2: bool,
     input_complete: bool,
     positional: Option<&'a Arc<dyn ReadAt>>,
+    /// See [`DecodeOptions::lzma2_source`].
+    lzma2_source: Option<&'a Arc<dyn ReadAt>>,
     verify_checksums: bool,
     lzma2: Arc<Lzma2Control>,
     block_index: usize,
     archive: &'a Archive,
     password: &'a Password,
     source: &'a mut R,
-    limits: ArchiveLimits,
+    /// Borrowed where a reader or a folder worker already holds them.
+    limits: Cow<'a, ArchiveLimits>,
+    /// See [`DecodeOptions::reader_slot`].
+    reader_slot: Option<&'a Arc<ReaderSlot>>,
     #[allow(clippy::type_complexity)]
     on_sub_stream_complete: Option<&'a mut (dyn FnMut(SubStreamCompletion) + Send + 'a)>,
 }
@@ -5230,8 +5903,9 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
     ///
     /// The header has already been parsed by the time a caller holds a
     /// [`BlockDecoder`], so only the decoder-memory half of [`ArchiveLimits`]
-    /// applies here; it bounds the block's coder chain, summed, before any of
-    /// it is built ([`Error::MaxMemLimited`], located in the block).
+    /// applies here; it bounds the block's whole coder chain, summed, filters
+    /// and fixed-size codecs included, before any of it is built
+    /// ([`Error::MaxMemLimited`], located in the block).
     pub fn with_limits(
         thread_count: u32,
         block_index: usize,
@@ -5240,12 +5914,32 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
         source: &'a mut R,
         limits: ArchiveLimits,
     ) -> Self {
+        Self::under_limits(
+            thread_count,
+            block_index,
+            archive,
+            password,
+            source,
+            Cow::Owned(limits),
+        )
+    }
+
+    /// [`BlockDecoder::with_limits`], for limits that may be borrowed.
+    fn under_limits(
+        thread_count: u32,
+        block_index: usize,
+        archive: &'a Archive,
+        password: &'a Password,
+        source: &'a mut R,
+        limits: Cow<'a, ArchiveLimits>,
+    ) -> Self {
         let thread_count = thread_count.clamp(1, 256);
         Self {
             thread_count,
             adaptive_lzma2: false,
             input_complete: false,
             positional: None,
+            lzma2_source: None,
             verify_checksums: true,
             lzma2: Arc::new(Lzma2Control::new(thread_count)),
             block_index,
@@ -5253,6 +5947,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             password,
             source,
             limits,
+            reader_slot: None,
             on_sub_stream_complete: None,
         }
     }
@@ -5360,6 +6055,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             adaptive_lzma2,
             input_complete,
             positional,
+            lzma2_source,
             verify_checksums,
             lzma2,
             block_index,
@@ -5367,6 +6063,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             password,
             source,
             limits,
+            reader_slot,
             mut on_sub_stream_complete,
         } = self;
         // Where each of this block's files starts in its decoded stream. Handed
@@ -5374,9 +6071,9 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
         // checksums the pieces of its own output between those points, and no
         // CRC-32 is ever computed on the thread delivering the bytes.
         let splits = if verify_checksums {
-            Self::file_boundaries(archive, block_index)
+            Self::file_boundaries(archive, block_index)?
         } else {
-            Vec::new()
+            Cow::Borrowed(&[][..])
         };
         let opts = DecodeOptions {
             limits: &limits,
@@ -5384,6 +6081,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             adaptive_lzma2,
             input_complete,
             positional,
+            lzma2_source,
             verify_checksums,
             lzma2_control: Some(&lzma2),
             single_run_lzma2: false,
@@ -5393,8 +6091,10 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
             // this thread or folded from the workers'.
             files_verified: verify_checksums,
             unsized_kb: 0,
+            zstd_coders: 0,
             reserved_kb: 0,
             encrypted: archive.blocks[block_index].is_encrypted(),
+            reader_slot,
         };
         lzma2.set_block_index(block_index);
         // Where this block's packed bytes start, so a failure below can say
@@ -5559,7 +6259,9 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
                 if matched.is_some() && file.has_crc {
                     each.checked(file_index)?;
                 }
-                unpacked_offset += file.size;
+                // A caller's own archive can claim any size for its last file,
+                // which the callback need not have read.
+                unpacked_offset = unpacked_offset.saturating_add(file.size);
                 sub_stream += 1;
                 if !owed.queue.is_empty() && consumed == unpack_size {
                     // The last byte of the stream is out. The coder publishes
@@ -5657,7 +6359,14 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
     /// Empty when there is nothing to gain — a block whose only checksum is
     /// its own needs no interior boundary, and one with no checksums at all
     /// needs none either.
-    fn file_boundaries(archive: &Archive, block_index: usize) -> Vec<u64> {
+    ///
+    /// # Errors
+    /// Sizes that sum past `u64::MAX`, which a caller's own [`Archive`] can
+    /// hold whatever the parser refuses.
+    fn file_boundaries(
+        archive: &Archive,
+        block_index: usize,
+    ) -> Result<Cow<'static, [u64]>, Error> {
         let block = &archive.blocks[block_index];
         // The workers checksum what the LZMA2 coder produces. That is the
         // block's output only when LZMA2 *is* the block's coder: a filter
@@ -5687,7 +6396,7 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
                         .any(|pair| pair.out_index == index as u64)
             });
         if block.coders.len() != 1 && stored_chain(block).is_none() && !bzip2_output {
-            return Vec::new();
+            return Ok(Cow::Borrowed(&[]));
         }
         let files = &archive.files[block_file_range(archive, block_index)];
         let mut offsets = Vec::new();
@@ -5699,22 +6408,24 @@ impl<'a, R: Read + Seek> BlockDecoder<'a, R> {
                 if at != 0 {
                     offsets.push(at);
                 }
-                at += file.size;
+                at = at
+                    .checked_add(file.size)
+                    .ok_or_else(|| Error::corrupted("block's file sizes overflow"))?;
             }
         }
         if !wanted {
             // Nothing in this block is checked, so there is nothing to compute
             // and no reason to make the workers do it.
-            return Vec::new();
+            return Ok(Cow::Borrowed(&[]));
         }
         if offsets.is_empty() {
             // One stream: its range is the whole block, which a worker
             // checksums without being given any interior point. The plan still
             // has to be asked for, and an offset past the end of the stream is
             // how it is asked for with no point inside it.
-            return vec![u64::MAX];
+            return Ok(Cow::Borrowed(&[u64::MAX]));
         }
-        offsets
+        Ok(Cow::Owned(offsets))
     }
 }
 
@@ -5737,6 +6448,54 @@ fn folded_mismatch(encrypted: bool) -> Error {
     } else {
         Error::ChecksumVerificationFailed
     }
+}
+
+/// What the LZMA2 coder at the bottom of `block`'s chain, or directly above an
+/// AES coder there, reads: the pack stream at `pack` in `source` (its offset
+/// and length), or that stream decrypted at whatever offset is asked for.
+/// `None` for any other chain, and where no key comes of the password.
+fn bottom_lzma2_input(
+    block: &Block,
+    source: &Arc<dyn ReadAt>,
+    (offset, len): (u64, u64),
+    password: &Password,
+    limits: &ArchiveLimits,
+) -> Option<PackedInput> {
+    let is = |coder: &Coder, method| coder.encoder_method_id() == method;
+    let mut chain = block.ordered_coder_iter();
+    let (first, bottom) = chain.next()?;
+    if is(bottom, EncoderMethod::ID_LZMA2) {
+        return Some(PackedInput {
+            source: Arc::clone(source),
+            offset,
+            len,
+        });
+    }
+    #[cfg(feature = "aes256")]
+    if is(bottom, EncoderMethod::ID_AES256_SHA256)
+        && chain
+            .next()
+            .is_some_and(|(_, coder)| is(coder, EncoderMethod::ID_LZMA2))
+    {
+        // Derived here just before the chain's AES coder asks for the same
+        // key, which it then finds in the password's cache.
+        let plain = crate::encryption::Aes256ReadAt::new(
+            Arc::clone(source),
+            (offset, len),
+            bottom.properties(),
+            password,
+            limits,
+        )?;
+        return Some(PackedInput {
+            source: Arc::new(plain),
+            offset: 0,
+            // Not the padding of the last block.
+            len: block.get_unpack_size_at_index(first).min(len),
+        });
+    }
+    #[cfg(not(feature = "aes256"))]
+    let _ = (first, password, limits);
+    None
 }
 
 /// Whether `block` is stored data: one COPY coder, one AES coder, or the
@@ -5779,6 +6538,18 @@ const FOLDER_CHUNK_BYTES: usize = 1 << 20;
 const FOLDER_WORKER_BYTES: u64 = crate::container::BLOCK_INPUT_BYTES
     + FOLDER_STAGE_BYTES * FOLDER_WINDOW_PER_WORKER as u64
     + FOLDER_CHUNK_BYTES as u64;
+
+/// The share of a memory limit that leaves each of `workers` workers
+/// [`plan_folders`] gave a run for its folder's decoder and input buffer: at
+/// least the largest decoder of the run.
+#[cfg(not(target_arch = "wasm32"))]
+fn folder_worker_share(memory_limit_bytes: u64, workers: u64) -> u64 {
+    if memory_limit_bytes == u64::MAX {
+        return u64::MAX;
+    }
+    (memory_limit_bytes.saturating_sub(FOLDER_CHUNK_BYTES as u64) / workers.max(1))
+        .saturating_sub(FOLDER_WORKER_BYTES - crate::container::BLOCK_INPUT_BYTES)
+}
 
 /// What a message costs in the stage beyond its bytes, so that a folder of
 /// many empty members still fills its stage and waits.
@@ -5872,7 +6643,8 @@ pub(crate) fn plan_folders(
     phases
 }
 
-/// What [`ArchiveReader::for_each_entries_unordered`] hands its callback.
+/// What [`ArchiveReader::for_each_entries_unordered`] and
+/// [`ArchiveReader::for_each_entries_by_offset`] hand their callback.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum UnorderedEntry<'a> {
@@ -5884,7 +6656,9 @@ pub enum UnorderedEntry<'a> {
         /// The entry.
         entry: &'a ArchiveEntry,
     },
-    /// The next bytes of the entry at `file_index`, at `offset` in it.
+    /// Bytes of the entry at `file_index`, at `offset` in it: the next ones,
+    /// except in [`ArchiveReader::for_each_entries_by_offset`], where they
+    /// may be any not handed over yet.
     Data {
         /// Where the entry is in [`Archive::files`].
         file_index: usize,
@@ -5907,6 +6681,50 @@ pub enum UnorderedEntry<'a> {
         /// Where the entry is in [`Archive::files`].
         file_index: usize,
     },
+}
+
+/// The folders a walk decodes. A plan names them by their position among
+/// them, so that chosen folders with others between them still run side by
+/// side.
+///
+/// A type rather than a value looked at for every folder, so that the walk of
+/// a whole archive is compiled without any of what choosing costs.
+trait FolderSet: Copy + Sync {
+    /// The set's folders of an archive's `blocks`, in order.
+    fn blocks(self, blocks: &[Block]) -> impl Iterator<Item = &Block>;
+
+    /// The block index of the folder at `position`.
+    fn block(self, position: usize) -> usize;
+}
+
+/// Every folder: a position is a block index.
+#[derive(Clone, Copy)]
+struct EveryFolder;
+
+impl FolderSet for EveryFolder {
+    fn blocks(self, blocks: &[Block]) -> impl Iterator<Item = &Block> {
+        blocks.iter()
+    }
+
+    #[inline(always)]
+    fn block(self, position: usize) -> usize {
+        position
+    }
+}
+
+/// The folders at these indices into [`Archive::blocks`], ascending, distinct
+/// and in range.
+#[derive(Clone, Copy)]
+struct ChosenFolders<'a>(&'a [usize]);
+
+impl FolderSet for ChosenFolders<'_> {
+    fn blocks(self, blocks: &[Block]) -> impl Iterator<Item = &Block> {
+        self.0.iter().map(move |&block| &blocks[block])
+    }
+
+    fn block(self, position: usize) -> usize {
+        self.0[position]
+    }
 }
 
 /// One step of [`ArchiveReader::for_each_entries_unordered`].
@@ -6288,6 +7106,14 @@ struct FolderWorker<'a> {
     /// moves while the run goes on.
     ceiling: &'a Lzma2Control,
     source: &'a Arc<dyn ReadAt>,
+    /// Whether a folder's LZMA2 workers may read their runs from `source`
+    /// themselves: see [`DecodeOptions::lzma2_source`].
+    runs_from_source: bool,
+    /// The share of the memory limit each worker's decoder was planned with.
+    share: u64,
+    /// The slots no folder is using: one for each folder that was ever
+    /// decoding at once, so no more than the workers.
+    slots: std::sync::Mutex<Vec<Arc<ReaderSlot>>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6305,13 +7131,15 @@ impl FolderWorker<'_> {
     /// of its own, sending what the callback would have been given.
     fn decode<T: crate::ordered::JobSender<FolderMessage>>(&self, block_index: usize, tx: &mut T) {
         let mut cursor = ReadAtCursor::new(Arc::clone(self.source));
+        let slot = self.slots.lock().ok().and_then(|mut slots| slots.pop());
+        let slot = slot.unwrap_or_else(|| ReaderSlot::new(self.share));
         let completions = std::sync::Mutex::new(Vec::new());
         let mut hook = |completion: SubStreamCompletion| {
             if let Ok(mut pending) = completions.lock() {
                 pending.push(completion);
             }
         };
-        let mut decoder = BlockDecoder::with_limits(
+        let mut decoder = BlockDecoder::under_limits(
             // A ceiling below the plan's share narrows this folder's own
             // coder too: one folder at a time, on no more threads than that.
             self.threads.min(self.ceiling.threads()),
@@ -6319,10 +7147,12 @@ impl FolderWorker<'_> {
             self.archive,
             self.password,
             &mut cursor,
-            self.limits.clone(),
+            Cow::Borrowed(&self.limits),
         )
         .with_verify_checksums(self.verify_checksums);
         decoder.on_sub_stream_complete = Some(&mut hook);
+        decoder.reader_slot = Some(&slot);
+        decoder.lzma2_source = self.runs_from_source.then_some(self.source);
 
         let mut next_file = block_file_range(self.archive, block_index).start;
         let mut stopped = false;
@@ -6389,6 +7219,11 @@ impl FolderWorker<'_> {
                 .inspect_err(|_| cancelled = true)?;
             Ok(true)
         });
+        // The decode is over and its buffers are parked: they are the next
+        // folder's, whichever worker takes it.
+        if let Ok(mut slots) = self.slots.lock() {
+            slots.push(slot);
+        }
         if cancelled || flush(tx).is_err() {
             return;
         }
@@ -7313,6 +8148,25 @@ mod block_checksum_tests {
         assert!(Error::from(err).is_checksum_failure());
     }
 
+    /// Sizes that sum past `u64::MAX`, which only a caller's own archive can
+    /// hold, are an error and not an overflow.
+    #[test]
+    fn file_sizes_that_overflow_are_a_typed_error() {
+        let (mut source, mut archive) = one_file_with_a_wrong_borrowed_crc();
+        archive.files.push(archive.files[0].clone());
+        archive.files[0].size = u64::MAX;
+        archive.stream_map.file_block_index.push(Some(0));
+        archive.blocks[0].num_unpack_sub_streams = 2;
+        assert!(matches!(
+            BlockDecoder::<Cursor<Vec<u8>>>::file_boundaries(&archive, 0),
+            Err(Error::Corrupted(_))
+        ));
+        let password = Password::empty();
+        BlockDecoder::new(1, 0, &archive, &password, &mut source)
+            .for_each_entries(&mut |_, _| panic!("no file is announced"))
+            .expect_err("sizes overflow");
+    }
+
     #[test]
     fn public_file_and_block_crc_values_are_not_narrowed() {
         let (mut source, mut archive) = one_file_with_a_wrong_borrowed_crc();
@@ -7563,7 +8417,11 @@ mod chain_plan_tests {
             .unwrap()
             .1;
         assert_eq!(output.encoder_method_id(), EncoderMethod::ID_BZIP2);
-        assert!(BlockDecoder::<Cursor<Vec<u8>>>::file_boundaries(&archive, 0).is_empty());
+        assert!(
+            BlockDecoder::<Cursor<Vec<u8>>>::file_boundaries(&archive, 0)
+                .unwrap()
+                .is_empty()
+        );
         crate::decoder::PARALLEL_LZMA2_PLANS.with(|plans| plans.set(0));
         let mut actual = Vec::new();
         BlockDecoder::new(4, 0, &archive, &password, &mut source)
@@ -7749,7 +8607,7 @@ mod chain_plan_tests {
             let mut reader =
                 ArchiveReader::from_read_at(bytes.clone(), Password::empty(), limits).unwrap();
             reader.set_threads(3);
-            let phases = reader.unordered_phases();
+            let phases = reader.unordered_phases(EveryFolder);
             (reader, phases)
         };
 
@@ -7859,7 +8717,7 @@ mod chain_plan_tests {
                 assert!(planned <= limit, "{phase:?} plans {planned} over {limit}");
             }
         }
-        for phase in reader.unordered_phases() {
+        for phase in reader.unordered_phases(EveryFolder) {
             if let UnorderedPhase::Unordered {
                 workers,
                 worker_memory,
@@ -7871,6 +8729,206 @@ mod chain_plan_tests {
             }
         }
         assert_eq!(heap.asked.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+}
+
+#[cfg(all(test, feature = "compress"))]
+mod reader_reuse_tests {
+    use std::io::Cursor;
+
+    use super::*;
+    use crate::{
+        ArchiveWriter, EncoderConfiguration,
+        encoder_options::{Lzma2Options, LzmaOptions},
+    };
+
+    /// Bytes that compress a little, different for each `seed`.
+    fn member(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        (0..len)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                (x >> 40) as u8 & 0x1F
+            })
+            .collect()
+    }
+
+    fn lzma(dictionary: u32) -> EncoderConfiguration {
+        let mut options = LzmaOptions::from_level(1);
+        options.set_dictionary_size(dictionary);
+        options.into()
+    }
+
+    fn lzma2(dictionary: u32) -> EncoderConfiguration {
+        let mut options = Lzma2Options::from_level(1);
+        options.set_dictionary_size(dictionary);
+        options.into()
+    }
+
+    /// Folders of LZMA and LZMA2 in turn, of dictionaries both growing and
+    /// shrinking, with a filtered and a stored one among them.
+    fn archive() -> (Vec<u8>, Vec<Vec<u8>>) {
+        let folders: [(Vec<EncoderConfiguration>, usize); 8] = [
+            (vec![lzma2(1 << 20)], 700_000),
+            (vec![lzma(1 << 20)], 900_000),
+            (vec![lzma2(4 << 20)], 3_000_000),
+            (vec![EncoderMethod::COPY.into()], 300_000),
+            (vec![lzma(1 << 20)], 1),
+            (
+                vec![EncoderMethod::BCJ_X86_FILTER.into(), lzma2(1 << 20)],
+                800_000,
+            ),
+            (vec![lzma(2 << 20)], 2_000_000),
+            (vec![lzma2(1 << 16)], 200_000),
+        ];
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).expect("writer");
+        let mut members = Vec::new();
+        for (index, (methods, len)) in folders.into_iter().enumerate() {
+            let data = member(index as u64 + 1, len);
+            writer.set_content_methods(methods);
+            writer
+                .push_archive_entry(
+                    ArchiveEntry::new_file(&format!("{index}")),
+                    Some(data.as_slice()),
+                )
+                .expect("push");
+            members.push(data);
+        }
+        (writer.finish().expect("finish").into_inner(), members)
+    }
+
+    fn reader(bytes: &[u8], limits: ArchiveLimits) -> ArchiveReader<impl Read + Seek> {
+        ArchiveReader::from_read_at(bytes.to_vec(), Password::empty(), limits).expect("open")
+    }
+
+    fn block<R: Read + Seek>(
+        reader: &mut ArchiveReader<R>,
+        index: usize,
+    ) -> Result<Vec<u8>, Error> {
+        let mut out = Vec::new();
+        reader
+            .block_decoder(index)?
+            .for_each_entries(&mut |_, rd| {
+                rd.read_to_end(&mut out)?;
+                Ok(true)
+            })?;
+        Ok(out)
+    }
+
+    /// Every way of walking the folders gives the same bytes, and a walk
+    /// leaves nothing parked.
+    #[test]
+    fn every_walk_decodes_the_same_bytes_on_reused_buffers() {
+        let (bytes, members) = archive();
+        let need = reader(&bytes, ArchiveLimits::default())
+            .archive()
+            .blocks
+            .iter()
+            .map(|block| {
+                crate::container::block_coders_resident(block, &ArchiveLimits::default()).unwrap()
+            })
+            .max()
+            .unwrap();
+        for limit in [
+            u64::MAX,
+            64 << 20,
+            need + crate::container::BLOCK_INPUT_BYTES,
+        ] {
+            for threads in [1, 2, 4] {
+                let mut reader = reader(&bytes, ArchiveLimits::memory(limit));
+                reader.set_threads(threads);
+                let mut ordered = Vec::new();
+                reader
+                    .for_each_entries(|_, rd| {
+                        let mut out = Vec::new();
+                        rd.read_to_end(&mut out)?;
+                        ordered.push(out);
+                        Ok(true)
+                    })
+                    .expect("ordered");
+                assert!(ordered == members, "ordered: {limit} {threads}");
+                assert_eq!(reader.reader_slot.parked_bytes(), 0);
+
+                let mut unordered = vec![Vec::new(); members.len()];
+                reader
+                    .for_each_entries_unordered(|event| {
+                        if let UnorderedEntry::Data {
+                            file_index, bytes, ..
+                        } = event
+                        {
+                            unordered[file_index].extend_from_slice(bytes);
+                        }
+                        Ok(true)
+                    })
+                    .expect("unordered");
+                assert!(unordered == members, "unordered: {limit} {threads}");
+                assert_eq!(reader.reader_slot.parked_bytes(), 0);
+            }
+        }
+    }
+
+    /// Folder after folder through `block_decoder`: what is parked between
+    /// them never passes the limit, and goes before a folder that has no use
+    /// for it under one.
+    #[test]
+    fn what_is_parked_between_blocks_is_within_the_limit() {
+        let (bytes, members) = archive();
+        for limit in [u64::MAX, 6 << 20] {
+            let mut reader = reader(&bytes, ArchiveLimits::memory(limit));
+            for (index, data) in members.iter().enumerate() {
+                assert!(block(&mut reader, index).expect("decodes") == *data);
+                let parked = reader.reader_slot.parked_bytes();
+                if index == 3 && limit != u64::MAX {
+                    assert_eq!(parked, 0, "beside a stored folder");
+                } else {
+                    assert!(parked > 0 && parked <= limit, "{index}: {parked}");
+                }
+            }
+            reader.read_file("1").expect("reads");
+            assert_eq!(reader.reader_slot.parked_bytes(), 0);
+        }
+    }
+
+    /// A parallel decode starts with nothing parked beside it.
+    #[test]
+    fn a_parallel_decode_frees_what_is_parked() {
+        let (bytes, members) = archive();
+        let mut reader = reader(&bytes, ArchiveLimits::default());
+        block(&mut reader, 1).expect("decodes");
+        assert!(reader.reader_slot.parked_bytes() > 0);
+        reader.set_threads(4);
+        assert!(block(&mut reader, 2).expect("decodes") == members[2]);
+        assert_eq!(reader.reader_slot.parked_bytes(), 0);
+    }
+
+    /// Buffers a damaged or abandoned folder leaves decode the next one right.
+    #[test]
+    fn a_folder_that_fails_leaves_usable_buffers() {
+        let (mut bytes, members) = archive();
+        let range = reader(&bytes, ArchiveLimits::default())
+            .archive()
+            .block_pack_streams(2)[0];
+        bytes[(range.offset + range.size / 2) as usize] ^= 0x55;
+        let mut reader = reader(&bytes, ArchiveLimits::default());
+        assert!(block(&mut reader, 0).expect("decodes") == members[0]);
+        assert!(matches!(
+            block(&mut reader, 2),
+            Err(Error::BlockDecode { block_index: 2, .. })
+        ));
+        assert!(block(&mut reader, 1).expect("decodes") == members[1]);
+        // One left with its stream half read.
+        reader
+            .block_decoder(6)
+            .expect("block")
+            .for_each_entries(&mut |_, rd| {
+                rd.read_exact(&mut [0; 1000])?;
+                Ok(false)
+            })
+            .expect("stops");
+        assert!(block(&mut reader, 5).expect("decodes") == members[5]);
+        assert!(block(&mut reader, 7).expect("decodes") == members[7]);
     }
 }
 

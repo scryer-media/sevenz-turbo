@@ -28,7 +28,7 @@ use ppmd_turbo::{
 use crate::codec::brotli::BrotliDecoder;
 #[cfg(feature = "lz4")]
 use crate::codec::lz4::Lz4Decoder;
-use crate::codec::lzma_turbo::WindowLoan;
+use crate::codec::lzma_turbo::{ReaderSlot, Reuse, Reused, WindowLoan};
 use crate::codec::{
     filter::{bcj::BcjReader, delta::DeltaReader},
     lzma_turbo::{
@@ -47,9 +47,9 @@ use crate::{Password, archive::EncoderMethod, block::Coder, error::Error};
 /// BCJ filters a few kilobytes, and straight off a pack stream every one of
 /// those calls is a read system call: a PPMd block of 15 MB took 15 million
 /// of them, and spent as long in the kernel as decoding. 7-Zip's filter
-/// coders read at least this much at a time. A `BufReader` of this size hands
-/// a read at least as large as itself straight through, so a coder that
-/// already reads in large pieces underneath one costs no second copy.
+/// coders read at least this much at a time. [`PackInput`] hands a read at
+/// least this large straight through, so a coder that already reads in large
+/// pieces costs no second copy, and no buffer.
 pub(crate) const INPUT_BUF_SIZE: usize = 64 << 10;
 
 /// Everything a coder needs that is not in the archive: the caller's limits,
@@ -72,6 +72,11 @@ pub(crate) struct DecodeOptions<'a> {
     /// The same packed bytes with independent cursors. Only complete-input
     /// graph decoding may hand these cursors to pipeline workers.
     pub(crate) positional: Option<&'a Arc<dyn crate::positional::ReadAt>>,
+    /// The same complete bytes, for a folder decoded beside others: the
+    /// workers of its LZMA2 coder may read their runs from it, and nothing
+    /// else that `input_complete` allows is done. `None` unless the caller
+    /// permits reads anywhere in the input.
+    pub(crate) lzma2_source: Option<&'a Arc<dyn crate::positional::ReadAt>>,
     /// Complete seekable framing proved a lone unfiltered LZMA2 run.
     /// Keep its control/CRC plan, but enter the ring without read-ahead.
     pub(crate) single_run_lzma2: bool,
@@ -107,14 +112,23 @@ pub(crate) struct DecodeOptions<'a> {
     /// Kilobytes the memory model holds for the coders of this chain that
     /// [`check_chain_memory`] does not size, the filters and the fixed-size
     /// codecs, at [`unsized_coders_memory_kb`]'s figures. Not in
-    /// `reserved_kb`, and never a reason to refuse a chain; what the chain
-    /// may hold beyond its coders, the parallel LZMA2 plan's buffers and the
-    /// pipeline's pipes, is sized against the limit less these as well.
+    /// `reserved_kb`; [`admit_chain`] has checked both against the limit.
+    /// What the chain may hold beyond its coders, the parallel LZMA2 plan's
+    /// buffers and the pipeline's pipes, is sized against the limit less
+    /// these as well.
     pub(crate) unsized_kb: usize,
+    /// How many Zstandard coders the chain has: they share what the other
+    /// coders leave of the limit, see [`zstd_window_budget_kb`].
+    #[cfg_attr(not(any(feature = "zstd", feature = "mzstd")), allow(dead_code))]
+    pub(crate) zstd_coders: usize,
     /// Whether the chain being built decrypts (`Block::is_encrypted`): a
     /// coder that cannot make sense of its input then reports a possible
     /// wrong password, and otherwise damage, whatever password was supplied.
     pub(crate) encrypted: bool,
+    /// Where an LZMA or single-threaded LZMA2 coder takes its buffers from
+    /// and leaves them for the walk's next folder. None for a decode with no
+    /// next folder, which frees them.
+    pub(crate) reader_slot: Option<&'a Arc<ReaderSlot>>,
 }
 
 impl<'a> DecodeOptions<'a> {
@@ -127,6 +141,7 @@ impl<'a> DecodeOptions<'a> {
             adaptive_lzma2: false,
             input_complete: false,
             positional: None,
+            lzma2_source: None,
             single_run_lzma2: false,
             lzma2_packed: None,
             verify_checksums: true,
@@ -135,17 +150,19 @@ impl<'a> DecodeOptions<'a> {
             files_verified: false,
             reserved_kb: 0,
             unsized_kb: 0,
+            zstd_coders: 0,
             // Set from the header's own block once it has been read.
             encrypted: false,
+            reader_slot: None,
         }
     }
 
-    /// The same options, with `reserved_kb` already granted to the chain's
-    /// sized coders and `unsized_kb` held by the model for the rest of them.
-    pub(crate) fn reserving(self, reserved_kb: usize, unsized_kb: usize) -> Self {
+    /// The same options, for a chain [`admit_chain`] has admitted.
+    pub(crate) fn reserving(self, chain: ChainMemory) -> Self {
         Self {
-            reserved_kb,
-            unsized_kb,
+            reserved_kb: chain.reserved_kb,
+            unsized_kb: chain.unsized_kb,
+            zstd_coders: chain.zstd_coders,
             ..self
         }
     }
@@ -153,6 +170,38 @@ impl<'a> DecodeOptions<'a> {
     /// The same options, for a chain that does or does not decrypt.
     pub(crate) fn decrypting(self, encrypted: bool) -> Self {
         Self { encrypted, ..self }
+    }
+
+    /// The buffers an LZMA coder charged `own_kb` may take over from the
+    /// folder before, when its walk keeps any.
+    ///
+    /// Under a finite limit they are held to what the limit, or the slot's
+    /// own share of it, leaves beside everything else the chain is charged.
+    /// Zstandard windows are fitted to all of that, so beside one the coder
+    /// keeps to its own charge. Only the chain's first coder to ask finds
+    /// buffers parked; the others allocate what they were charged.
+    fn reuse(&self, own_kb: usize) -> Option<Reuse<'a>> {
+        let slot = self.reader_slot?;
+        let own = (own_kb as u64).saturating_mul(1024);
+        let room = if self.zstd_coders > 0 {
+            own
+        } else {
+            lzma2_plan_budget(
+                self.limits.memory_limit_bytes.min(slot.share()),
+                self.reserved_kb,
+                self.unsized_kb,
+                own_kb,
+            )
+        };
+        Some(Reuse::new(slot, own, room))
+    }
+
+    /// Frees what the folder before left parked, for a decode that will not
+    /// use it.
+    fn drop_parked(&self) {
+        if let Some(slot) = self.reader_slot {
+            slot.clear();
+        }
     }
 
     /// Whether the checksums of this block are being computed by the LZMA2
@@ -277,37 +326,97 @@ impl<R: Read> Read for ReadOnly<R> {
 
 impl<R: Read> DecodeRead for ReadOnly<R> {}
 
-/// Pushes from the pack buffer already charged by the chain's input estimate.
-/// COPY needs no second output allocation when this is its source.
-pub(crate) struct BufferedInput<R>(pub(crate) std::io::BufReader<R>);
+/// A pack stream as the coder at the bottom of a chain reads it: a read of
+/// [`INPUT_BUF_SIZE`] bytes, or of everything the stream has left, goes
+/// straight into the coder's own buffer, and a smaller one is served from a
+/// buffer of this reader's.
+///
+/// That buffer is allocated by the first read that needs it, and holds no more
+/// than the stream has left then. An LZMA or LZMA2 coder reads
+/// [`INPUT_BUF_SIZE`] at a time and never makes one, which an archive of many
+/// small folders would otherwise pay for once a folder. The memory model
+/// charges every chain the full size all the same.
+pub(crate) struct PackInput<R> {
+    input: R,
+    /// What `input` has still to give.
+    left: u64,
+    buffer: Vec<u8>,
+    /// The bytes of `buffer` read and not yet handed on.
+    start: usize,
+    end: usize,
+}
 
-impl<R: Read> Read for BufferedInput<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+impl<R: Read> PackInput<R> {
+    /// `left` is the length of the pack stream `input` reads, which ends there.
+    pub(crate) fn new(input: R, left: u64) -> Self {
+        Self {
+            input,
+            left,
+            buffer: Vec::new(),
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// The most one read of the stream can use.
+    fn piece(&self) -> usize {
+        usize::try_from(self.left).map_or(INPUT_BUF_SIZE, |left| left.min(INPUT_BUF_SIZE))
+    }
+
+    /// Reads into the buffer, which is empty. It stays so at the end of the
+    /// stream, and after an error.
+    fn fill(&mut self) -> std::io::Result<()> {
+        let piece = self.piece();
+        if self.buffer.len() < piece {
+            self.buffer = vec![0; piece];
+        }
+        self.start = 0;
+        self.end = 0;
+        self.end = self.input.read(&mut self.buffer[..piece])?;
+        self.left = self.left.saturating_sub(self.end as u64);
+        Ok(())
     }
 }
 
-impl<R: Read> DecodeRead for BufferedInput<R> {
-    fn push(&mut self, max: usize, sink: &mut dyn FnMut(&[u8])) -> Option<std::io::Result<usize>> {
-        use std::io::BufRead;
+impl<R: Read> Read for PackInput<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if self.start == self.end {
+            if buf.len() >= self.piece() {
+                let size = self.input.read(buf)?;
+                self.left = self.left.saturating_sub(size as u64);
+                return Ok(size);
+            }
+            self.fill()?;
+        }
+        let size = buf.len().min(self.end - self.start);
+        buf[..size].copy_from_slice(&self.buffer[self.start..self.start + size]);
+        self.start += size;
+        Ok(size)
+    }
+}
 
+/// Pushes from the buffer the chain's input estimate already charges. COPY
+/// needs no second output allocation when this is its source.
+impl<R: Read> DecodeRead for PackInput<R> {
+    fn push(&mut self, max: usize, sink: &mut dyn FnMut(&[u8])) -> Option<std::io::Result<usize>> {
         if max == 0 {
             return Some(Ok(0));
         }
-        let size = loop {
-            match self.0.fill_buf() {
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+        while self.start == self.end {
+            match self.fill() {
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(error) => return Some(Err(error)),
-                Ok(bytes) => {
-                    let size = bytes.len().min(max);
-                    if size != 0 {
-                        sink(&bytes[..size]);
-                    }
-                    break size;
-                }
+                Ok(()) => break,
             }
-        };
-        self.0.consume(size);
+        }
+        let size = max.min(self.end - self.start);
+        if size != 0 {
+            sink(&self.buffer[self.start..self.start + size]);
+            self.start += size;
+        }
         Some(Ok(size))
     }
 }
@@ -404,7 +513,7 @@ thread_local! {
 
 pub enum Decoder<R: Read> {
     Copy(CopyReader<R>),
-    Lzma(Box<LzmaReader<R>>),
+    Lzma(Box<Reused<LzmaReader<R>>>),
     Lzma2(Box<Lzma2Coder<R>>),
     #[cfg(feature = "ppmd")]
     Ppmd(Box<SevenZReader<std::io::BufReader<R>>>),
@@ -748,9 +857,8 @@ pub(crate) fn check_chain_memory<'c>(
 /// under a limit. A coder with no figure there counts for nothing here, and
 /// is refused when [`add_decoder`] reaches it.
 ///
-/// No chain is refused on these: they are margins over what such a coder
-/// allocates, and a decode-time refusal on a margin would turn away blocks
-/// that fit. They decide only how much room a chain has beyond its coders:
+/// [`admit_chain`] refuses a chain on these, a Zstandard coder's at its floor.
+/// They also decide how much room a chain has beyond its coders:
 /// `pipeline::Chain::new` asks before it opens its pipes, and
 /// [`lzma2_plan_budget`] takes them off what the parallel LZMA2 plan may
 /// hold in run buffers. They reach both as [`DecodeOptions::unsized_kb`].
@@ -765,6 +873,88 @@ pub(crate) fn unsized_coders_memory_kb<'c>(
         .filter_map(|(coder, _)| coder_memory_estimate(coder).ok())
         .map(|bytes| usize::try_from(bytes.div_ceil(1024)).unwrap_or(usize::MAX))
         .fold(0, usize::saturating_add)
+}
+
+/// What one Zstandard decoder holds beside its window: its context and its
+/// block and stream buffers, rounded up. A chain is admitted with this for
+/// each such coder rather than the model's [`crate::container::ZSTD_BYTES`],
+/// which is for the widest window: the window is fitted to what is left.
+const ZSTD_STATE_KB: usize = 1024;
+
+/// What [`admit_chain`] found a chain to hold, for
+/// [`DecodeOptions::reserving`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChainMemory {
+    /// [`check_chain_memory`]'s figure.
+    pub(crate) reserved_kb: usize,
+    /// [`unsized_coders_memory_kb`]'s figure.
+    pub(crate) unsized_kb: usize,
+    /// The chain's Zstandard coders.
+    pub(crate) zstd_coders: usize,
+}
+
+/// Admits a whole coder chain to `limits.memory_limit_bytes`, or refuses it
+/// with [`Error::MaxMemLimited`], before any coder of it is built.
+///
+/// Every decode goes through this, an encoded header's and a block's alike.
+/// [`check_chain_memory`] refuses on the coders sized from their properties;
+/// this adds the filters and fixed-size codecs, which [`add_decoder`] builds
+/// without asking, at [`coder_memory_estimate`]'s figures. Those are what
+/// `Archive::decoder_memory` charges, so a limit that estimate fits is not
+/// refused here. A Zstandard coder is charged [`ZSTD_STATE_KB`]: its window
+/// takes its share of the rest.
+///
+/// `coders` gives each coder the decode will build, as [`check_chain_memory`]
+/// takes them, and `base_kb` is the same as there.
+pub(crate) fn admit_chain<'c, I>(
+    coders: impl Fn() -> I,
+    limits: &ArchiveLimits,
+    base_kb: usize,
+) -> Result<ChainMemory, Error>
+where
+    I: Iterator<Item = (&'c Coder, u64)>,
+{
+    let memory = ChainMemory {
+        reserved_kb: check_chain_memory(coders(), limits, base_kb)?,
+        unsized_kb: unsized_coders_memory_kb(coders()),
+        zstd_coders: coders()
+            .filter(|(coder, _)| coder.encoder_method_id() == EncoderMethod::ID_ZSTD)
+            .count(),
+    };
+    let max_kb = limits.memory_limit_kb();
+    let least_kb = memory
+        .reserved_kb
+        .saturating_add(fixed_coders_kb(memory.unsized_kb, memory.zstd_coders));
+    if least_kb > max_kb {
+        return Err(Error::MaxMemLimited {
+            max_kb,
+            actaul_kb: least_kb,
+        });
+    }
+    Ok(memory)
+}
+
+/// `unsized_kb` with each of its `zstd_coders` Zstandard coders at
+/// [`ZSTD_STATE_KB`] in place of the model's widest window.
+fn fixed_coders_kb(unsized_kb: usize, zstd_coders: usize) -> usize {
+    const MODEL_KB: usize = (crate::container::ZSTD_BYTES / 1024) as usize;
+    unsized_kb
+        .saturating_sub(zstd_coders.saturating_mul(MODEL_KB))
+        .saturating_add(zstd_coders.saturating_mul(ZSTD_STATE_KB))
+}
+
+/// The most one Zstandard coder of a chain may take for its window, in
+/// kilobytes: an equal share, among the chain's Zstandard coders, of what
+/// every other coder and their own state leave of `max_kb`.
+#[cfg_attr(not(any(feature = "zstd", feature = "mzstd")), allow(dead_code))]
+fn zstd_window_budget_kb(
+    max_kb: usize,
+    reserved_kb: usize,
+    unsized_kb: usize,
+    zstd_coders: usize,
+) -> usize {
+    let held_kb = reserved_kb.saturating_add(fixed_coders_kb(unsized_kb, zstd_coders));
+    max_kb.saturating_sub(held_kb) / zstd_coders.max(1)
 }
 
 pub fn add_decoder<I: Read>(
@@ -815,12 +1005,16 @@ pub fn add_decoder<I: Read>(
                 });
             }
             let loan = window.loan(opts.limits)?;
+            if loan.is_some() {
+                opts.drop_parked();
+            }
             let lz = crate::codec::lzma_turbo::lzma_decoder(
                 input,
                 uncompressed_len,
                 coder.properties(),
                 dict_size,
                 loan.as_ref(),
+                opts.reuse(mem_size).as_ref(),
             )
             .map_err(|e| {
                 window.failure(loan.as_ref(), e, |e| Error::bad_password(e, opts.encrypted))
@@ -880,15 +1074,25 @@ pub fn add_decoder<I: Read>(
             if !matches!(plan, Lzma2Plan::SingleThreaded) {
                 PARALLEL_LZMA2_PLANS.with(|plans| plans.set(plans.get() + 1));
             }
-            let mut lz = lzma2_decoder(input, dict_prop, plan, loan.as_ref()).map_err(|e| {
-                window.failure(loan.as_ref(), e, |e| Error::bad_password(e, opts.encrypted))
-            })?;
+            // A parallel decode, or one on the caller's memory, has no use for
+            // the buffers, and is not to hold them beside its own.
+            if loan.is_some() || !matches!(plan, Lzma2Plan::SingleThreaded) {
+                opts.drop_parked();
+            }
+            let reuse = opts.reuse(mem_size);
+            let mut lz = lzma2_decoder(input, dict_prop, plan, loan.as_ref(), reuse.as_ref())
+                .map_err(|e| {
+                    window.failure(loan.as_ref(), e, |e| Error::bad_password(e, opts.encrypted))
+                })?;
             if opts.single_run_lzma2 {
                 lz.use_single_run_ring();
             }
             if let Some(packed) = opts.lzma2_packed {
                 let unlimited = opts.limits.memory_limit_bytes == u64::MAX;
-                lz.read_input_from(packed.clone(), unlimited);
+                // A folder beside others has its share of the threads and of
+                // the memory, and gets no threads that only read.
+                let ahead = opts.lzma2_source.is_none();
+                lz.read_input_from(packed.clone(), unlimited, ahead);
             }
             Ok(Decoder::Lzma2(Box::new(lz)))
         }
@@ -1003,13 +1207,19 @@ pub fn add_decoder<I: Read>(
             // any 7z encoder writes, so the window is bounded here: by the
             // caller's memory limit when there is one, and otherwise by the
             // 128 MiB the reference decoder itself refuses to exceed. The
-            // budget is what the chain's sized coders have left of the limit,
-            // so a window beside an LZMA dictionary does not double it.
+            // budget is this coder's share of what the rest of the chain has
+            // left of the limit, so neither a window beside an LZMA
+            // dictionary nor a second Zstandard coder doubles it.
             const ZSTD_DEFAULT_WINDOW_LOG: u32 = 27;
             let window_log = if max_mem_limit_kb == usize::MAX {
                 ZSTD_DEFAULT_WINDOW_LOG
             } else {
-                let budget_kb = max_mem_limit_kb.saturating_sub(opts.reserved_kb);
+                let budget_kb = zstd_window_budget_kb(
+                    max_mem_limit_kb,
+                    opts.reserved_kb,
+                    opts.unsized_kb,
+                    opts.zstd_coders,
+                );
                 let bytes = (budget_kb as u64).saturating_mul(1024).max(1024);
                 // The largest power of two that fits in the budget, never above
                 // the default and never below the 1 KiB floor the format has.
@@ -1114,7 +1324,47 @@ fn get_ppmd_params(coder: &Coder, limits: &ArchiveLimits) -> Result<PpmdParams, 
 
 #[cfg(test)]
 mod budget_tests {
-    use super::lzma2_plan_budget;
+    use super::*;
+
+    fn zstd() -> Coder {
+        let mut coder = Coder::default();
+        coder.set_id_size(EncoderMethod::ID_ZSTD.len() as u8);
+        coder
+            .decompression_method_id_mut()
+            .copy_from_slice(EncoderMethod::ID_ZSTD);
+        coder.set_stream_counts(1, 1);
+        coder
+    }
+
+    /// Zstandard coders are admitted at their state alone, and their windows
+    /// share what the chain leaves rather than each taking all of it.
+    #[test]
+    fn chained_zstd_coders_share_one_window_budget() {
+        let coder = &zstd();
+        let model_kb = (crate::container::ZSTD_BYTES / 1024) as usize;
+        for count in 1..=4usize {
+            let coders = || std::iter::repeat_n((coder, 1u64 << 40), count);
+            for limit_kb in [count * ZSTD_STATE_KB, 9 << 10, 64 << 10, count * model_kb] {
+                let limits = ArchiveLimits::memory((limit_kb as u64) << 10);
+                let chain = admit_chain(coders, &limits, 0).unwrap();
+                assert_eq!(chain.zstd_coders, count);
+                let share = zstd_window_budget_kb(
+                    limit_kb,
+                    chain.reserved_kb,
+                    chain.unsized_kb,
+                    chain.zstd_coders,
+                );
+                assert!(count * (share + ZSTD_STATE_KB) <= limit_kb);
+                // A limit the estimate fits still takes the widest window.
+                assert!(limit_kb < count * model_kb || share >= 128 << 10);
+            }
+            let under = ArchiveLimits::memory(((count * ZSTD_STATE_KB - 1) as u64) << 10);
+            assert!(matches!(
+                admit_chain(coders, &under, 0),
+                Err(Error::MaxMemLimited { .. })
+            ));
+        }
+    }
 
     /// What the chain's other coders hold comes off the LZMA2 plan's limit,
     /// the sized ones out of the reservation and the rest at the model's
@@ -1147,8 +1397,8 @@ mod budget_tests {
 
 #[cfg(test)]
 mod copy_push_tests {
-    use super::{BufferedInput, CopyReader, DecodeRead, PUSH_BUFFER_BYTES};
-    use std::io::{self, BufReader, Read};
+    use super::{CopyReader, DecodeRead, INPUT_BUF_SIZE, PUSH_BUFFER_BYTES, PackInput};
+    use std::io::{self, Read};
 
     #[test]
     fn buffered_copy_push_uses_the_charged_input_buffer_and_one_cursor() {
@@ -1166,15 +1416,17 @@ mod copy_push_tests {
                 self.bytes.read(bytes)
             }
         }
-        let payload: Vec<_> = (0..173).collect();
-        let mut reader = BufferedInput(BufReader::with_capacity(
-            64,
+        let payload: Vec<u8> = (0..INPUT_BUF_SIZE * 2 + 173)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        let mut reader = PackInput::new(
             Input {
                 bytes: io::Cursor::new(payload.clone()),
                 interrupt: true,
                 destination: 0,
             },
-        ));
+            payload.len() as u64,
+        );
         assert_eq!(
             reader
                 .push(0, &mut |_| panic!("empty push"))
@@ -1182,7 +1434,8 @@ mod copy_push_tests {
                 .unwrap(),
             0
         );
-        assert!(reader.0.get_ref().interrupt);
+        assert!(reader.input.interrupt);
+        assert_eq!(reader.buffer.capacity(), 0);
         let mut actual = Vec::new();
         let mut address = 0;
         assert_eq!(
@@ -1195,13 +1448,13 @@ mod copy_push_tests {
                 .unwrap(),
             13
         );
-        assert_eq!(address, reader.0.get_ref().destination);
+        assert_eq!(address, reader.input.destination);
         let mut middle = [0; 7];
         reader.read_exact(&mut middle).unwrap();
         actual.extend_from_slice(&middle);
         while reader
             .push(usize::MAX, &mut |bytes| {
-                assert!(bytes.len() <= 64);
+                assert!(bytes.len() <= INPUT_BUF_SIZE);
                 actual.extend_from_slice(bytes);
             })
             .unwrap()
@@ -1209,8 +1462,149 @@ mod copy_push_tests {
             != 0
         {}
         assert_eq!(actual, payload);
-        assert_eq!(reader.0.capacity(), 64);
+        assert_eq!(reader.buffer.capacity(), INPUT_BUF_SIZE);
         assert_eq!(reader.read(&mut middle).unwrap(), 0);
+    }
+
+    /// A read as large as the buffer would be, or as what the stream has
+    /// left, allocates nothing, and neither does the one that finds its end.
+    #[test]
+    fn pack_input_allocates_only_for_reads_that_need_a_buffer() {
+        let payload: Vec<u8> = (0..INPUT_BUF_SIZE * 2 + 173)
+            .map(|at| (at % 251) as u8)
+            .collect();
+        let open = |len: usize| PackInput::new(&payload[..len], len as u64);
+
+        // LZMA and LZMA2: the same full buffer every time.
+        for len in [0, 1, 173, INPUT_BUF_SIZE, payload.len()] {
+            let mut reader = open(len);
+            let mut buf = vec![0; INPUT_BUF_SIZE];
+            let mut out = Vec::new();
+            loop {
+                let size = reader.read(&mut buf).unwrap();
+                if size == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..size]);
+            }
+            assert_eq!(out, payload[..len]);
+            assert_eq!(reader.buffer.capacity(), 0);
+        }
+
+        // A small stream read whole, then asked for more in a small piece.
+        let mut reader = open(173);
+        let mut whole = [0; 173];
+        assert_eq!(reader.read(&mut whole).unwrap(), 173);
+        assert_eq!(whole, payload[..173]);
+        assert_eq!(reader.read(&mut whole[..1]).unwrap(), 0);
+        assert_eq!(reader.buffer.capacity(), 0);
+
+        // Small reads share one buffer, no longer than the stream.
+        for (len, most) in [(173, 173), (payload.len(), INPUT_BUF_SIZE)] {
+            let mut reader = open(len);
+            let mut out = Vec::new();
+            let mut piece = [0; 7];
+            loop {
+                let size = reader.read(&mut piece).unwrap();
+                if size == 0 {
+                    break;
+                }
+                out.extend_from_slice(&piece[..size]);
+            }
+            assert_eq!(out, payload[..len]);
+            assert_eq!(reader.buffer.len(), most);
+        }
+    }
+
+    /// Gives one step of `steps` a read: the next bytes of a counting
+    /// stream, at most that many, or an error. After the last, the end.
+    struct Steps {
+        steps: std::vec::IntoIter<Result<usize, io::ErrorKind>>,
+        next: u8,
+    }
+
+    impl Steps {
+        fn new(steps: Vec<Result<usize, io::ErrorKind>>) -> Self {
+            Self {
+                steps: steps.into_iter(),
+                next: 0,
+            }
+        }
+    }
+
+    impl Read for Steps {
+        fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+            let Some(step) = self.steps.next() else {
+                return Ok(0);
+            };
+            let size = step?.min(bytes.len());
+            for byte in &mut bytes[..size] {
+                *byte = self.next;
+                self.next += 1;
+            }
+            Ok(size)
+        }
+    }
+
+    #[test]
+    fn a_small_pack_input_read_passes_an_interruption_up_and_loses_nothing() {
+        let steps = vec![Err(io::ErrorKind::Interrupted), Ok(20)];
+        let mut reader = PackInput::new(Steps::new(steps), 20);
+        let mut piece = [0; 8];
+        let error = reader.read(&mut piece).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(reader.read(&mut piece).unwrap(), 8);
+        let mut out = piece.to_vec();
+        reader.read_to_end(&mut out).unwrap();
+        assert!(out.iter().copied().eq(0..20));
+    }
+
+    #[test]
+    fn pack_input_keeps_the_order_of_short_reads() {
+        // The source gives less than it is asked for every time, to small
+        // reads, to ones that take all that is left, and to pushes.
+        let steps = || Steps::new([10, 3, 1, 40, 2, 30, 14].map(Ok).into());
+        for sizes in [&[7][..], &[100], &[1, 64, 5], &[64, 1]] {
+            for pushed in [false, true] {
+                let mut reader = PackInput::new(steps(), 100);
+                let mut out = Vec::new();
+                for (turn, &size) in sizes.iter().cycle().enumerate() {
+                    let got = if pushed && turn % 2 == 1 {
+                        let sink = &mut |bytes: &[u8]| out.extend_from_slice(bytes);
+                        reader.push(size, sink).unwrap().unwrap()
+                    } else {
+                        let mut piece = vec![0; size];
+                        let got = reader.read(&mut piece).unwrap();
+                        out.extend_from_slice(&piece[..got]);
+                        got
+                    };
+                    assert!(got <= size);
+                    if got == 0 {
+                        break;
+                    }
+                }
+                assert!(out.iter().copied().eq(0..100), "{sizes:?} {pushed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_pack_input_error_comes_after_the_buffered_bytes() {
+        let steps = vec![Ok(10), Err(io::ErrorKind::TimedOut), Ok(10)];
+        let mut reader = PackInput::new(Steps::new(steps), 20);
+        let mut piece = [0xff; 6];
+        assert_eq!(reader.read(&mut piece).unwrap(), 6);
+        assert_eq!(piece, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(reader.read(&mut piece).unwrap(), 4);
+        assert_eq!(piece[..4], [6, 7, 8, 9]);
+        let error = reader.read(&mut piece).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        // Nothing of the buffer is given twice, and a retry goes on.
+        assert_eq!(reader.read(&mut piece).unwrap(), 6);
+        assert_eq!(piece, [10, 11, 12, 13, 14, 15]);
+        assert_eq!(reader.read(&mut piece).unwrap(), 4);
+        assert_eq!(piece[..4], [16, 17, 18, 19]);
+        assert_eq!(reader.read(&mut piece).unwrap(), 0);
     }
 
     #[test]

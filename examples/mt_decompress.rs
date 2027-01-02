@@ -1,81 +1,28 @@
-use std::{
-    path::{Component, Path, PathBuf},
-    sync::Arc,
-};
+use sevenz_turbo::{ArchiveReader, Password};
 
-use sevenz_turbo::{Archive, BlockDecoder, Password};
+/// Threads to decode on, whatever the archive holds.
+const THREADS: u32 = 4;
 
-/// Joins an untrusted archive entry name onto `dest`, rejecting any path that would escape
-/// the destination directory (Zip-Slip / CWE-22). Always route `entry.name()` through a
-/// check like this instead of using `dest.join(entry.name())`.
-fn safe_join(dest: &Path, entry_name: &str) -> std::io::Result<PathBuf> {
-    let normalized = entry_name.replace('\\', "/");
-    let mut result = dest.to_path_buf();
-    for component in Path::new(&normalized).components() {
-        match component {
-            Component::Normal(part) => result.push(part),
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    format!("unsafe entry path escapes destination: {entry_name}"),
-                ));
-            }
-        }
-    }
-    Ok(result)
-}
-
-// 0. The simplest way to use multi threading is to use simply the ArchiveReader.
-//    If the compression of the archive blocks supports multi threading, which is supported
-//    by this crate, then the ArchiveReader will use multiple threads to decode the blocks.
-//    LZMA2 and BZip2 blocks decode on several threads. BZip2 uses at most two: the
-//    caller parses the entropy coding while one worker rebuilds the blocks.
+// The simplest way to decompress on several threads is to let the ArchiveReader
+// schedule them. It spreads them over the archive:
 //
-//    See `ArchiveReader::set_threads()` for more information.
+// 1. Small blocks (folders) of a non-solid archive are decoded several at a time,
+//    because `ArchiveReader::open` can read the file from any thread.
+// 2. A large block is decoded alone, on all of the threads when its coder can use
+//    them. LZMA2 and BZip2 can; BZip2 uses at most two.
+//
+// The archive chooses how many blocks it has, so do not start a thread for each of
+// them: a small file can declare hundreds of thousands. To run blocks on a pool of
+// your own, give a fixed number of workers a queue of block indexes and decode each
+// with `PositionalBlockDecoder`.
+//
+// See `ArchiveReader::set_threads()` for more information.
 fn main() {
     let time = std::time::Instant::now();
-    let mut file = std::fs::File::open("examples/data/sample.7z").unwrap();
-    let password = Password::empty();
-    let archive = Archive::read(&mut file, &password).unwrap();
-    let block_count = archive.blocks.len();
-    if block_count <= 1 {
-        println!("block count less than 1, use single thread");
-    }
-    let archive = Arc::new(archive);
-    let password = Arc::new(password);
-
-    let mut threads = Vec::new();
-
-    // 1. We multi-thread by decompressing each block itself in parallel.
-    for block_index in 0..block_count {
-        let archive = archive.clone();
-        let password = password.clone();
-
-        let handle = std::thread::spawn(move || {
-            let mut source = std::fs::File::open("examples/data/sample.7z").unwrap();
-
-            // 2. For decoders that supports it, we can set the thread_count on the block decoder
-            //    so that it uses multiple threads to decode the block. LZMA2 and BZip2 support
-            //    this. In this example we try to use 4 threads.
-            let block_decoder = BlockDecoder::new(4, block_index, &archive, &password, &mut source);
-
-            let dest = PathBuf::from("examples/data/sample_mt/");
-            block_decoder
-                .for_each_entries(&mut |entry, reader| {
-                    // `safe_join` rejects any entry name that would escape `dest`.
-                    let dest = safe_join(&dest, entry.name())?;
-                    sevenz_turbo::default_entry_extract_fn(entry, reader, &dest)?;
-                    Ok(true)
-                })
-                .expect("ok");
-        });
-        threads.push(handle);
-    }
-
-    threads
-        .into_iter()
-        .for_each(|handle| handle.join().unwrap());
+    let mut reader = ArchiveReader::open("examples/data/sample.7z", Password::empty())
+        .unwrap()
+        .with_threads(THREADS);
+    reader.extract_to("examples/data/sample_mt/").unwrap();
 
     println!(
         "multi-thread decompress took {:?} ms",

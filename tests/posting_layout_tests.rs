@@ -1242,3 +1242,446 @@ fn a_predicted_length_past_any_file_is_refused() {
         "expected a refusal, got {error:?}"
     );
 }
+
+/// Blocks coded with `set_store_incompressible`: the file that does not
+/// compress is stored, the others are coded, and the archive reads back here
+/// and passes `7zz t`, plain and encrypted.
+#[test]
+fn a_mixed_archive_that_stores_what_does_not_compress_reads_back() {
+    // A later stretch that would compress is stored with the start.
+    let mut turns = random_bytes(1_100_000, 93);
+    turns.extend(text_bytes(300_000, 94));
+    let members = [
+        ("Movie.mkv", random_bytes(3_000_001, 90), true),
+        ("Movie.srt", text_bytes(400_000, 91), false),
+        // Whole AES blocks, so that the chunk headers show in the packed size.
+        ("tiny.bin", random_bytes(512, 92), false),
+        ("turns.bin", turns, true),
+    ];
+    let expected: Vec<(String, Vec<u8>)> = members
+        .iter()
+        .map(|(name, bytes, _)| (name.to_string(), bytes.clone()))
+        .collect();
+    for aes in [false, cfg!(feature = "aes256")] {
+        for threads in [1, 3] {
+            let mut options = Lzma2Options::from_level_mt(1, threads, 1 << 20);
+            options.set_store_incompressible(true);
+            let mut methods = methods(None, aes);
+            *methods.last_mut().unwrap() = options.into();
+            let methods = Arc::new(methods);
+
+            let output = Shared::default();
+            let mut writer = ArchiveWriter::new(output.clone()).unwrap();
+            configure(&mut writer, aes, false);
+            let mut at = 32;
+            for (index, (name, bytes, stored)) in members.iter().enumerate() {
+                let mut packed = Vec::new();
+                let block = stream_block(
+                    Arc::clone(&methods),
+                    vec![entry_for(name, bytes.len() as u64, false, 0)],
+                    vec![SourceReader::new(bytes.as_slice())],
+                    BlockIv::Seeded {
+                        seed: SEED,
+                        index: index as u64,
+                    },
+                    &mut packed,
+                )
+                .unwrap();
+                let whole = if aes {
+                    bytes.len().next_multiple_of(16)
+                } else {
+                    bytes.len()
+                };
+                // LZMA2 adds its chunk headers to what it stores itself.
+                assert_eq!(packed.len() == whole, *stored, "{name}, aes {aes}");
+                output.put(at, &packed);
+                at += packed.len() as u64;
+                writer.push_streamed_block(block).unwrap();
+            }
+            writer.finish().unwrap();
+            let label = format!("store-incompressible-{aes}-{threads}");
+            assert_reads(&output.bytes(), &expected, aes, &label);
+            seven_zz_tests(&output.bytes(), aes, &label);
+        }
+    }
+}
+
+/// A block coded under `set_memory_limit` passes `7zz t` and reads back to the
+/// same bytes, whether it is streamed or pushed: one thread's worth or less
+/// codes on one thread, and a limit with room for every thread changes nothing.
+#[test]
+fn a_block_coded_under_a_memory_limit_reads_back() {
+    let bytes = text_bytes(3_000_001, 96);
+    let expected = [("Movie.srt".to_string(), bytes.clone())];
+    let options = |limit: Option<u64>| {
+        let mut options = Lzma2Options::from_level_mt(1, 3, 1 << 20);
+        if let Some(limit) = limit {
+            options.set_memory_limit(limit);
+        }
+        options
+    };
+    let entry = || entry_for("Movie.srt", bytes.len() as u64, false, 0);
+    let write = |streamed: bool, limit: Option<u64>| {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        if streamed {
+            let block = prepare_block_with_iv(
+                Arc::new(vec![options(limit).into()]),
+                vec![entry()],
+                vec![SourceReader::new(bytes.as_slice())],
+                BlockIv::Random,
+            )
+            .unwrap();
+            writer.push_prepared_block(block).unwrap();
+        } else {
+            writer.set_content_methods(vec![options(limit).into()]);
+            writer
+                .push_archive_entry(entry(), Some(bytes.as_slice()))
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    for streamed in [false, true] {
+        let unlimited = write(streamed, None);
+        for limit in [0, 1, 1 << 40, u64::MAX] {
+            let archive = write(streamed, Some(limit));
+            let label = format!("memory-limit-{streamed}-{limit}");
+            assert_reads(&archive, &expected, false, &label);
+            seven_zz_tests(&archive, false, &label);
+            if limit >= 1 << 40 {
+                assert!(archive == unlimited, "{label}");
+            }
+        }
+    }
+}
+
+/// A file stored by `set_store_incompressible` makes the archive that
+/// `write_stored` makes of it, byte for byte.
+#[test]
+fn a_file_stored_for_its_sample_is_a_stored_entry() {
+    let bytes = random_bytes(1_234_567, 95);
+    for aes in [false, cfg!(feature = "aes256")] {
+        let entry = || entry_for("Movie.mkv", bytes.len() as u64, true, 0);
+        let mut stored = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        configure(&mut stored, aes, false);
+        stored.start_stored_entry(entry()).unwrap();
+        stored.write_stored(&bytes).unwrap();
+        stored.finish_stored_entry().unwrap();
+
+        let mut options = Lzma2Options::from_level(3);
+        options.set_store_incompressible(true);
+        let mut methods = methods(None, aes);
+        *methods.last_mut().unwrap() = options.into();
+        let block = prepare_block_with_iv(
+            Arc::new(methods),
+            vec![entry()],
+            vec![SourceReader::new(bytes.as_slice())],
+            BlockIv::Seeded {
+                seed: SEED,
+                index: 0,
+            },
+        )
+        .unwrap();
+        let mut sampled = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        configure(&mut sampled, aes, false);
+        sampled.push_prepared_block(block).unwrap();
+        assert!(
+            sampled.finish().unwrap().into_inner() == stored.finish().unwrap().into_inner(),
+            "aes {aes}"
+        );
+    }
+}
+
+/// Reads at most `most` bytes a call, and fails with `fails` at its end.
+struct Pieces<'a> {
+    bytes: &'a [u8],
+    most: usize,
+    fails: Option<std::io::ErrorKind>,
+}
+
+impl Read for Pieces<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let len = buf.len().min(self.most);
+        match (self.bytes.read(&mut buf[..len])?, self.fails) {
+            (0, Some(kind)) => Err(kind.into()),
+            (n, _) => Ok(n),
+        }
+    }
+}
+
+/// How [`push_members`] pushes, each member a folder of its own.
+#[derive(Clone, Copy, Debug)]
+enum Push {
+    Local,
+    Send,
+    /// `push_archive_entries_non_solid` on this many threads.
+    NonSolid(u32),
+}
+
+/// Pushes `members` in reads of at most `most` bytes, each declaring the size
+/// `declared` gives for its length.
+fn push_members<W: Write + Seek>(
+    writer: &mut ArchiveWriter<W>,
+    push: Push,
+    members: &[(String, Vec<u8>)],
+    declared: fn(usize) -> u64,
+    most: usize,
+) -> Result<(), Error> {
+    let entry =
+        |(name, bytes): &(String, Vec<u8>)| entry_for(name, declared(bytes.len()), false, 0);
+    let source = |bytes| Pieces {
+        bytes,
+        most,
+        fails: None,
+    };
+    if let Push::NonSolid(threads) = push {
+        let entries = members.iter().map(entry).collect();
+        let open = |at: usize, _: &ArchiveEntry| Ok(Some(source(&members[at].1)));
+        writer.push_archive_entries_non_solid(entries, open, threads)?;
+        return Ok(());
+    }
+    for member in members {
+        let source = Some(source(&member.1));
+        match push {
+            Push::Send => writer.push_archive_entry_send(entry(member), source)?,
+            _ => writer.push_archive_entry(entry(member), source)?,
+        };
+    }
+    Ok(())
+}
+
+/// `options`, asked to store what looks incompressible.
+fn storing(options: &Lzma2Options) -> Lzma2Options {
+    let mut options = options.clone();
+    options.set_store_incompressible(true);
+    options
+}
+
+/// `coder` alone, or with AES after it.
+fn chain(coder: EncoderConfiguration, aes: bool) -> Vec<EncoderConfiguration> {
+    let mut methods = methods(None, aes);
+    *methods.last_mut().unwrap() = coder;
+    methods
+}
+
+/// On every non-solid route, `set_store_incompressible` makes the folder that
+/// COPY makes of a file that looks incompressible, and the folder coded
+/// without the option of any other: whatever the threads, whatever size is
+/// declared, and from short reads and full ones.
+#[test]
+fn a_non_solid_push_stores_what_does_not_compress() {
+    // Stored with its start, though the rest would compress.
+    let mut turns = random_bytes(1_100_000, 101);
+    turns.extend(text_bytes(300_000, 102));
+    let mut late = text_bytes(300_000, 103);
+    late.extend(random_bytes(1_100_000, 104));
+    let (members, stored): (Vec<(String, Vec<u8>)>, Vec<bool>) = [
+        ("Movie.mkv", random_bytes(2_500_001, 100), true),
+        ("Movie.srt", text_bytes(1_300_000, 105), false),
+        ("turns.bin", turns, true),
+        ("late.bin", late, false),
+        // On either side of what is read ahead, and of one chunk.
+        ("sample.bin", random_bytes(1 << 20, 106), true),
+        ("longer.bin", random_bytes((1 << 20) + 1, 107), true),
+        ("chunk.bin", random_bytes(1 << 16, 108), true),
+        ("short.bin", random_bytes((1 << 16) - 1, 109), false),
+        ("empty.bin", Vec::new(), false),
+    ]
+    .into_iter()
+    .map(|(name, bytes, stored)| ((name.to_string(), bytes), stored))
+    .unzip();
+    type Sized = (&'static str, fn(usize) -> u64, usize);
+    let sizes: [Sized; 5] = [
+        ("declared", |len| len as u64, usize::MAX),
+        ("declared, short reads", |len| len as u64, 70_001),
+        ("undeclared", |_| 0, usize::MAX),
+        ("declared one byte", |_| 1, usize::MAX),
+        ("declared longer", |len| len as u64 + (9 << 20), usize::MAX),
+    ];
+    let routes = [
+        Push::Local,
+        Push::Send,
+        Push::NonSolid(1),
+        Push::NonSolid(4),
+    ];
+    for aes in [false, cfg!(feature = "aes256")] {
+        for options in [
+            Lzma2Options::from_level(1),
+            Lzma2Options::from_level_mt(1, 3, 1 << 20),
+        ] {
+            for (size, declared, most) in sizes {
+                let mut options = options.clone();
+                // That skip passes over a chunk only once all of it is read,
+                // and a sample reads further ahead than short reads do.
+                options.set_skip_incompressible(most == usize::MAX);
+                for push in routes {
+                    let label = format!("{push:?}, {size}, aes {aes}");
+                    // The same folders, each with its coder picked by hand.
+                    let mut expected = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+                    configure(&mut expected, aes, false);
+                    let by_hand = match push {
+                        Push::NonSolid(_) => Push::Local,
+                        other => other,
+                    };
+                    for (member, &stored) in members.iter().zip(&stored) {
+                        let coder = if stored {
+                            EncoderMethod::COPY.into()
+                        } else {
+                            options.clone().into()
+                        };
+                        expected.set_content_methods(chain(coder, aes));
+                        let member = std::slice::from_ref(member);
+                        push_members(&mut expected, by_hand, member, declared, most).unwrap();
+                    }
+
+                    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+                    configure(&mut writer, aes, false);
+                    writer.set_content_methods(chain(storing(&options).into(), aes));
+                    push_members(&mut writer, push, &members, declared, most).unwrap();
+                    let archive = writer.finish().unwrap().into_inner();
+                    // A worker takes a file for one block by the size declared,
+                    // and then codes it as one, where a push by itself cuts it.
+                    let one_block =
+                        size == "declared one byte" && matches!(push, Push::NonSolid(4));
+                    if one_block {
+                        assert_reads(&archive, &members, aes, &label);
+                    } else {
+                        assert!(
+                            archive == expected.finish().unwrap().into_inner(),
+                            "{label}"
+                        );
+                    }
+                    if size == "declared" {
+                        assert_reads(&archive, &members, aes, &label);
+                        let file = format!("store-incompressible-push-{push:?}-{aes}");
+                        seven_zz_tests(&archive, aes, &file);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `set_store_incompressible` changes nothing in a solid push, nor where a
+/// filter comes before LZMA2.
+#[test]
+fn a_solid_push_and_a_filtered_one_store_nothing_whole() {
+    let bytes = random_bytes(1_200_000, 110);
+    let write = |options: Lzma2Options, solid: bool| {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        let entry = entry_for("Movie.mkv", bytes.len() as u64, false, 0);
+        if solid {
+            writer.set_content_methods(vec![options.into()]);
+            let source = SourceReader::new(bytes.as_slice());
+            writer
+                .push_archive_entries(vec![entry], vec![source])
+                .unwrap();
+        } else {
+            let delta = encoder_options::DeltaOptions::from_distance(4);
+            writer.set_content_methods(vec![options.into(), delta.into()]);
+            writer
+                .push_archive_entry(entry, Some(bytes.as_slice()))
+                .unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    };
+    let options = Lzma2Options::from_level(1);
+    for solid in [false, true] {
+        assert!(
+            write(storing(&options), solid) == write(options.clone(), solid),
+            "solid {solid}"
+        );
+    }
+}
+
+/// One filter before LZMA or LZMA2 writes the same folders on every route and
+/// at every thread count, which read back here and pass `7zz t`.
+#[test]
+fn a_filtered_folder_is_the_same_on_every_route() {
+    // Calls among text and noise, so that each filter changes something.
+    let mut code = text_bytes(1_900_001, 120);
+    for (i, at) in (0..code.len() - 4).step_by(32).enumerate() {
+        let call = if i % 2 == 0 { 0xE8 } else { 0x94 };
+        code[at..at + 4].copy_from_slice(&[call, i as u8, 0, 0x94]);
+    }
+    let members: Vec<(String, Vec<u8>)> = [
+        ("code.bin", code),
+        ("noise.bin", random_bytes(1_200_003, 121)),
+        // Shorter than any converter looks ahead, and than a read in place.
+        ("three.bin", vec![0xE8, 1, 2]),
+        ("short.bin", random_bytes(61, 122)),
+        ("empty.bin", Vec::new()),
+    ]
+    .into_iter()
+    .map(|(name, bytes)| (name.to_string(), bytes))
+    .collect();
+    let filters: [EncoderConfiguration; 3] = [
+        EncoderMethod::BCJ_X86_FILTER.into(),
+        EncoderMethod::BCJ_ARM64_FILTER.into(),
+        encoder_options::DeltaOptions::from_distance(4).into(),
+    ];
+    let coders: [EncoderConfiguration; 3] = [
+        Lzma2Options::from_level(5).into(),
+        Lzma2Options::from_level_mt(1, 3, 1 << 20).into(),
+        encoder_options::LzmaOptions::from_level(1).into(),
+    ];
+    for aes in [false, cfg!(feature = "aes256")] {
+        for (at, coder) in coders.iter().enumerate() {
+            for filter in &filters {
+                let label = format!("coder {at}, {}, aes {aes}", filter.method.name());
+                let write = |push: Push| {
+                    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+                    configure(&mut writer, aes, false);
+                    let mut methods = chain(coder.clone(), aes);
+                    methods.push(filter.clone());
+                    writer.set_content_methods(methods);
+                    push_members(&mut writer, push, &members, |len| len as u64, usize::MAX)
+                        .unwrap();
+                    writer.finish().unwrap().into_inner()
+                };
+                let archive = write(Push::Local);
+                for push in [Push::Send, Push::NonSolid(1), Push::NonSolid(4)] {
+                    // A worker codes a folder on one thread, which cuts LZMA2
+                    // into no blocks.
+                    let same = at != 1 || !matches!(push, Push::NonSolid(4));
+                    let other = write(push);
+                    assert!(!same || other == archive, "{label}: {push:?}");
+                    assert_reads(&other, &members, aes, &label);
+                }
+                assert_reads(&archive, &members, aes, &label);
+                seven_zz_tests(&archive, aes, "filtered");
+            }
+        }
+    }
+}
+
+/// A source that fails while its start is looked at leaves nothing in the
+/// output, so the writer goes on; one that fails later poisons it.
+#[test]
+fn a_source_that_fails_in_its_sample_leaves_the_writer_usable() {
+    let bytes = random_bytes(3_000_000, 111);
+    let methods = || chain(storing(&Lzma2Options::from_level(1)).into(), false);
+    for (len, usable) in [(700_000, true), (bytes.len(), false)] {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_content_methods(methods());
+        let source = Pieces {
+            bytes: &bytes[..len],
+            most: usize::MAX,
+            fails: Some(std::io::ErrorKind::PermissionDenied),
+        };
+        let entry = entry_for("fails.bin", 4 << 20, false, 0);
+        let error = writer.push_archive_entry(entry, Some(source)).unwrap_err();
+        let Error::Io(source, message) = error else {
+            panic!("not an I/O error: {error}");
+        };
+        assert_eq!(source.kind(), std::io::ErrorKind::PermissionDenied);
+        assert_eq!(message, "Encode entry:fails.bin");
+
+        let next = [("next.bin".to_string(), bytes.clone())];
+        let pushed = push_members(&mut writer, Push::Local, &next, |n| n as u64, usize::MAX);
+        assert_eq!(pushed.is_ok(), usable, "{len}");
+        if usable {
+            let archive = writer.finish().unwrap().into_inner();
+            assert_reads(&archive, &next, false, "after a failed sample");
+        }
+    }
+}

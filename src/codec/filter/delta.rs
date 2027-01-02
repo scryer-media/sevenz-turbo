@@ -11,6 +11,7 @@
 //! - `Delta` is a handle on `lzma_turbo::filters::delta::Delta` instead of
 //!   `lzma-rust2`'s ring-buffer implementation (see below), and clamps the
 //!   distance to the 1..=256 range a 7z property byte can express;
+//! - `Delta::encode` is visible to the module's other filters;
 //! - `crate::Result` is `std::io::Result`, and the `encoder` feature (and the
 //!   tests' `encoder` + `std` gate) is `compress`.
 //!
@@ -50,7 +51,7 @@ impl Delta {
     }
 
     #[cfg(feature = "compress")]
-    fn encode(&mut self, buf: &mut [u8]) {
+    pub(super) fn encode(&mut self, buf: &mut [u8]) {
         self.0.encode(buf);
     }
 }
@@ -134,7 +135,19 @@ impl<W> DeltaWriter<W> {
 
 #[cfg(feature = "compress")]
 impl<W: Write> Write for DeltaWriter<W> {
+    /// Encodes and writes all of `buf`, or fails.
+    ///
+    /// Encoding moves the filter's history past the whole of `buf`, so a short
+    /// count from the inner writer cannot be passed on: the caller would send
+    /// the rest again and it would be encoded against the wrong history. After
+    /// an error the history is ahead of the output and the stream cannot be
+    /// continued.
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        // An empty write finishes the coders further down the chain, and
+        // `write_all` would not pass it on.
+        if buf.is_empty() {
+            return self.inner.write(buf);
+        }
         let data_size = buf.len();
 
         if data_size > self.buffer.len() {
@@ -143,7 +156,8 @@ impl<W: Write> Write for DeltaWriter<W> {
 
         self.buffer[..data_size].copy_from_slice(buf);
         self.delta.encode(&mut self.buffer[..data_size]);
-        self.inner.write(&self.buffer[..data_size])
+        self.inner.write_all(&self.buffer[..data_size])?;
+        Ok(data_size)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
@@ -188,5 +202,80 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Takes at most `SHORT` bytes a call, interrupts every third call, and
+    /// fails once it holds `room` bytes.
+    struct ShortWrites {
+        bytes: Vec<u8>,
+        calls: usize,
+        room: usize,
+    }
+
+    const SHORT: usize = 4093;
+
+    impl ShortWrites {
+        fn new(room: usize) -> Self {
+            Self {
+                bytes: Vec::new(),
+                calls: 0,
+                room,
+            }
+        }
+    }
+
+    impl Write for ShortWrites {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.calls += 1;
+            if self.calls.is_multiple_of(3) {
+                return Err(std::io::ErrorKind::Interrupted.into());
+            }
+            if self.bytes.len() >= self.room {
+                return Err(std::io::Error::other("sink is full"));
+            }
+            let len = buf.len().min(SHORT).min(self.room - self.bytes.len());
+            self.bytes.extend_from_slice(&buf[..len]);
+            Ok(len)
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn sample(len: usize) -> Vec<u8> {
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        (0..len)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    }
+
+    #[test]
+    fn short_and_interrupted_inner_writes_keep_the_history_in_step() {
+        let data = sample(300_007);
+        for distance in [1, 4, 16, 256] {
+            let mut writer = DeltaWriter::new(ShortWrites::new(usize::MAX), distance);
+            writer.write_all(&data).unwrap();
+            let encoded = writer.into_inner().bytes;
+
+            let mut decoded = Vec::new();
+            DeltaReader::new(Cursor::new(encoded), distance)
+                .read_to_end(&mut decoded)
+                .unwrap();
+            assert!(decoded == data, "distance {distance}");
+        }
+    }
+
+    #[test]
+    fn an_inner_error_partway_is_returned() {
+        let data = sample(3 * SHORT);
+        let mut writer = DeltaWriter::new(ShortWrites::new(SHORT + 1), 4);
+        let error = writer.write(&data).unwrap_err();
+        assert_eq!(error.to_string(), "sink is full");
     }
 }

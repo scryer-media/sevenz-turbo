@@ -52,8 +52,12 @@ pub struct ArchiveLimits {
     ///
     /// Default: no limit. Bounds [`Archive::decoder_memory_estimate`], which
     /// is dominated by the dictionary a block declares, and, when a header or
-    /// block is decoded, the sum of its coder chain's dictionaries and models
-    /// rather than each coder alone.
+    /// block is decoded, the sum of its whole coder chain rather than each
+    /// coder alone, filters and fixed-size codecs included at the figures of
+    /// that estimate. A chain over the limit is refused before any coder of
+    /// it is built. Zstandard is the exception to those figures: each such
+    /// coder is admitted at 1 MiB and refuses a frame whose window is over
+    /// its share of what the chain leaves.
     ///
     /// A parallel LZMA2 decode keeps its buffers inside what is left of the
     /// limit once the chain's dictionaries and coder state are reserved: the
@@ -631,7 +635,7 @@ const DEFLATE_BYTES: u64 = MIB;
 const BROTLI_BYTES: u64 = 32 * MIB;
 /// The zstd decoder refuses frames whose window exceeds 128 MiB unless told
 /// otherwise, and nothing here tells it otherwise.
-const ZSTD_BYTES: u64 = 160 * MIB;
+pub(crate) const ZSTD_BYTES: u64 = 160 * MIB;
 /// An LZ4 frame block is at most 4 MiB, plus a 64 KiB dictionary.
 const LZ4_BYTES: u64 = 16 * MIB;
 /// Branch/call/jump filters and the delta filter keep a few hundred bytes of

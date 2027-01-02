@@ -42,6 +42,8 @@ struct Folder {
     archive: Arc<Archive>,
     source: Arc<dyn ReadAt>,
     block: usize,
+    /// Where the LZMA2 stream is in `source`: in an encrypted folder, which
+    /// only this crate admits, in the decrypted stream and not the archive.
     packed: PackStreamRange,
     output_len: u64,
     file_indexes: Vec<usize>,
@@ -94,7 +96,37 @@ impl PositionalLzma2Folder {
         {
             return Ok(None);
         }
-        let properties = block.coders[0].properties();
+        Self::admit(archive, source, block_index, limits, 0, None).map(Some)
+    }
+
+    /// Admits a folder whose LZMA2 coder, `coder`, reads `input`: its pack
+    /// stream once decrypted. The caller has checked that the folder is those
+    /// two coders and nothing else. Packed ranges, here and of the runs, are
+    /// places in `input`, and so are the offsets errors name.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn decrypted(
+        archive: Arc<Archive>,
+        input: super::PackedInput,
+        block_index: usize,
+        coder: usize,
+        limits: ArchiveLimits,
+    ) -> Result<Self, Error> {
+        let range = Some((input.offset, input.len));
+        Self::admit(archive, input.source, block_index, limits, coder, range)
+    }
+
+    /// Admits block `block_index`, whose LZMA2 coder is `coder` and reads
+    /// `range` of `source`, or its pack stream there.
+    fn admit(
+        archive: Arc<Archive>,
+        source: Arc<dyn ReadAt>,
+        block_index: usize,
+        limits: ArchiveLimits,
+        coder: usize,
+        range: Option<(u64, u64)>,
+    ) -> Result<Self, Error> {
+        let block = &archive.blocks[block_index];
+        let properties = block.coders[coder].properties();
         if properties.len() != 1 || properties[0] > 40 {
             return Err(Error::corrupted("invalid LZMA2 dictionary property"));
         }
@@ -124,11 +156,10 @@ impl PositionalLzma2Folder {
             .ok_or_else(|| Error::corrupted("missing block file mapping"))?;
         let file_count = block.num_unpack_sub_streams;
         // Recheck finite aggregate limits against the caller's public metadata.
-        // An unlimited caller needs no archive-wide scan on each folder admission.
+        // The archive's blocks are counted once, not on each folder admission,
+        // and again only if the caller has changed them.
         if limits.max_total_coders != u64::MAX {
-            let total_coders = archive.blocks.iter().fold(0u64, |total, block| {
-                total.saturating_add(block.coders.len() as u64)
-            });
+            let total_coders = archive.total_coders();
             if total_coders > limits.max_total_coders {
                 return Err(Error::LimitExceeded {
                     what: Limit::TotalCoders,
@@ -143,7 +174,11 @@ impl PositionalLzma2Folder {
                 archive.files.len() as u64,
                 limits.max_entries,
             ),
-            (Limit::CodersPerBlock, 1, limits.max_coders_per_block),
+            (
+                Limit::CodersPerBlock,
+                block.coders.len() as u64,
+                limits.max_coders_per_block,
+            ),
             (Limit::StreamsPerCoder, 1, limits.max_streams_per_coder),
         ] {
             if requested > limit {
@@ -202,7 +237,8 @@ impl PositionalLzma2Folder {
                 .ok_or_else(|| Error::corrupted("file size overflow"))?;
             splits.push(boundary);
         }
-        if boundary != output_len || size == 0 {
+        let (input_offset, input_len) = range.unwrap_or((offset, size));
+        if boundary != output_len || input_len == 0 {
             return Err(Error::corrupted("inconsistent LZMA2 folder bounds"));
         }
         let mut streams = archive.block_sub_streams(block_index);
@@ -236,14 +272,14 @@ impl PositionalLzma2Folder {
             return Err(Error::corrupted("inconsistent folder sub-stream metadata"));
         }
         let prop = properties[0];
-        Ok(Some(Self(Arc::new(Folder {
+        Ok(Self(Arc::new(Folder {
             archive,
             source,
             block: block_index,
             packed: PackStreamRange {
                 index: first_pack,
-                offset,
-                size,
+                offset: input_offset,
+                size: input_len,
             },
             output_len,
             file_indexes,
@@ -251,7 +287,7 @@ impl PositionalLzma2Folder {
             prop,
             limits,
             plan: ChecksumPlan::new(Checksum::Crc32).with_split_points(splits),
-        }))))
+        })))
     }
 
     /// The folder's absolute archive range, including the final EOS byte.
@@ -367,10 +403,10 @@ pub struct PositionalLzma2Scanner {
 }
 
 impl PositionalLzma2Scanner {
-    /// Used only by internal extraction from a complete positional source.
+    /// Used only by internal decodes of a complete positional source.
     /// The caller has checked the complete pack range against source length;
     /// streaming callers must still feed only their covered prefix normally.
-    #[cfg(all(feature = "util", any(unix, windows), not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn skip_available_payload(&mut self, available: u64) -> u64 {
         if self.failed || self.scanner.pending_runs() != 0 {
             return 0;
@@ -807,6 +843,67 @@ mod tests {
                 Ok(_) => panic!("out-of-range public fallback CRC was accepted"),
             }
         }
+    }
+
+    /// Admitting every folder of an archive counts its coders once, and a
+    /// caller that changes the blocks between admissions has them counted
+    /// again, however it got to them.
+    #[test]
+    fn admissions_count_the_archives_coders_once_until_it_changes() {
+        let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+        writer.set_content_methods(vec![Lzma2Options::from_level(1).into()]);
+        for name in ["a", "b", "c", "d"] {
+            // One folder each.
+            writer
+                .push_archive_entry(ArchiveEntry::new_file(name), Some(name.as_bytes()))
+                .unwrap();
+        }
+        let bytes = Arc::new(writer.finish().unwrap().into_inner());
+        let mut archive = Arc::new(
+            Archive::read(&mut Cursor::new(bytes.as_slice()), &Password::empty()).unwrap(),
+        );
+        assert_eq!(archive.blocks.len(), 4);
+        let limits = ArchiveLimits {
+            max_total_coders: 4,
+            ..ArchiveLimits::default()
+        };
+        let counts = || crate::archive::CODER_COUNTS.with(std::cell::Cell::get);
+        let admit = |archive: &Arc<Archive>, block| {
+            PositionalLzma2Folder::new(archive.clone(), bytes.clone(), block, limits.clone())
+        };
+        let refused = |archive: &Arc<Archive>| {
+            matches!(
+                admit(archive, 0),
+                Err(Error::LimitExceeded {
+                    what: Limit::TotalCoders,
+                    requested: 5,
+                    limit: 4,
+                })
+            )
+        };
+
+        let before = counts();
+        for block in (0..4).cycle().take(64) {
+            assert!(admit(&archive, block).unwrap().is_some());
+        }
+        assert_eq!(counts() - before, 1);
+
+        // Nothing else holds the archive now, so each of these changes it
+        // without a copy of its blocks.
+        let extra = archive.blocks[0].clone();
+        Arc::make_mut(&mut archive).blocks.push(extra.clone());
+        assert!(refused(&archive));
+        Arc::make_mut(&mut archive).blocks.pop();
+        assert!(admit(&archive, 0).unwrap().is_some());
+        let mut taken = Arc::try_unwrap(archive).unwrap();
+        taken.blocks.push(extra);
+        let archive = Arc::new(taken);
+        assert!(refused(&archive));
+        assert!(refused(&archive));
+        assert_eq!(counts() - before, 4);
+        // A clone carries no count of the archive it came from.
+        assert!(refused(&Arc::new((*archive).clone())));
+        assert_eq!(counts() - before, 5);
     }
 
     /// A source woken by the cancellation while a run waits on it returns

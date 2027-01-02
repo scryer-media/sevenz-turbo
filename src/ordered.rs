@@ -567,6 +567,31 @@ struct UnorderedState<M> {
     queue: VecDeque<Item<M>>,
     /// What each job has queued, by the weights its sends gave.
     weights: Vec<usize>,
+    /// What every job together has queued.
+    queued: usize,
+    /// Jobs claimed whose end the caller has not taken from the queue.
+    /// Unlike `busy`, this still counts a job that has ended while what it
+    /// sent waits.
+    unread: usize,
+}
+
+impl<M> UnorderedState<M> {
+    /// Whether `job` may queue a message of `weight`: within `cap` for the
+    /// job, and within `total` for the run, whichever jobs sent what is
+    /// queued and whether or not they have ended. A message too big for
+    /// either is let through where nothing else counts against that bound.
+    fn has_room(&self, job: usize, weight: usize, cap: usize, total: usize) -> bool {
+        let fits =
+            |queued: usize, bound: usize| queued == 0 || queued.saturating_add(weight) <= bound;
+        fits(self.weights[job], cap) && fits(self.queued, total)
+    }
+
+    /// Whether another job may start: at most `width` running, and at most
+    /// `unread` of which the caller has yet to hear the end.
+    fn may_start(&self, width: usize, unread: usize) -> bool {
+        // One job is always let through, whatever the pace.
+        self.busy < width.max(1) && self.unread < unread
+    }
 }
 
 struct UnorderedShared<M> {
@@ -576,7 +601,13 @@ struct UnorderedShared<M> {
     /// Workers wait here for room in their job's queue or for a job.
     workers: Condvar,
     jobs: usize,
+    /// The most one job queues.
     cap: usize,
+    /// The most all jobs queue together: `cap` for each worker.
+    total: usize,
+    /// The most jobs started and not heard to their end: one running and one
+    /// ended for each worker.
+    unread: usize,
 }
 
 impl<M> UnorderedShared<M> {
@@ -603,17 +634,17 @@ pub(crate) struct UnorderedSender<'a, M> {
 }
 
 impl<M> JobSender<M> for UnorderedSender<'_, M> {
-    /// Queues `message`, waiting while this job already has `cap` or more
-    /// queued; a message is always accepted when the job has nothing queued.
+    /// Queues `message`, waiting while the job or the run has no room for it;
+    /// see [`UnorderedState::has_room`].
     fn send(&mut self, message: M, weight: usize) -> Result<(), Cancelled> {
         let mut state = self.shared.lock();
         loop {
             if self.job >= state.limit {
                 return Err(Cancelled);
             }
-            let queued = state.weights[self.job];
-            if queued == 0 || queued.saturating_add(weight) <= self.shared.cap {
-                state.weights[self.job] = queued.saturating_add(weight);
+            if state.has_room(self.job, weight, self.shared.cap, self.shared.total) {
+                state.weights[self.job] = state.weights[self.job].saturating_add(weight);
+                state.queued = state.queued.saturating_add(weight);
                 state
                     .queue
                     .push_back(Item::Message(self.job, message, weight));
@@ -683,8 +714,11 @@ impl<M> Drop for UnorderedLive<'_, M> {
 /// `consume` in the order the job sent them, and after its last one
 /// `consume(job, None)`, once for every job that started; messages of
 /// different jobs interleave. A job holds at most `cap` (by the weights given
-/// to its sends) between its worker and the caller, so what the run holds is
-/// bounded by the jobs in hand times `cap`, whatever the jobs produce.
+/// to its sends) between its worker and the caller, and the run at most `cap`
+/// for each worker, jobs that have ended with messages still queued included.
+/// At most two jobs a worker are started and not yet heard to their end. So
+/// what the run holds is bounded by its workers, whatever the jobs produce
+/// and however slowly the caller takes it.
 ///
 /// `consume` steers the run with its [`Flow`]: once it halts after a job,
 /// nothing reaches it from a later job, and the run returns once every worker
@@ -703,6 +737,8 @@ where
     P: Fn(usize, &mut UnorderedSender<'_, M>) + Sync,
     C: FnMut(usize, Option<M>) -> Flow,
 {
+    let cap = cap.max(1);
+    let most = workers.max(1).min(jobs.max(1));
     let shared = UnorderedShared {
         state: Mutex::new(UnorderedState {
             next: 0,
@@ -713,11 +749,15 @@ where
             waiting: 0,
             queue: VecDeque::new(),
             weights: vec![0; jobs],
+            queued: 0,
+            unread: 0,
         }),
         ready: Condvar::new(),
         workers: Condvar::new(),
         jobs,
-        cap: cap.max(1),
+        cap,
+        total: cap.saturating_mul(most),
+        unread: most.saturating_mul(2),
     };
     let worker = || {
         let _live = UnorderedLive(&shared);
@@ -728,11 +768,11 @@ where
                     if state.next >= state.limit.min(shared.jobs) {
                         return;
                     }
-                    // One job is always let through, whatever the pace.
-                    if state.busy < width().max(1) {
+                    if state.may_start(width(), shared.unread) {
                         let job = state.next;
                         state.next += 1;
                         state.busy += 1;
+                        state.unread += 1;
                         break job;
                     }
                     state.waiting += 1;
@@ -773,8 +813,12 @@ where
                 let mut state = shared.lock();
                 let item = loop {
                     if let Some(item) = state.queue.pop_front() {
-                        if let Item::Message(job, _, weight) = &item {
-                            state.weights[*job] -= *weight;
+                        match &item {
+                            Item::Message(job, _, weight) => {
+                                state.weights[*job] -= *weight;
+                                state.queued -= *weight;
+                            }
+                            Item::Closed(_) => state.unread -= 1,
                         }
                         break Some(item);
                     }
@@ -794,7 +838,8 @@ where
             let Some(item) = item else {
                 break;
             };
-            // Taking a message makes room in its job's queue.
+            // Taking a message makes room in its job's queue and the run's,
+            // and hearing a job's end makes room for another job.
             if wake_workers {
                 shared.workers.notify_all();
             }
@@ -897,6 +942,143 @@ mod tests {
         // one message the caller has taken and not yet counted out is the
         // most it can be over.
         assert!(peak.load(Ordering::SeqCst) <= cap as isize + 1);
+    }
+
+    /// What ended jobs left queued counts against the run as what running
+    /// ones have queued does, and so do the ended jobs themselves.
+    #[test]
+    fn an_ended_unordered_job_counts_until_the_caller_has_heard_it() {
+        let mut state = UnorderedState::<()> {
+            next: 4,
+            limit: 10,
+            busy: 0,
+            live: 2,
+            receiving: false,
+            waiting: 0,
+            queue: VecDeque::new(),
+            weights: vec![0; 10],
+            queued: 0,
+            unread: 0,
+        };
+        assert!(state.may_start(2, 4));
+        // Two jobs have ended with their queues full; none is running.
+        state.weights[0] = 3;
+        state.weights[1] = 3;
+        state.queued = 6;
+        state.unread = 2;
+        assert!(state.may_start(2, 4));
+        assert!(!state.has_room(2, 1, 3, 6), "the run is full");
+        // The caller takes one message of job 0.
+        state.weights[0] = 2;
+        state.queued = 5;
+        assert!(state.has_room(2, 1, 3, 6));
+        assert!(!state.has_room(2, 2, 3, 6));
+        assert!(!state.has_room(1, 1, 3, 6), "the job is full");
+        // Jobs that sent nothing are held too, until they are heard.
+        state.unread = 4;
+        assert!(!state.may_start(2, 4));
+        state.unread = 3;
+        assert!(state.may_start(2, 4));
+        state.busy = 2;
+        assert!(!state.may_start(2, 4));
+        // Something bigger than the run's bound goes through on its own.
+        state.weights = vec![0; 10];
+        state.queued = 0;
+        assert!(state.has_room(2, 100, 3, 6));
+    }
+
+    /// With the caller busy on its first message, jobs that end leave their
+    /// messages queued; the run still queues no more than its bound, and
+    /// starts no more jobs than it may leave unheard.
+    #[test]
+    fn a_slow_caller_bounds_what_every_unordered_job_together_queues() {
+        const WORKERS: usize = 3;
+        const CAP: usize = 2;
+        let sent = Mutex::new(0usize);
+        let filled = Condvar::new();
+        let queued = AtomicIsize::new(0);
+        let peak = AtomicIsize::new(0);
+        // Jobs started and ends heard, counted under one lock so that their
+        // difference is of one moment.
+        let counts = Mutex::new((0usize, 0usize));
+        let unheard = AtomicUsize::new(0);
+        let mut first = true;
+        let mut messages = 0;
+        let ran = run_unordered::<(), _, _>(
+            200,
+            WORKERS,
+            CAP,
+            &|| WORKERS,
+            |_, tx| {
+                {
+                    let mut counts = counts.lock().unwrap();
+                    counts.0 += 1;
+                    unheard.fetch_max(counts.0 - counts.1, Ordering::SeqCst);
+                }
+                for _ in 0..CAP {
+                    if tx.send((), 1).is_err() {
+                        return;
+                    }
+                    let now = queued.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(now, Ordering::SeqCst);
+                    *sent.lock().unwrap() += 1;
+                    filled.notify_all();
+                }
+            },
+            |_, message| {
+                if message.is_none() {
+                    counts.lock().unwrap().1 += 1;
+                    return Flow::Go;
+                }
+                if std::mem::take(&mut first) {
+                    // Every place in the run's queue is taken before the
+                    // caller goes on: the one message it holds and a full
+                    // queue behind it.
+                    let mut sent = sent.lock().unwrap();
+                    while *sent < WORKERS * CAP + 1 {
+                        sent = filled.wait(sent).unwrap();
+                    }
+                }
+                messages += 1;
+                queued.fetch_sub(1, Ordering::SeqCst);
+                Flow::Go
+            },
+        );
+        assert_eq!(ran, Some(200));
+        assert_eq!(messages, 200 * CAP);
+        // The caller counts a message out after it has left the queue, so it
+        // can be one over.
+        assert!(peak.load(Ordering::SeqCst) <= (WORKERS * CAP + 1) as isize);
+        // Likewise for an end it has taken and not yet counted.
+        assert!(unheard.load(Ordering::SeqCst) <= 2 * WORKERS + 1);
+    }
+
+    /// Workers waiting for room in the run's queue are woken and sent home
+    /// when the caller stops.
+    #[test]
+    fn stopping_wakes_workers_waiting_for_the_runs_room() {
+        let sent = Mutex::new(0usize);
+        let filled = Condvar::new();
+        let started = run_unordered::<(), _, _>(
+            100,
+            2,
+            1,
+            &|| 2,
+            |_, tx| {
+                if tx.send((), 1).is_ok() {
+                    *sent.lock().unwrap() += 1;
+                    filled.notify_all();
+                }
+            },
+            |_, _| {
+                let mut sent = sent.lock().unwrap();
+                while *sent < 3 {
+                    sent = filled.wait(sent).unwrap();
+                }
+                Flow::Stop
+            },
+        );
+        assert!(started.is_some_and(|started| started <= 5));
     }
 
     #[test]

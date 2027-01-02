@@ -622,6 +622,40 @@ impl crate::Archive {
     }
 }
 
+/// Whether the keys of every `coders` that decrypts stay in `password`'s cache
+/// together, so that one derived ahead of its decode is never derived, and
+/// charged to the caller's budget, a second time.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn keys_stay_cached<'a>(
+    password: &Password,
+    coders: impl Iterator<Item = &'a crate::Coder>,
+) -> bool {
+    let room = password
+        .key_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .capacity()
+        .min(KEY_CACHE_ENTRIES);
+    let mut keys: Vec<AesProperties> = Vec::new();
+    for coder in coders {
+        // One without valid properties has no key.
+        let Ok(Some(key)) = coder.aes_properties() else {
+            continue;
+        };
+        let same = |seen: &AesProperties| {
+            seen.cycles_power() == key.cycles_power() && seen.salt() == key.salt()
+        };
+        if keys.iter().any(same) {
+            continue;
+        }
+        if keys.len() == room {
+            return false;
+        }
+        keys.push(key);
+    }
+    true
+}
+
 fn get_aes_key(
     properties: &[u8],
     password: &Password,
@@ -848,6 +882,35 @@ fn derive_key_with_budget(
     Ok(key)
 }
 
+/// A folder's cipher for a caller that holds the plaintext in a buffer of its
+/// own: whole blocks are encrypted where they lie, and nothing is gathered.
+#[cfg(feature = "compress")]
+pub(crate) struct InPlaceEncryptor(Aes256CbcEnc);
+
+#[cfg(feature = "compress")]
+impl InPlaceEncryptor {
+    /// The cipher `options` describe, at the start of its chain: their IV.
+    pub(crate) fn new(options: &AesEncoderOptions) -> Result<Self, crate::Error> {
+        // Before the properties are built: they keep six bits of the value.
+        options.checked_num_cycles_power()?;
+        let (key, iv) = crate::encryption::aes::get_aes_key(
+            &options.properties(),
+            &options.password,
+            MAX_AES_CYCLES_POWER,
+            u64::MAX,
+        )?;
+        Aes256CbcEnc::new(key.as_ref(), &iv)
+            .map(Self)
+            .map_err(|e| crate::Error::internal(e.to_string()))
+    }
+
+    /// Encrypts `blocks`, a multiple of 16 bytes, where they lie, and moves
+    /// the chain past them.
+    pub(crate) fn encrypt(&mut self, blocks: &mut [u8]) -> std::io::Result<()> {
+        self.0.encrypt(blocks).map_err(crypto_error)
+    }
+}
+
 #[cfg(feature = "compress")]
 /// The 7z `aes256` encoder.
 ///
@@ -857,7 +920,7 @@ fn derive_key_with_budget(
 /// final partial block is zero-padded when the stream is finished.
 pub(crate) struct Aes256Sha256Encoder<W> {
     output: W,
-    enc: Aes256CbcEnc,
+    enc: InPlaceEncryptor,
     buffer: Vec<u8>,
     finished: bool,
 }
@@ -872,27 +935,12 @@ impl<W> Drop for Aes256Sha256Encoder<W> {
 #[cfg(feature = "compress")]
 impl<W> Aes256Sha256Encoder<W> {
     pub(crate) fn new(output: W, options: &AesEncoderOptions) -> Result<Self, crate::Error> {
-        // Before the properties are built: they keep six bits of the value.
-        options.checked_num_cycles_power()?;
-        let (key, iv) = crate::encryption::aes::get_aes_key(
-            &options.properties(),
-            &options.password,
-            MAX_AES_CYCLES_POWER,
-            u64::MAX,
-        )?;
-
         Ok(Self {
             output,
-            enc: Aes256CbcEnc::new(key.as_ref(), &iv)
-                .map_err(|e| crate::Error::internal(e.to_string()))?,
+            enc: InPlaceEncryptor::new(options)?,
             buffer: Vec::new(),
             finished: false,
         })
-    }
-
-    /// The writer the ciphertext goes to.
-    pub(crate) fn get_mut(&mut self) -> &mut W {
-        &mut self.output
     }
 
     /// Encrypts and writes the whole blocks at the front of `buffer`, keeping
@@ -905,9 +953,7 @@ impl<W> Aes256Sha256Encoder<W> {
         if whole == 0 {
             return Ok(());
         }
-        self.enc
-            .encrypt(&mut self.buffer[..whole])
-            .map_err(crypto_error)?;
+        self.enc.encrypt(&mut self.buffer[..whole])?;
         self.output.write_all(&self.buffer[..whole])?;
         self.buffer.copy_within(whole.., 0);
         self.buffer.truncate(self.buffer.len() - whole);
@@ -1343,6 +1389,7 @@ mod key_derivation_tests {
 
     /// Copies asking for one key at the same time derive it once.
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "the target has no threads")]
     fn concurrent_clones_derive_once() {
         let password = Password::new("pass");
         let keys: Vec<_> = std::thread::scope(|scope| {

@@ -8,16 +8,19 @@
 //! feeds, and its output comes back over a second bounded queue that the
 //! writer drains into the inner sink on every write, and while it waits for
 //! room in the first. Memory is bounded by the input queue's depth times the
-//! chunk size and by the output queue's cap (or one finished block), plus
-//! whatever the encoder itself holds (its dictionary, and for block-parallel
-//! LZMA2 one block per thread).
+//! chunk size (or by the buffers a caller lends instead: see
+//! [`LzmaTurboWriter::lend`]) and by the output queue's cap (or one finished
+//! block), plus whatever the encoder itself holds (its dictionary, and for
+//! block-parallel LZMA2 one block per thread).
 //!
 //! Where a thread cannot be started - `wasm32-unknown-unknown` has none - the
 //! adapter drives `lzma-turbo`'s push encoders on the caller's thread instead:
 //! each write is queued and the encoder's block loop runs as far as the queue
 //! allows, so what is held is the encoder's window plus about one LZMA2 chunk,
 //! whatever the folder's size. That path is always one solid stream, which is
-//! what the threaded path writes at one thread, byte for byte.
+//! what the threaded path writes at one thread, byte for byte unless LZMA2
+//! skips incompressible chunks: a chunk is skipped only if the queue holds all
+//! of it when it is judged, so the two can skip different ones.
 //!
 //! Building with `--cfg sevenz_turbo_unthreaded` makes every writer take that
 //! path, so that it can be tested and measured on a host with threads.
@@ -54,7 +57,13 @@ pub(crate) enum Coder {
     Lzma,
     /// A raw LZMA2 stream. `block_size` and `threads` are the block-parallel
     /// settings; one thread is the solid, single-threaded stream.
-    Lzma2 { block_size: u64, threads: usize },
+    /// `memory_limit` bounds the block threads, and never to fewer than one:
+    /// see `Lzma2Options::set_memory_limit`.
+    Lzma2 {
+        block_size: u64,
+        threads: usize,
+        memory_limit: u64,
+    },
 }
 
 /// The fixed settings of a single-threaded LZMA side coder, such as BCJ2's
@@ -116,10 +125,12 @@ impl Encoder {
             Coder::Lzma2 {
                 block_size,
                 threads,
+                memory_limit,
             } => {
                 let mut enc = Lzma2Encoder::new(props)?;
                 enc.set_block_size(block_size);
                 enc.set_threads(threads);
+                enc.set_mem_limit(memory_limit);
                 Ok(Encoder::Lzma2(Box::new(enc)))
             }
         }
@@ -228,6 +239,14 @@ struct Bridge {
     changed: Condvar,
 }
 
+/// Input on its way to the encoder.
+struct InputChunk {
+    bytes: Vec<u8>,
+    /// The caller's own buffer, given to [`LzmaTurboWriter::lend`]: it goes
+    /// back through [`Queues::returned`] and not among the writer's chunks.
+    lent: bool,
+}
+
 struct OutputChunk {
     bytes: Vec<u8>,
     written: usize,
@@ -239,7 +258,13 @@ struct OutputChunk {
 #[derive(Default)]
 struct Queues {
     /// At most `INPUT_DEPTH` chunks.
-    input: VecDeque<Vec<u8>>,
+    input: VecDeque<InputChunk>,
+    /// Buffers lent to the encoder that it has not read to their end.
+    lent: usize,
+    /// Lent buffers it has read, oldest first, for the caller to fill again.
+    /// Here and not in a channel, so that the writer can wait for one and for
+    /// output.
+    returned: VecDeque<Vec<u8>>,
     /// `finish` has sent the last chunk.
     input_closed: bool,
     /// Held to at most `OUTPUT_CAP` bytes, except that one message larger
@@ -320,6 +345,8 @@ struct ChannelSource {
     /// again.
     spent: Sender<Vec<u8>>,
     pending: Vec<u8>,
+    /// Whether `pending` is a lent buffer.
+    lent: bool,
     pos: usize,
 }
 
@@ -340,7 +367,15 @@ impl SeqInStream for ChannelSource {
                     // until the next read asks for another chunk.
                     let spent = core::mem::take(&mut self.pending);
                     self.pos = 0;
-                    let _ = self.spent.send(spent);
+                    if self.lent {
+                        let mut q = self.bridge.lock();
+                        q.lent -= 1;
+                        q.returned.push_back(spent);
+                        drop(q);
+                        self.bridge.changed.notify_all();
+                    } else {
+                        let _ = self.spent.send(spent);
+                    }
                 }
                 return Ok(n);
             }
@@ -357,7 +392,8 @@ impl SeqInStream for ChannelSource {
             };
             drop(q);
             self.bridge.changed.notify_all();
-            self.pending = chunk;
+            self.pending = chunk.bytes;
+            self.lent = chunk.lent;
             self.pos = 0;
         }
     }
@@ -503,6 +539,7 @@ impl<W: Write> LzmaTurboWriter<W> {
                         bridge: Arc::clone(&theirs),
                         spent: spent_tx,
                         pending: Vec::new(),
+                        lent: false,
                         pos: 0,
                     };
                     let mut sink = ChannelSink {
@@ -568,6 +605,111 @@ impl<W: Write> LzmaTurboWriter<W> {
             bridge.0.changed.notify_all();
             write_out(inner, spare, chunk)?;
         }
+    }
+
+    /// Whether [`Self::lend`] takes buffers: only an encoder on its own thread
+    /// does. One that runs inside `write` has nothing to gain from them.
+    pub(crate) fn lends(&self) -> bool {
+        matches!(self.state, State::Streaming { .. })
+    }
+
+    /// Compresses `bytes` as `write` does, but out of the caller's own buffer
+    /// instead of a copy of it. [`Self::take_back`] returns the buffer.
+    ///
+    /// # Errors
+    ///
+    /// As `write`.
+    pub(crate) fn lend(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if !self.lends() {
+            return self.write_all(&bytes);
+        }
+        self.queue(InputChunk { bytes, lent: true })?;
+        self.drain()
+    }
+
+    /// Waits until the encoder holds at most `most` lent buffers, writing its
+    /// output meanwhile, and returns the first it has read, if there is one.
+    /// A buffer comes back with the length it was lent with.
+    ///
+    /// # Errors
+    ///
+    /// As `write`.
+    pub(crate) fn take_back(&mut self, most: usize) -> io::Result<Option<Vec<u8>>> {
+        let State::Streaming {
+            bridge,
+            spare,
+            worker,
+            ..
+        } = &mut self.state
+        else {
+            return Ok(None);
+        };
+        let inner = self.inner.as_mut().expect("open");
+        loop {
+            let mut q = bridge.0.lock();
+            let out = loop {
+                if q.lent <= most {
+                    return Ok(q.returned.pop_front());
+                }
+                if q.encoder_gone {
+                    drop(q);
+                    return Err(Self::worker_error(worker));
+                }
+                if let Some(out) = take_output(&mut q) {
+                    break out;
+                }
+                q = bridge.0.wait(q);
+            };
+            drop(q);
+            bridge.0.changed.notify_all();
+            write_out(inner, spare, out)?;
+        }
+    }
+
+    /// Queues `chunk` for the encoder thread, writing its output while there
+    /// is no room.
+    fn queue(&mut self, chunk: InputChunk) -> io::Result<()> {
+        let State::Streaming {
+            bridge,
+            worker,
+            spare,
+            ..
+        } = &mut self.state
+        else {
+            unreachable!("only a writer with an encoder thread queues")
+        };
+        let inner = self.inner.as_mut().expect("open");
+        let mut waiting = Some(chunk);
+        while let Some(chunk) = waiting.take() {
+            let mut q = bridge.0.lock();
+            let out = loop {
+                if q.encoder_gone {
+                    drop(q);
+                    return Err(Self::worker_error(worker));
+                }
+                if let Some(out) = take_output(&mut q) {
+                    waiting = Some(chunk);
+                    break Some(out);
+                }
+                if q.input.len() < INPUT_DEPTH {
+                    // Counted as it is queued, so that a buffer that never
+                    // was is not waited for.
+                    q.lent += usize::from(chunk.lent);
+                    q.input.push_back(chunk);
+                    break None;
+                }
+                q = bridge.0.wait(q);
+            };
+            drop(q);
+            bridge.0.changed.notify_all();
+            if let Some(out) = out {
+                write_out(inner, spare, out)?;
+            }
+        }
+        Ok(())
     }
 
     /// The error a worker that has stopped early holds.
@@ -641,17 +783,14 @@ impl<W: Write> Write for LzmaTurboWriter<W> {
             State::Streaming { .. } => {
                 for chunk in buf.chunks(CHUNK) {
                     let State::Streaming {
-                        bridge,
-                        worker,
                         spent,
-                        spare,
                         #[cfg(test)]
                         input_allocs,
+                        ..
                     } = &mut self.state
                     else {
                         unreachable!()
                     };
-                    let inner = self.inner.as_mut().expect("open");
                     let mut buf = spent.try_recv().unwrap_or_else(|_| {
                         #[cfg(test)]
                         {
@@ -663,30 +802,10 @@ impl<W: Write> Write for LzmaTurboWriter<W> {
                     buf.extend_from_slice(chunk);
                     // Prepare the next chunk while the encoder is busy, then
                     // queue it, draining output while waiting for input space.
-                    let mut buf = Some(buf);
-                    while let Some(chunk) = buf.take() {
-                        let mut q = bridge.0.lock();
-                        let out = loop {
-                            if q.encoder_gone {
-                                drop(q);
-                                return Err(Self::worker_error(worker));
-                            }
-                            if let Some(out) = take_output(&mut q) {
-                                buf = Some(chunk);
-                                break Some(out);
-                            }
-                            if q.input.len() < INPUT_DEPTH {
-                                q.input.push_back(chunk);
-                                break None;
-                            }
-                            q = bridge.0.wait(q);
-                        };
-                        drop(q);
-                        bridge.0.changed.notify_all();
-                        if let Some(out) = out {
-                            write_out(inner, spare, out)?;
-                        }
-                    }
+                    self.queue(InputChunk {
+                        bytes: buf,
+                        lent: false,
+                    })?;
                     self.drain()?;
                 }
             }
@@ -780,6 +899,108 @@ impl SeqOutStream for WriteSink<'_> {
             LzmaError::Write
         })
     }
+}
+
+/// [`WriteSink`] for an encoder that may write from any of its threads.
+struct SendWriteSink<'a> {
+    inner: &'a mut (dyn Write + Send),
+    error: Option<io::Error>,
+}
+
+impl SeqOutStream for SendWriteSink<'_> {
+    fn supports_streamed_blocks(&self) -> bool {
+        true
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), LzmaError> {
+        self.inner.write_all(data).map_err(|err| {
+            self.error = Some(err);
+            LzmaError::Write
+        })
+    }
+}
+
+/// This crate's positional source as `lzma-turbo`'s.
+struct AtSource<'a>(&'a dyn crate::ReadAt);
+
+impl lzma_turbo::ReadAt for AtSource<'_> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.0.read_at(buf, offset)
+    }
+}
+
+/// Why [`encode_at`] stopped: the source's own error, the output's, or the
+/// encoder's.
+pub(crate) enum AtError {
+    Read(io::Error),
+    Write(io::Error),
+    Codec(io::Error),
+}
+
+/// Whether a block thread of `coder` is estimated to take more memory reading
+/// its block by position, as [`encode_at`] has it, than copying the block out
+/// of a stream: the match finder's window on a block is then larger than the
+/// block. Never on one thread, which copies nothing either way.
+///
+/// # Errors
+///
+/// As the encoder refuses the settings.
+pub(crate) fn at_takes_more(props: &LzmaEncProps, coder: Coder) -> Result<bool, LzmaError> {
+    let threaded = matches!(coder, Coder::Lzma2 { threads, .. } if threads > 1);
+    if !threaded || cfg!(any(sevenz_turbo_unthreaded, target_family = "wasm")) {
+        return Ok(false);
+    }
+    let Encoder::Lzma2(mut encoder) = Encoder::new(props, PullCoder::as_written(coder))? else {
+        return Err(LzmaError::Param);
+    };
+    Ok(encoder.mem_usage_per_thread_at() > encoder.mem_usage_per_thread())
+}
+
+/// Codes the first `len` bytes of `source` as one LZMA2 stream into `out`.
+/// Each block thread reads its own block as it compresses it, each byte once
+/// and a block's in order, and the memory limit of `coder` is held against
+/// what a thread takes that way. Without threads it is one stream on this
+/// thread.
+///
+/// # Errors
+///
+/// See [`AtError`]. `coder` must be LZMA2.
+pub(crate) fn encode_at(
+    props: &LzmaEncProps,
+    coder: Coder,
+    source: &dyn crate::ReadAt,
+    len: u64,
+    out: &mut (dyn Write + Send),
+) -> Result<(), AtError> {
+    let codec = |err: LzmaError| AtError::Codec(io::Error::from(err));
+    let unthreaded = cfg!(any(sevenz_turbo_unthreaded, target_family = "wasm"));
+    let props = if unthreaded {
+        props.with_num_threads(1)
+    } else {
+        *props
+    };
+    let Encoder::Lzma2(mut encoder) =
+        Encoder::new(&props, PullCoder::as_written(coder)).map_err(codec)?
+    else {
+        return Err(codec(LzmaError::Param));
+    };
+    if unthreaded {
+        encoder.set_threads(1);
+    }
+    let mut sink = SendWriteSink {
+        inner: out,
+        error: None,
+    };
+    let result = encoder.encode_at(&AtSource(source), 0, len, &mut sink);
+    result.map_err(|err| {
+        if let Some(read) = encoder.take_read_error() {
+            AtError::Read(read)
+        } else if let Some(write) = sink.error.take() {
+            AtError::Write(write)
+        } else {
+            codec(err)
+        }
+    })
 }
 
 /// C: `Lzma2Enc_Encode2` / `MtCoder_Code` pull directly into each worker's
@@ -939,9 +1160,14 @@ impl PullCoder {
     /// so a block plan that would cut the stream is dropped here as well.
     fn as_written(coder: Coder) -> Coder {
         match coder {
-            Coder::Lzma2 { threads, .. } if cfg!(sevenz_turbo_unthreaded) => Coder::Lzma2 {
+            Coder::Lzma2 {
+                threads,
+                memory_limit,
+                ..
+            } if cfg!(sevenz_turbo_unthreaded) => Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads,
+                memory_limit,
             },
             coder => coder,
         }
@@ -1220,6 +1446,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
         )
         .expect("writer");
@@ -1254,6 +1481,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: CHUNK as u64,
                 threads: 3,
+                memory_limit: u64::MAX,
             },
         )
         .expect("writer");
@@ -1275,6 +1503,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let mut w = LzmaTurboWriter::new(Vec::new(), &props(), coder).expect("writer");
         for piece in data.chunks(CHUNK / 2 + 3) {
@@ -1294,6 +1523,107 @@ mod tests {
         assert_eq!(inline.finish().expect("finish"), packed);
     }
 
+    /// Two buffers, lent in turn, carry a whole stream: the encoder reads
+    /// them where they are and gives the same two back, and the bytes are
+    /// those of a stream written into it.
+    #[cfg(not(any(sevenz_turbo_unthreaded, target_family = "wasm")))]
+    #[test]
+    fn lent_buffers_come_back_and_code_the_same_stream() {
+        let len = 1 << 20;
+        let data = sample(9 * len + 777);
+        let coder = Coder::Lzma2 {
+            block_size: 2 << 20,
+            threads: 3,
+            memory_limit: u64::MAX,
+        };
+        let mut w = LzmaTurboWriter::new(Vec::new(), &props(), coder).expect("writer");
+        assert!(w.lends());
+        let mut seen = Vec::new();
+        let mut buf = vec![0; len];
+        for piece in data.chunks(len) {
+            if !seen.contains(&buf.as_ptr()) {
+                seen.push(buf.as_ptr());
+            }
+            buf[..piece.len()].copy_from_slice(piece);
+            buf.truncate(piece.len());
+            w.lend(std::mem::take(&mut buf)).expect("lend");
+            buf = match w.take_back(1).expect("take back") {
+                Some(buf) => buf,
+                None => {
+                    assert_eq!(seen.len(), 1, "a third buffer was needed");
+                    vec![0; len]
+                }
+            };
+        }
+        drop(buf);
+        drop(w.take_back(0).expect("all back"));
+        let packed = w.finish().expect("finish");
+
+        let mut written = LzmaTurboWriter::new(Vec::new(), &props(), coder).expect("writer");
+        written.write_all(&data).expect("write");
+        assert_eq!(written.finish().expect("finish"), packed);
+        assert_eq!(decode_lzma2(&packed, data.len()), data);
+    }
+
+    /// A buffer that output failed before it was queued is not lent: the
+    /// writer does not wait for it to come back.
+    #[cfg(not(any(sevenz_turbo_unthreaded, target_family = "wasm")))]
+    #[test]
+    fn a_buffer_that_was_never_queued_is_not_waited_for() {
+        use std::{cell::Cell, io, rc::Rc};
+
+        use super::InputChunk;
+
+        struct FailsOnce(Rc<Cell<bool>>);
+        impl Write for FailsOnce {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if self.0.take() {
+                    return Err(io::ErrorKind::StorageFull.into());
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let fail = Rc::new(Cell::new(false));
+        let block = 1 << 18;
+        let coder = Coder::Lzma2 {
+            block_size: block as u64,
+            threads: 2,
+            memory_limit: u64::MAX,
+        };
+        let mut w =
+            LzmaTurboWriter::new(FailsOnce(Rc::clone(&fail)), &props(), coder).expect("writer");
+        // One block, which the encoder reads to its end before it codes any of
+        // it: the buffer is back before there is output to fail. An encoder
+        // whose output was lost stops, and returns none it still reads.
+        //
+        // Not `lend`, which would write out what is waited for below.
+        w.queue(InputChunk {
+            bytes: sample(block),
+            lent: true,
+        })
+        .expect("queue");
+        let State::Streaming { bridge, .. } = &w.state else {
+            panic!("no encoder thread");
+        };
+        let mut q = bridge.0.lock();
+        while q.output.is_empty() {
+            assert!(!q.encoder_gone);
+            q = bridge.0.wait(q);
+        }
+        assert_eq!(q.lent, 0);
+        drop(q);
+
+        fail.set(true);
+        let error = w.lend(sample(1 << 20)).expect_err("the output failed");
+        assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+        let back = w.take_back(0).expect("take back").expect("the first");
+        assert_eq!(back.len(), block);
+        assert!(w.take_back(0).expect("nothing is lent").is_none());
+    }
+
     #[test]
     fn a_consumed_input_chunk_returns_before_the_next_read() {
         use std::sync::{Arc, Condvar, Mutex, mpsc};
@@ -1311,6 +1641,7 @@ mod tests {
             bridge,
             spent,
             pending: vec![1, 2, 3, 4],
+            lent: false,
             pos: 0,
         };
         let mut first = [0; 1];
@@ -1359,6 +1690,7 @@ mod tests {
                 Coder::Lzma2 {
                     block_size: block as u64,
                     threads: 3,
+                    memory_limit: u64::MAX,
                 },
             )
             .expect("writer");
@@ -1404,6 +1736,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             Coder::Lzma,
         ] {
@@ -1422,6 +1755,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             &data,
         );
@@ -1464,12 +1798,14 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             &data,
         );
         let mut w = unthreaded(Coder::Lzma2 {
             block_size: CHUNK as u64,
             threads: 3,
+            memory_limit: u64::MAX,
         });
         w.write_all(&data).expect("write");
         assert_eq!(w.finish().expect("finish"), want);
@@ -1484,6 +1820,7 @@ mod tests {
         let mut w = unthreaded(Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         });
         let mut written_before_finish = 0;
         for piece in data.chunks(CHUNK) {
@@ -1506,6 +1843,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
             Coder::Lzma,
         ] {
@@ -1532,10 +1870,12 @@ mod tests {
         let solid = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let one_block = Coder::Lzma2 {
             block_size: CHUNK as u64,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let level5 = LzmaEncProps::new().with_level(5).with_dict_size(1 << 16);
         let mut pull = PullCoder::default();
@@ -1577,6 +1917,7 @@ mod tests {
         let solid = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let level5 = LzmaEncProps::new().with_level(5).with_dict_size(1 << 16);
         for len in [0, 1, 2048, 3 * CHUNK + 77] {
@@ -1596,6 +1937,7 @@ mod tests {
         let solid = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let level5 = LzmaEncProps::new().with_level(5).with_dict_size(1 << 16);
         let mut pull = PullCoder::default();
@@ -1626,6 +1968,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: CHUNK as u64,
                 threads: 2,
+                memory_limit: u64::MAX,
             }
         ));
         assert!(!PullCoder::drives(
@@ -1650,6 +1993,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let mut pull = PullCoder::default();
         let err = pull
@@ -1669,6 +2013,7 @@ mod tests {
         let coder = Coder::Lzma2 {
             block_size: BLOCK_SIZE_SOLID,
             threads: 1,
+            memory_limit: u64::MAX,
         };
         let mut pull = PullCoder::default();
         let data = sample(4000);
@@ -1697,6 +2042,7 @@ mod tests {
             Coder::Lzma2 {
                 block_size: BLOCK_SIZE_SOLID,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
         )
         .err()
@@ -1724,6 +2070,7 @@ mod send_tests {
             Coder::Lzma2 {
                 block_size: 1 << 18,
                 threads: 1,
+                memory_limit: u64::MAX,
             },
         )
     }
@@ -1795,7 +2142,8 @@ mod send_tests {
             &props,
             Coder::Lzma2 {
                 block_size: 1 << 18,
-                threads: 2
+                threads: 2,
+                memory_limit: u64::MAX,
             }
         ));
     }
@@ -1936,8 +2284,125 @@ mod send_tests {
             Coder::Lzma2 {
                 block_size: 1 << 17,
                 threads: if fast { 4 } else { 2 },
+                memory_limit: u64::MAX,
             },
         )
+    }
+
+    /// A memory limit takes block threads away and changes nothing else while
+    /// two are left. Below what one needs the stream is coded on one.
+    #[test]
+    fn a_memory_limit_takes_block_threads_and_not_bytes() {
+        for fast in [false, true] {
+            let (props, coder) = block_settings(fast);
+            let Coder::Lzma2 { block_size, .. } = coder else {
+                unreachable!("block settings are LZMA2's");
+            };
+            let limited = |memory_limit| Coder::Lzma2 {
+                block_size,
+                threads: 4,
+                memory_limit,
+            };
+            let mut encoder = lzma_turbo::Lzma2Encoder::new(&props).unwrap();
+            encoder.set_block_size(block_size);
+            encoder.set_threads(4);
+            let each = encoder.mem_usage_per_thread();
+            let data: Vec<u8> = (0..(1usize << 20) + 53)
+                .map(|i| ((i % 251) as u8).wrapping_add((i / 4096) as u8))
+                .collect();
+            let want = reference(&props, limited(u64::MAX), &data);
+            let mut pull = PullCoder::default();
+            for (limit, threads) in [(4 * each, 4), (3 * each, 3), (2 * each, 2), (1, 1)] {
+                encoder.set_mem_limit(limit);
+                assert_eq!(encoder.threads_reduced(), threads);
+                let coder = limited(limit);
+                let pushed = reference(&props, coder, &data);
+                let mut pulled = Vec::new();
+                pull.encode_send(&props, coder, &mut data.as_slice(), &mut pulled)
+                    .unwrap();
+                assert!(pulled == pushed, "fast {fast}, {threads} threads");
+                if threads > 1 {
+                    assert!(pushed == want, "fast {fast}, {threads} threads");
+                }
+                // Property byte 8 is the 64 KiB dictionary of `props`.
+                let mut decoded = Vec::new();
+                io::copy(
+                    &mut lzma_turbo::Lzma2Reader::new(pushed.as_slice(), 8).unwrap(),
+                    &mut decoded,
+                )
+                .unwrap();
+                assert!(decoded == data, "fast {fast}, {threads} threads");
+            }
+        }
+    }
+
+    /// Notes which threads read it.
+    struct AtRead<'a> {
+        data: &'a [u8],
+        threads: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    }
+
+    impl crate::ReadAt for AtRead<'_> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            let id = std::thread::current().id();
+            self.threads.lock().unwrap().insert(id);
+            self.data.read_at(buf, offset)
+        }
+
+        fn size(&self) -> io::Result<u64> {
+            self.data.size()
+        }
+    }
+
+    /// A memory limit is held against what a block thread takes that reads by
+    /// position, and the packed bytes are the same whatever is left.
+    #[test]
+    fn a_memory_limit_counts_block_threads_that_read_by_position() {
+        for fast in [false, true] {
+            let (props, coder) = block_settings(fast);
+            let Coder::Lzma2 { block_size, .. } = coder else {
+                unreachable!("block settings are LZMA2's");
+            };
+            let mut encoder = lzma_turbo::Lzma2Encoder::new(&props).unwrap();
+            encoder.set_block_size(block_size);
+            encoder.set_threads(4);
+            let each = encoder.mem_usage_per_thread_at();
+            let data: Vec<u8> = (0..(1usize << 20) + 53)
+                .map(|i| ((i % 251) as u8).wrapping_add((i / 4096) as u8))
+                .collect();
+            let mut want = None;
+            for (limit, most) in [(u64::MAX, 4), (3 * each, 3), (2 * each, 2), (1, 1)] {
+                let coder = Coder::Lzma2 {
+                    block_size,
+                    threads: 4,
+                    memory_limit: limit,
+                };
+                let source = AtRead {
+                    data: &data,
+                    threads: Mutex::default(),
+                };
+                let mut out = Vec::new();
+                assert!(encode_at(&props, coder, &source, data.len() as u64, &mut out).is_ok());
+                let readers = source.threads.into_inner().unwrap().len();
+                // The other finder reads on a thread it starts for each block.
+                assert!(
+                    readers >= 1 && (!fast || readers <= most),
+                    "{readers} of {most}"
+                );
+                let mut decoded = Vec::new();
+                // Property byte 8 is the 64 KiB dictionary of `props`.
+                io::copy(
+                    &mut lzma_turbo::Lzma2Reader::new(out.as_slice(), 8).unwrap(),
+                    &mut decoded,
+                )
+                .unwrap();
+                assert!(decoded == data, "fast {fast}, limit {limit}");
+                assert!(
+                    *want.get_or_insert_with(|| out.clone()) == out,
+                    "limit {limit}"
+                );
+            }
+        }
     }
 
     #[test]

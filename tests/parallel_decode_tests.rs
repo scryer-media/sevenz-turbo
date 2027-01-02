@@ -454,10 +454,11 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
     out
 }
 
-/// A positional source that says which threads read it, and can fail from an
-/// offset on.
+/// A positional source that counts the reads made off the thread that made it,
+/// and can fail those from an offset on.
 struct Watched {
     bytes: Vec<u8>,
+    caller: std::thread::ThreadId,
     fails_at: u64,
     input_reads: std::sync::atomic::AtomicU64,
 }
@@ -466,6 +467,7 @@ impl Watched {
     fn new(bytes: &[u8], fails_at: u64) -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             bytes: bytes.to_vec(),
+            caller: std::thread::current().id(),
             fails_at,
             input_reads: Default::default(),
         })
@@ -481,7 +483,7 @@ struct Shared(std::sync::Arc<Watched>);
 
 impl ReadAt for Shared {
     fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
-        if std::thread::current().name() == Some("sevenz-input") {
+        if std::thread::current().id() != self.0.caller {
             if offset >= self.0.fails_at {
                 return Err(std::io::Error::other("the disk went away"));
             }
@@ -497,17 +499,17 @@ impl ReadAt for Shared {
     }
 }
 
-/// Runs long enough that a positional source is read by threads of its
-/// own: the same bytes, a clean stop, and an error for a source that
+/// Several runs in a positional source are read on threads other than the
+/// caller's: the same bytes, a clean stop, and the source's own error when it
 /// fails, with no thread left holding the source after any of them.
-fn read_ahead_on_its_own_threads(password: &str) {
+fn read_off_the_calling_thread(password: &str) {
     let password = Password::from(password);
     let members = vec![
         ("ember_vale/a.bin".to_owned(), noise(5 << 20, 1)),
         ("ember_vale/b.bin".to_owned(), payload(3 << 20, 2)),
         ("ember_vale/c.bin".to_owned(), noise((5 << 20) + 77, 3)),
     ];
-    // Three runs, two of them over the size the threads are started at.
+    // Three runs.
     let mut options = Lzma2Options::from_level_mt(1, 2, 6 << 20);
     options.set_dictionary_size(64 << 10);
     #[allow(unused_mut)]
@@ -548,8 +550,48 @@ fn read_ahead_on_its_own_threads(password: &str) {
     }
     for threads in [2, 4] {
         let source = Watched::new(&bytes, 6 << 20);
-        assert!(extract(&mut open(&source, threads)).is_err());
+        let error = extract(&mut open(&source, threads)).unwrap_err();
+        assert!(
+            format!("{error:?}").contains("the disk went away"),
+            "{error:?}"
+        );
         assert_eq!(std::sync::Arc::strong_count(&source), 1);
+    }
+}
+
+/// The LZMA2 coder's workers read its input whatever is above it, and where
+/// AES is below it, with the checksums taken where each chain takes them.
+#[test]
+fn a_positional_source_decodes_the_same_under_filters_encryption_and_limits() {
+    let members = members();
+    let lzma2 = || EncoderConfiguration::from(lzma2_mt());
+    let bcj = || EncoderConfiguration::new(EncoderMethod::BCJ_X86_FILTER);
+    let password = Password::from("lanternfish");
+    #[allow(unused_mut)]
+    let mut chains = vec![vec![lzma2()], vec![lzma2(), bcj()]];
+    #[cfg(feature = "aes256")]
+    {
+        let aes = || {
+            EncoderConfiguration::from(encoder_options::AesEncoderOptions::new(password.clone()))
+        };
+        chains.push(vec![aes(), lzma2()]);
+        chains.push(vec![aes(), lzma2(), bcj()]);
+    }
+    for (chain, methods) in chains.into_iter().enumerate() {
+        let bytes = solid_archive(methods, &members);
+        for threads in [2, 3, 8] {
+            for limits in [ArchiveLimits::default(), ArchiveLimits::memory(40 << 20)] {
+                let mut reader =
+                    ArchiveReader::from_read_at(bytes.clone(), password.clone(), limits)
+                        .unwrap()
+                        .with_threads(threads);
+                reader.set_input_complete(true);
+                assert!(
+                    extract(&mut reader).unwrap() == members,
+                    "chain {chain}, {threads} threads"
+                );
+            }
+        }
     }
 }
 
@@ -557,13 +599,13 @@ fn read_ahead_on_its_own_threads(password: &str) {
 // `sevenz_turbo_unthreaded` it is one run, which is decoded as it is read.
 #[cfg(not(sevenz_turbo_unthreaded))]
 #[test]
-fn a_long_run_is_read_ahead_on_its_own_threads() {
-    read_ahead_on_its_own_threads("");
+fn a_positional_source_is_read_off_the_calling_thread() {
+    read_off_the_calling_thread("");
 }
 
-/// Under AES those threads decrypt what they read.
+/// Under AES whoever reads the input decrypts it.
 #[cfg(feature = "aes256")]
 #[test]
-fn an_encrypted_long_run_is_read_ahead_on_its_own_threads() {
-    read_ahead_on_its_own_threads("lanternfish");
+fn an_encrypted_positional_source_is_read_off_the_calling_thread() {
+    read_off_the_calling_thread("lanternfish");
 }

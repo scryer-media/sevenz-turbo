@@ -1,6 +1,7 @@
 //! `ArchiveReader::for_each_entries_unordered`: the folders of a non-solid
 //! archive decoded side by side whatever their size, each entry handed over as
-//! it is decoded.
+//! it is decoded; and `for_each_entries_unordered_in`, the same over chosen
+//! folders only.
 //!
 //! Every case holds the unordered walk to the ordered one: the same entries,
 //! byte for byte, every checksum verified, and the same error from the same
@@ -145,10 +146,19 @@ fn unordered_with(
     reader: &mut ArchiveReader<impl Read + std::io::Seek>,
     stop_after: Option<usize>,
 ) -> (Result<(), Error>, Heard) {
+    unordered_over(reader, None, stop_after)
+}
+
+/// [`unordered_with`] over `folders` only, where some are named.
+fn unordered_over(
+    reader: &mut ArchiveReader<impl Read + std::io::Seek>,
+    folders: Option<&[usize]>,
+    stop_after: Option<usize>,
+) -> (Result<(), Error>, Heard) {
     let mut heard = Heard::default();
     let mut open: BTreeSet<usize> = BTreeSet::new();
     let mut events = 0usize;
-    let result = reader.for_each_entries_unordered(|event| {
+    let hear = |event: UnorderedEntry<'_>| {
         events += 1;
         match event {
             UnorderedEntry::Begin { file_index, .. } => {
@@ -177,7 +187,11 @@ fn unordered_with(
             _ => unreachable!(),
         }
         Ok(stop_after.is_none_or(|at| events < at))
-    });
+    };
+    let result = match folders {
+        None => reader.for_each_entries_unordered(hear),
+        Some(folders) => reader.for_each_entries_unordered_in(folders, hear),
+    };
     (result, heard)
 }
 
@@ -388,6 +402,276 @@ fn large_folders_decode_side_by_side() {
         assert!(heard.bytes[index] == *bytes, "entry {index} differs");
     }
     assert_eq!(heard.ended.len(), 4);
+}
+
+#[test]
+fn chosen_folders_decode_side_by_side_across_the_ones_between() {
+    // Four large LZMA2 folders with a stored one before each: each one's
+    // first read waits for the other three's, and no stored byte is read.
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).expect("writer");
+    for i in 0..8u64 {
+        let (methods, len) = if i % 2 == 0 {
+            (vec![EncoderMethod::COPY.into()], 50_000)
+        } else {
+            (vec![Lzma2Options::from_level(1).into()], 10 << 20)
+        };
+        writer.set_content_methods(methods);
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file(&format!("onyx/part-{i}.bin")),
+                Some(Cursor::new(payload(len, 177 + i))),
+            )
+            .expect("push");
+    }
+    let archive = writer.finish().expect("finish").into_inner();
+    let parsed = Archive::read(&mut Cursor::new(&archive), &Password::empty()).expect("header");
+    let range = |block: usize| {
+        let range = parsed.block_pack_streams(block)[0];
+        (range.offset, range.size)
+    };
+    let chosen = [1, 3, 5, 7];
+    let source = Arc::new(Rendezvous {
+        bytes: archive.clone(),
+        ranges: chosen.iter().map(|&block| range(block)).collect(),
+        armed: AtomicBool::new(false),
+        arrived: Mutex::default(),
+        all: Condvar::new(),
+    });
+    let mut reader = ArchiveReader::from_read_at(
+        Arc::clone(&source),
+        Password::empty(),
+        ArchiveLimits::memory(1 << 30),
+    )
+    .expect("header");
+    reader.set_threads(4);
+    source.armed.store(true, Ordering::Release);
+    let (result, heard) = unordered_over(&mut reader, Some(&chosen), None);
+    result.expect("chosen folders");
+    assert!(heard.interleaved, "the four folders interleave");
+    let reference = ordered(&archive, &Password::empty()).expect("ordered decode");
+    assert_eq!(heard.bytes.len(), 4);
+    for (index, bytes) in &reference {
+        if index % 2 == 1 {
+            assert!(heard.bytes[index] == *bytes, "entry {index} differs");
+        }
+    }
+}
+
+/// An archive whose folders differ in their coders, with directories and
+/// empty files between them: stored, LZMA2, BCJ2, and with `aes256` stored
+/// and LZMA2 encrypted.
+fn write_mixed(password: &Password) -> Vec<u8> {
+    #[allow(unused_mut)]
+    let mut chains: Vec<Vec<EncoderConfiguration>> = vec![
+        vec![EncoderMethod::COPY.into()],
+        vec![Lzma2Options::from_level(3).into()],
+        vec![
+            Lzma2Options::from_level(3).into(),
+            EncoderMethod::BCJ2_FILTER.into(),
+        ],
+    ];
+    #[cfg(feature = "aes256")]
+    {
+        let aes = || {
+            sevenz_turbo::encoder_options::AesEncoderOptions {
+                password: password.clone(),
+                iv: [5; 16],
+                salt: [9; 16],
+                num_cycles_power: 10,
+            }
+            .into()
+        };
+        chains.push(vec![aes(), EncoderMethod::COPY.into()]);
+        chains.push(vec![aes(), Lzma2Options::from_level(3).into()]);
+    }
+    let _ = password;
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).expect("writer");
+    writer.set_encrypt_header(false);
+    for i in 0..23usize {
+        writer.set_content_methods(chains[i % chains.len()].clone());
+        let (entry, data) = match i {
+            6 => (ArchiveEntry::new_directory("slate/dir"), None),
+            // Pushed with a reader, an empty file has a folder of its own.
+            14 => (ArchiveEntry::new_file("slate/empty"), Some(Vec::new())),
+            20 => (ArchiveEntry::new_file("slate/bare"), None),
+            _ => {
+                // Two large enough that the ordered plan would not stage them.
+                let len = if i == 7 || i == 16 {
+                    9 << 20
+                } else {
+                    3_000 + i * 4_111
+                };
+                (
+                    ArchiveEntry::new_file(&format!("slate/part-{i:02}")),
+                    Some(payload(len, 0x51A7 + i as u64)),
+                )
+            }
+        };
+        writer
+            .push_archive_entry(entry, data.map(Cursor::new))
+            .expect("push");
+    }
+    writer.finish().expect("finish").into_inner()
+}
+
+/// What `block_decoder` makes of each folder in `folders`, by entry index.
+fn one_by_one(archive: &[u8], password: &Password, folders: &[usize]) -> BTreeMap<usize, Vec<u8>> {
+    let mut reader =
+        ArchiveReader::from_read_at(archive.to_vec(), password.clone(), ArchiveLimits::default())
+            .expect("header");
+    let first = reader.archive().stream_map.block_first_file_index.clone();
+    let mut out = BTreeMap::new();
+    for &folder in folders {
+        let mut next = first[folder];
+        reader
+            .block_decoder(folder)
+            .expect("folder")
+            .for_each_entries(&mut |_: &ArchiveEntry, rd: &mut dyn Read| {
+                let mut bytes = Vec::new();
+                rd.read_to_end(&mut bytes)?;
+                assert!(out.insert(next, bytes).is_none());
+                next += 1;
+                Ok(true)
+            })
+            .expect("decode");
+    }
+    out
+}
+
+#[test]
+fn chosen_folders_decode_to_what_each_decodes_to_alone() {
+    let password = Password::from("cobalt-ridge-passphrase");
+    let archive = write_mixed(&password);
+    let count = Archive::read(&mut Cursor::new(&archive), &password)
+        .expect("header")
+        .blocks
+        .len();
+    assert_eq!(count, 21);
+    let all: Vec<usize> = (0..count).collect();
+    let sets: [Vec<usize>; 5] = [
+        all.iter().copied().filter(|i| i % 3 != 0).collect(),
+        all.iter().copied().step_by(2).collect(),
+        vec![count - 1],
+        // Order and repeats do not matter.
+        vec![9, 2, 2, 17, 9, 4],
+        all.clone(),
+    ];
+    for chosen in &sets {
+        let expected = one_by_one(
+            &archive,
+            &password,
+            &chosen
+                .iter()
+                .copied()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>(),
+        );
+        for threads in [1, 2, 4] {
+            for limits in [ArchiveLimits::default(), ArchiveLimits::memory(256 << 20)] {
+                let mut reader =
+                    ArchiveReader::from_read_at(archive.clone(), password.clone(), limits)
+                        .expect("header");
+                reader.set_threads(threads);
+                let (result, heard) = unordered_over(&mut reader, Some(chosen), None);
+                result.unwrap_or_else(|e| panic!("{threads} threads, {chosen:?}: {e}"));
+                assert!(heard.bytes == expected, "{threads} threads, {chosen:?}");
+                assert_eq!(heard.ended.len(), expected.len());
+                if threads == 1 {
+                    let order: Vec<usize> = expected.keys().copied().collect();
+                    assert_eq!(heard.begun, order, "one thread walks in archive order");
+                }
+                if *chosen == all {
+                    // The whole walk adds the entries of no folder.
+                    let (result, whole) = unordered_with(&mut reader, None);
+                    result.expect("whole walk");
+                    assert_eq!(whole.bytes.len(), heard.bytes.len() + 2);
+                    for (index, bytes) in &whole.bytes {
+                        match heard.bytes.get(index) {
+                            Some(chosen) => assert!(chosen == bytes, "entry {index}"),
+                            None => assert!(bytes.is_empty()),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn no_folders_decode_nothing_and_a_folder_past_the_last_is_refused() {
+    let password = Password::from("cobalt-ridge-passphrase");
+    let archive = write_mixed(&password);
+    for threads in [1, 4] {
+        let mut reader = ArchiveReader::from_read_at(
+            archive.clone(),
+            password.clone(),
+            ArchiveLimits::default(),
+        )
+        .expect("header");
+        reader.set_threads(threads);
+        let (result, heard) = unordered_over(&mut reader, Some(&[]), None);
+        result.expect("nothing to decode");
+        assert!(heard.begun.is_empty());
+        let count = reader.archive().blocks.len();
+        for past in [count, usize::MAX] {
+            let (result, heard) = unordered_over(&mut reader, Some(&[0, past, 1]), None);
+            assert!(matches!(result, Err(Error::FileNotFound)), "{result:?}");
+            assert!(heard.begun.is_empty(), "nothing is decoded first");
+        }
+    }
+}
+
+#[test]
+fn a_damaged_folder_fails_the_walk_only_where_it_is_chosen() {
+    let methods = vec![Lzma2Options::from_level(3).into()];
+    let members: Vec<Member> = (0..16)
+        .map(|i| {
+            (
+                format!("jade/record-{i:02}.dat"),
+                Some(payload(40_000 + i * 97, i as u64)),
+            )
+        })
+        .collect();
+    let mut archive = write(&methods, &members);
+    let parsed = Archive::read(&mut Cursor::new(&archive), &Password::empty()).expect("header");
+    let damaged = 9;
+    let range = parsed.block_pack_streams(damaged)[0];
+    for at in [range.offset + 2, range.offset + range.size / 2] {
+        archive[at as usize] ^= 0xFF;
+    }
+    let without: Vec<usize> = (0..16).filter(|&block| block != damaged).collect();
+    let with: Vec<usize> = (0..16).filter(|block| block % 2 == 1).collect();
+    for threads in [1, 2, 4] {
+        let open = || {
+            let mut reader = ArchiveReader::from_read_at(
+                archive.clone(),
+                Password::empty(),
+                ArchiveLimits::default(),
+            )
+            .expect("header");
+            reader.set_threads(threads);
+            reader
+        };
+        let (result, heard) = unordered_over(&mut open(), Some(&without), None);
+        result.unwrap_or_else(|e| panic!("{threads} threads: {e}"));
+        assert_eq!(heard.ended.len(), 15);
+
+        let (whole, _) = unordered_with(&mut open(), None);
+        let whole = whole.expect_err("damaged");
+        let (result, heard) = unordered_over(&mut open(), Some(&with), None);
+        let error = result.expect_err("damaged");
+        assert_eq!(error.to_string(), whole.to_string(), "{threads} threads");
+        assert!(
+            matches!(&error, Error::BlockDecode { block_index, .. } if *block_index == damaged),
+            "{error:?}"
+        );
+        let file = |block: usize| parsed.stream_map.block_first_file_index[block];
+        for &block in with.iter().filter(|&&block| block < damaged) {
+            assert!(heard.ended.contains(&file(block)), "{block} ended");
+        }
+        assert!(!heard.ended.contains(&file(damaged)));
+    }
 }
 
 #[test]
@@ -837,6 +1121,293 @@ fn a_file_without_a_crc_ends_after_its_bytes() {
             })
             .unwrap();
             assert_eq!(walked.events[last + 1], Event::End(index), "{what}");
+        }
+    }
+}
+
+/// A complete archive in memory that notes, for each folder, the threads its
+/// packed bytes were read on.
+struct Readers {
+    bytes: Vec<u8>,
+    folders: Vec<std::ops::Range<u64>>,
+    threads: Vec<Mutex<std::collections::HashSet<std::thread::ThreadId>>>,
+}
+
+impl ReadAt for Readers {
+    fn read_at(&self, into: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        if let Some(folder) = self.folders.iter().position(|f| f.contains(&offset)) {
+            let thread = std::thread::current().id();
+            self.threads[folder].lock().unwrap().insert(thread);
+        }
+        self.bytes.as_slice().read_at(into, offset)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.bytes.len() as u64)
+    }
+}
+
+/// Folders of several LZMA2 runs each.
+fn lzma2_runs(run: u64) -> EncoderConfiguration {
+    let mut options = Lzma2Options::from_level_mt(1, 2, run);
+    options.set_dictionary_size(64 << 10);
+    options.into()
+}
+
+fn packed_folders(archive: &Archive) -> Vec<std::ops::Range<u64>> {
+    (0..archive.blocks.len())
+        .map(|block| {
+            let range = archive.block_pack_streams(block)[0];
+            range.offset..range.offset + range.size
+        })
+        .collect()
+}
+
+/// Walks `bytes`, as `archive` describes them, saying whether they are
+/// `complete`. Returns how many threads read each folder from the positional
+/// source, and what the parallel decode held.
+fn walk_complete(
+    bytes: &[u8],
+    archive: &Archive,
+    password: &Password,
+    (threads, limits): (u32, ArchiveLimits),
+    complete: bool,
+) -> (Result<(), Error>, Heard, Vec<usize>, Lzma2Ledger) {
+    let folders = packed_folders(archive);
+    let source = Arc::new(Readers {
+        bytes: bytes.to_vec(),
+        threads: folders.iter().map(|_| Mutex::default()).collect(),
+        folders,
+    });
+    let mut reader = ArchiveReader::from_archive_with_limits(
+        archive.clone(),
+        Cursor::new(bytes.to_vec()),
+        password.clone(),
+        limits,
+    )
+    .expect("reader");
+    reader.set_positional_source(Arc::clone(&source));
+    reader.set_threads(threads);
+    reader.set_input_complete(complete);
+    let handle = reader.lzma2_handle();
+    handle.keep_ledger();
+    let (result, heard) = unordered_with(&mut reader, None);
+    drop(reader);
+    assert_eq!(
+        Arc::strong_count(&source),
+        1,
+        "a thread still has the source"
+    );
+    let read_on = source
+        .threads
+        .iter()
+        .map(|threads| threads.lock().unwrap().len())
+        .collect();
+    (result, heard, read_on, handle.ledger().expect("kept"))
+}
+
+/// The chains whose LZMA2 input is in the archive, or is under AES alone.
+fn run_chains(run: u64) -> Vec<(Password, Vec<EncoderConfiguration>)> {
+    #[allow(unused_mut)]
+    let mut chains = vec![(Password::empty(), vec![lzma2_runs(run)])];
+    #[cfg(feature = "aes256")]
+    {
+        let password = Password::from("heron-slate");
+        let aes = encoder_options::AesEncoderOptions::new(password.clone());
+        chains.push((password, vec![aes.into(), lzma2_runs(run)]));
+    }
+    chains
+}
+
+/// Folders of several runs decoded side by side: the workers of each folder's
+/// coder read the runs themselves once the input is said to be complete, and
+/// the folder's own worker reads all of it until then. The walk is the same.
+#[test]
+fn folders_side_by_side_read_their_runs_only_from_a_complete_input() {
+    let members: Vec<Member> = (0..3)
+        .map(|i| {
+            let bytes = payload((9 << 20) + i * 1234, 500 + i as u64);
+            (format!("fennel/runs-{i}.bin"), Some(bytes))
+        })
+        .collect();
+    for (password, methods) in run_chains(1 << 20) {
+        let bytes = write(&methods, &members);
+        let archive = Archive::read(&mut Cursor::new(&bytes), &password).expect("header");
+        assert_eq!(archive.blocks.len(), 3);
+        for threads in [2, 3, 6, 9] {
+            for limits in [
+                ArchiveLimits::default(),
+                ArchiveLimits::memory(256 << 20),
+                ArchiveLimits::memory(128 << 20),
+                ArchiveLimits::memory(40 << 20),
+            ] {
+                let limit = limits.memory_limit_bytes;
+                for complete in [false, true] {
+                    let what = format!("{threads} threads, {limit}, complete: {complete}");
+                    let (result, heard, read_on, _) = walk_complete(
+                        &bytes,
+                        &archive,
+                        &password,
+                        (threads, limits.clone()),
+                        complete,
+                    );
+                    result.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let mut ended = heard.ended.clone();
+                    ended.sort_unstable();
+                    assert_eq!(ended, [0, 1, 2], "{what}");
+                    for (index, (_, data)) in members.iter().enumerate() {
+                        assert!(
+                            heard.bytes[&index] == *data.as_ref().unwrap(),
+                            "{what}: entry {index}"
+                        );
+                    }
+                    // Two threads for each of three folders, and room.
+                    if threads >= 6 && limit >= 128 << 20 {
+                        if complete && cfg!(not(sevenz_turbo_unthreaded)) {
+                            assert!(read_on.iter().all(|&n| n >= 2), "{what}: {read_on:?}");
+                        } else {
+                            assert_eq!(read_on, [1, 1, 1], "{what}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A folder of several files and runs is decoded alone: its workers read the
+/// runs themselves only from a complete input, what they hold is within the
+/// limit, and the entries come as they did.
+#[test]
+fn a_solid_folder_reads_its_runs_only_from_a_complete_input() {
+    const RUN: u64 = 8 << 20;
+    let members: Vec<Member> = [(12 << 20) + 5, 9 << 20, 19 << 20]
+        .into_iter()
+        .zip(900..)
+        .map(|(len, seed)| (format!("fennel/solid-{seed}.bin"), Some(payload(len, seed))))
+        .collect();
+    for (password, methods) in run_chains(RUN) {
+        let bytes = write_solid(&methods, &members);
+        let archive = Archive::read(&mut Cursor::new(&bytes), &password).expect("header");
+        assert_eq!(archive.blocks.len(), 1);
+        for threads in [2, 5] {
+            // Five runs out at once are over the smaller limit.
+            for limits in [ArchiveLimits::default(), ArchiveLimits::memory(36 << 20)] {
+                let limit = limits.memory_limit_bytes;
+                for complete in [false, true] {
+                    let what = format!("{threads} threads, {limit}, complete: {complete}");
+                    let (result, heard, read_on, ledger) = walk_complete(
+                        &bytes,
+                        &archive,
+                        &password,
+                        (threads, limits.clone()),
+                        complete,
+                    );
+                    result.unwrap_or_else(|e| panic!("{what}: {e}"));
+                    assert_eq!(heard.begun, [0, 1, 2], "{what}");
+                    assert_eq!(heard.ended, [0, 1, 2], "{what}");
+                    for (index, (_, data)) in members.iter().enumerate() {
+                        assert!(
+                            heard.bytes[&index] == *data.as_ref().unwrap(),
+                            "{what}: entry {index}"
+                        );
+                    }
+                    assert!(ledger.peak_total_bytes <= limit, "{what}: {ledger:?}");
+                    if cfg!(not(sevenz_turbo_unthreaded)) {
+                        assert!(ledger.worker_threads > 0, "{what}: {ledger:?}");
+                        assert_eq!(read_on[0] > 0, complete, "{what}: {read_on:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Where the first chunk of the LZMA2 stream in `range` that starts past its
+/// middle does.
+fn a_chunk_past_the_middle(bytes: &[u8], range: &std::ops::Range<u64>) -> usize {
+    let middle = ((range.start + range.end) / 2) as usize;
+    let mut at = range.start as usize;
+    while at <= middle {
+        let size =
+            |i: usize| (usize::from(bytes[at + i]) << 8 | usize::from(bytes[at + i + 1])) + 1;
+        at += match bytes[at] {
+            0 => panic!("the stream ended before its middle"),
+            1 | 2 => 3 + size(1),
+            control => 5 + usize::from(control >= 0xC0) + size(3),
+        };
+    }
+    at
+}
+
+/// Damage is the same located error whoever reads the runs, and every folder
+/// before it in the archive still ends.
+#[test]
+fn damage_is_the_same_error_whoever_reads_the_runs() {
+    let methods = [lzma2_runs(1 << 20)];
+    let members: Vec<Member> = (0..3)
+        .map(|i| {
+            (
+                format!("fennel/hurt-{i}.bin"),
+                Some(payload(10 << 20, 700 + i)),
+            )
+        })
+        .collect();
+    for (solid, whole) in [
+        (false, write(&methods, &members)),
+        (true, write_solid(&methods, &members)),
+    ] {
+        let archive = Archive::read(&mut Cursor::new(&whole), &Password::empty()).expect("header");
+        let hurt = if solid { 0 } else { 1 };
+        let chunk = a_chunk_past_the_middle(&whole, &packed_folders(&archive)[hurt]);
+        let flipped = |at: usize, to: u8| {
+            let mut bytes = whole.clone();
+            assert_ne!(bytes[at], to);
+            bytes[at] = to;
+            bytes
+        };
+        for (name, bytes) in [
+            ("a header that is none", flipped(chunk, 0x7F)),
+            ("a flipped byte", flipped(chunk + 900, !whole[chunk + 900])),
+            ("cut in a chunk", whole[..chunk + 900].to_vec()),
+            ("cut in a header", whole[..chunk + 2].to_vec()),
+        ] {
+            for threads in [2, 6] {
+                for limits in [ArchiveLimits::default(), ArchiveLimits::memory(256 << 20)] {
+                    let [fed, read] = [false, true].map(|complete| {
+                        let what = format!("{name}, solid: {solid}, {threads}, {complete}");
+                        let (result, heard, ..) = walk_complete(
+                            &bytes,
+                            &archive,
+                            &Password::empty(),
+                            (threads, limits.clone()),
+                            complete,
+                        );
+                        let Err(Error::BlockDecode {
+                            block_index,
+                            packed_offset,
+                            kind,
+                            ..
+                        }) = result
+                        else {
+                            panic!("{what}: {result:?}");
+                        };
+                        assert_eq!(block_index, hurt, "{what}");
+                        for (index, got) in &heard.bytes {
+                            let data = members[*index].1.as_ref().unwrap();
+                            if heard.ended.contains(index) {
+                                assert!(got == data, "{what}: entry {index}");
+                            }
+                        }
+                        if !solid {
+                            assert!(heard.ended.contains(&0), "{what}");
+                            assert!(!heard.ended.contains(&1), "{what}");
+                        }
+                        (packed_offset, format!("{kind:?}"))
+                    });
+                    assert_eq!(read, fed, "{name}, solid: {solid}, {threads} threads");
+                }
+            }
         }
     }
 }
