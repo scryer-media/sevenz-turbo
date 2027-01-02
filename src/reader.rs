@@ -65,8 +65,11 @@ struct PlacedOnRead<'r, R> {
 
 impl<R: Read + Seek> Read for PlacedOnRead<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        if let Some(at) = self.at.take() {
+        if let Some(at) = self.at {
+            // Kept until the seek succeeds: a read retried after an
+            // interrupted seek is placed again.
             self.inner.seek(SeekFrom::Start(at))?;
+            self.at = None;
         }
         self.inner.read(buf)
     }

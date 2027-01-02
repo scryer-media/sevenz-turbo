@@ -56,6 +56,21 @@ fn ring_extract_uses_bounded_runs_and_matches_ordered_extraction() {
     );
 }
 
+/// An extraction on one thread leaves no decoder buffers with the reader.
+#[test]
+fn extraction_leaves_nothing_parked() {
+    let (mut reader, expected) = fixture();
+    reader.clear_positional_source();
+    reader.set_threads(1);
+    let dest = tempfile::tempdir().unwrap();
+    reader.extract_to(dest.path()).unwrap();
+    assert_eq!(reader.reader_slot.parked_bytes(), 0);
+    assert_eq!(
+        std::fs::read(dest.path().join("nested/member")).unwrap(),
+        expected
+    );
+}
+
 /// Buffers an earlier folder's decoder left parked are freed before the
 /// rings, which are planned against the whole memory limit, are allocated.
 #[test]

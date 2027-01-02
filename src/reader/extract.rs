@@ -66,14 +66,21 @@ impl<R: Read + Seek> ArchiveReader<R> {
             root: &root,
             last: LastParent::default(),
         };
+        let result = self.extract_in_order(&mut into);
+        // The last folder's buffers are not kept past the extraction.
+        self.reader_slot.clear();
+        result
+    }
+
+    fn extract_in_order(&mut self, into: &mut Extraction<'_>) -> Result<(), Error> {
         #[cfg(any(unix, windows))]
         if self.rings_allowed() {
             let keyed = self.keys_kept();
-            return self.walk_in_order(&mut into, |reader, block, into| {
+            return self.walk_in_order(into, |reader, block, into| {
                 reader.extract_ring(block, keyed, into)
             });
         }
-        self.walk_in_order(&mut into, |_, _, _| Ok(false))
+        self.walk_in_order(into, |_, _, _| Ok(false))
     }
 
     /// Extracts block `block` through dictionary rings, or returns `false` to
