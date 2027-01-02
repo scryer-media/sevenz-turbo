@@ -57,6 +57,21 @@ pub struct BoundedReader<R: Read> {
     remain: u64,
 }
 
+/// A reader that seeks to `at`, if there is one, before its first read.
+struct PlacedOnRead<'r, R> {
+    inner: &'r mut R,
+    at: Option<u64>,
+}
+
+impl<R: Read + Seek> Read for PlacedOnRead<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if let Some(at) = self.at.take() {
+            self.inner.seek(SeekFrom::Start(at))?;
+        }
+        self.inner.read(buf)
+    }
+}
+
 /// `len`, capped at `remain`. A `remain` beyond `usize` caps nothing.
 fn capped(len: usize, remain: u64) -> usize {
     usize::try_from(remain).map_or(len, |remain| len.min(remain))
@@ -4032,6 +4047,14 @@ impl<R: Read + Seek> ArchiveReader<R> {
         // coders, so one that fits itself to what the limit leaves sees them.
         let mut chain = Chain::with_serial_coder(block, &mut opts, serial_coder);
         let opts = &opts;
+        // A coder given the packed input reads it at an offset as it is built,
+        // to see what its workers can take. Through a second handle on the
+        // same file that moves this cursor too (`positional`), so a stream
+        // that is then read here after all is placed again first.
+        let source = PlacedOnRead {
+            inner: source,
+            at: opts.lzma2_packed.is_some().then_some(block_offset),
+        };
         let mut stage = Stage::Leaf(Box::new(BoundedReader::new(source, pack_size)), pack_size);
         for (index, coder) in block.ordered_coder_iter() {
             if coder.num_in_streams() != 1 || coder.num_out_streams() != 1 {

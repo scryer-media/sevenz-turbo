@@ -299,7 +299,9 @@ fn nothing_of_the_walk_in_order_is_held_beside_the_rings() {
         let rings: Vec<bool> = (0..4)
             .map(|block| reader.ring_folder(block).is_some())
             .collect();
-        assert_eq!(rings, [true, false, false, true], "{limit}");
+        // A build without threads plans no rings, and walks in order.
+        let runs = !cfg!(sevenz_turbo_unthreaded);
+        assert_eq!(rings, [runs, false, false, runs], "{limit}");
         let slot = Arc::clone(&reader.reader_slot);
         let mut ringed = 0;
         reader
@@ -313,7 +315,7 @@ fn nothing_of_the_walk_in_order_is_held_beside_the_rings() {
                 Ok(true)
             })
             .unwrap();
-        assert!(ringed > 0);
+        assert_eq!(ringed > 0, runs);
         assert_same(&mut reader, &format!("limit={limit}"));
     }
 }

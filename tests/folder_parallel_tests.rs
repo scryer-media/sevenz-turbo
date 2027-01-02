@@ -158,6 +158,51 @@ enum Source {
     Serial,
     /// A file on disk, through `ArchiveReader::open`.
     File,
+    /// Two handles on one cursor, as a duplicated Windows file handle is: a
+    /// positional read moves the cursor sequential reads go by.
+    SharedCursor,
+}
+
+/// Bytes behind one cursor that positional reads move too.
+#[derive(Clone)]
+struct SharedCursor(Arc<(Vec<u8>, Mutex<u64>)>);
+
+impl Read for SharedCursor {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut at = self.0.1.lock().unwrap();
+        let n = self.0.0.as_slice().read_at(buf, *at)?;
+        *at += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for SharedCursor {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let mut at = self.0.1.lock().unwrap();
+        let from = |base: u64, by: i64| {
+            base.checked_add_signed(by)
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))
+        };
+        *at = match to {
+            std::io::SeekFrom::Start(to) => to,
+            std::io::SeekFrom::Current(by) => from(*at, by)?,
+            std::io::SeekFrom::End(by) => from(self.0.0.len() as u64, by)?,
+        };
+        Ok(*at)
+    }
+}
+
+impl ReadAt for SharedCursor {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
+        let mut at = self.0.1.lock().unwrap();
+        let n = self.0.0.as_slice().read_at(buf, offset)?;
+        *at = offset + n as u64;
+        Ok(n)
+    }
+
+    fn size(&self) -> std::io::Result<u64> {
+        Ok(self.0.0.len() as u64)
+    }
 }
 
 fn decode(
@@ -201,6 +246,13 @@ fn decode_driven(
             tmp = tempfile::NamedTempFile::new().expect("temp file");
             std::fs::write(tmp.path(), archive).expect("write archive");
             Box::new(ArchiveReader::open(tmp.path(), password.clone()).expect("header"))
+        }
+        Source::SharedCursor => {
+            let shared = SharedCursor(Arc::new((archive.to_vec(), Mutex::new(0))));
+            let mut reader = ArchiveReader::new(shared.clone(), password.clone()).expect("header");
+            reader.set_input_complete(true);
+            reader.set_positional_source(shared);
+            Box::new(reader)
         }
     };
     reader.decode_driven(threads, drive)
@@ -294,7 +346,12 @@ impl<R: Read + std::io::Seek> DecodeAll for ArchiveReader<R> {
     }
 }
 
-const POSITIONAL: [Source; 3] = [Source::Memory, Source::Serial, Source::File];
+const POSITIONAL: [Source; 4] = [
+    Source::Memory,
+    Source::Serial,
+    Source::File,
+    Source::SharedCursor,
+];
 
 /// Every positional source and thread count decodes `archive` to exactly what
 /// the sequential path shows.
