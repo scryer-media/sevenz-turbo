@@ -550,8 +550,22 @@ arm, and this crate can add a variant without a breaking release.
 - `stream_block` and `prepare_block` hand a multi-threaded LZMA or LZMA2
   encoder the buffers their sources are read into instead of copies of them.
   The packed bytes of a block of several files can differ from before.
-- `Lzma2Options::set_store_incompressible` stores a block of one file whole,
-  as COPY does, when its first 1 MiB looks incompressible. Off by default.
+- `Lzma2Options::set_store_incompressible` stores a file whole, as COPY does,
+  when its first 1 MiB looks incompressible. It holds for `stream_block` and
+  `prepare_block` with one file, and for the non-solid pushes of
+  `ArchiveWriter`. Off by default.
+- LZMA and LZMA2 behind one BCJ or Delta filter read their input as they do
+  without one: the filter works where the bytes are read to, in the encoder's
+  window or the buffer lent to it, with no buffers of its own. On one thread
+  no encoder thread is started for such a folder, and a non-solid push keeps
+  its encoder from one folder to the next. The packed bytes are the same,
+  except that where reads are short LZMA2 can skip other incompressible
+  chunks.
+- LZ4 with `Lz4Options::with_skippable_frame_size` compresses each frame that
+  one write holds whole without copying it first, and allocates its frame
+  buffer only for a frame that none does. The packed bytes are the same.
+- What the writer reads ahead of a folder is freed once the encoder has taken
+  it, not when the folder ends.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without
   losing input already read.
 - Under `memory_limit_bytes`, a parallel LZMA2 decode uses the dictionary's

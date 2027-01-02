@@ -36,9 +36,7 @@ fn pulled_headers_match_the_writer_chain_bytes_and_sizes() {
                 writer.flush().unwrap();
                 let _ = writer.write(&[]).unwrap();
             }
-            let pulled = encoder::FolderCoder::plan(methods.last().unwrap())
-                .unwrap()
-                .unwrap();
+            let pulled = encoder::FolderCoder::plan(&methods).unwrap().unwrap();
             let mut new = Vec::new();
             let mut new_sizes = Vec::new();
             let (crc, size) = encode_pulled::<true, _>(
@@ -46,7 +44,7 @@ fn pulled_headers_match_the_writer_chain_bytes_and_sizes() {
                 &pulled,
                 &mut encoder::FolderCoder::default(),
                 &mut FolderInput::Local(&mut raw.as_slice()),
-                &[],
+                Vec::new(),
                 &mut new,
                 &mut new_sizes,
                 &mut None,

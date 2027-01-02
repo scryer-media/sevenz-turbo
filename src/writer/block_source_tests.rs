@@ -47,16 +47,35 @@ fn chains(size: u64, skip: bool) -> Vec<(Vec<EncoderConfiguration>, bool)> {
         (vec![lzma2(fits)], true),
         (vec![lzma2(cut)], false),
         (vec![EncoderMethod::COPY.into()], false),
+        // One filter is read through; two are written into.
+        (vec![lzma2(Lzma2Options::from_level(3)), x86()], true),
+        (vec![lzma2(Lzma2Options::from_level(5)), delta(4)], true),
+        (vec![LzmaOptions::from_level(3).into(), arm64()], true),
+        (
+            vec![lzma2(Lzma2Options::from_level(1)), delta(1), x86()],
+            false,
+        ),
     ];
     #[cfg(feature = "aes256")]
-    chains.push((
-        vec![
-            crate::encoder_options::AesEncoderOptions::new(Password::new("block")).into(),
-            lzma2(Lzma2Options::from_level(3)),
-        ],
-        true,
-    ));
+    for filter in [None, Some(x86())] {
+        let aes = crate::encoder_options::AesEncoderOptions::new(Password::new("block"));
+        let mut chain = vec![aes.into(), lzma2(Lzma2Options::from_level(3))];
+        chain.extend(filter);
+        chains.push((chain, true));
+    }
     chains
+}
+
+fn x86() -> EncoderConfiguration {
+    EncoderMethod::BCJ_X86_FILTER.into()
+}
+
+fn arm64() -> EncoderConfiguration {
+    EncoderMethod::BCJ_ARM64_FILTER.into()
+}
+
+fn delta(distance: u32) -> EncoderConfiguration {
+    crate::encoder_options::DeltaOptions::from_distance(distance).into()
 }
 
 fn entries(parts: &[&[u8]], declared: bool) -> Vec<ArchiveEntry> {
@@ -130,12 +149,16 @@ fn a_block_is_the_same_lent_or_written_into_its_chain() {
         vec![cut().into()],
         vec![Lzma2Options::from_level_mt(5, 2, 1 << 20).into()],
         vec![EncoderMethod::COPY.into(), cut().into()],
+        vec![cut().into(), arm64()],
+        vec![cut().into(), delta(2)],
     ];
     #[cfg(feature = "aes256")]
-    chains.push(vec![
-        crate::encoder_options::AesEncoderOptions::new(Password::new("block")).into(),
-        cut().into(),
-    ]);
+    for filter in [None, Some(x86())] {
+        let aes = crate::encoder_options::AesEncoderOptions::new(Password::new("block"));
+        let mut chain = vec![aes.into(), cut().into()];
+        chain.extend(filter);
+        chains.push(chain);
+    }
     let whole = [bytes.as_slice()];
     let halves = [&bytes[..split], &bytes[split..]];
     // Files that end in the middle of a buffer, and several in one.
@@ -384,11 +407,11 @@ fn check_read_or_written(
         &bytes[100_003..100_004],
         &bytes[100_004..],
     ];
-    let encrypted = methods.len() > 1;
+    let encrypted = methods[0].method.id() == EncoderMethod::ID_AES256_SHA256;
     let methods = Arc::new(methods.to_vec());
     if declared {
         let sized = sized_methods(&methods, Some(bytes.len() as u64));
-        let plan = encoder::FolderCoder::plan(sized.last().unwrap()).unwrap();
+        let plan = encoder::FolderCoder::plan(&sized).unwrap();
         assert_eq!(plan.is_some(), pulls, "{what}");
     }
     let (packed, sizes, crc) = pushed(&methods, &parts, declared);

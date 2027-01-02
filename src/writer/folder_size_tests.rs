@@ -70,6 +70,11 @@ fn only_a_pulled_lzma2_folder_reads_ahead() {
         encoder_options::{Lzma2Options, LzmaOptions},
     };
 
+    let filtered = |coder: EncoderConfiguration| {
+        let filter = EncoderMethod::BCJ_X86_FILTER.into();
+        let input = &FolderInput::Local(&mut std::io::empty());
+        sizes_exactly(&Arc::new(vec![coder, filter]), input).unwrap()
+    };
     let methods = |mc: EncoderConfiguration| Arc::new(vec![mc]);
     let local = |mc: EncoderConfiguration| {
         sizes_exactly(&methods(mc), &FolderInput::Local(&mut std::io::empty())).unwrap()
@@ -83,6 +88,8 @@ fn only_a_pulled_lzma2_folder_reads_ahead() {
     assert!(send(one_thread()));
     assert!(!local(threaded()));
     assert!(send(threaded()));
+    assert!(filtered(one_thread()));
+    assert!(!filtered(threaded()));
     for mc in [
         EncoderConfiguration::new(EncoderMethod::COPY),
         LzmaOptions::from_level(5).into(),

@@ -3,9 +3,10 @@ use std::{cell::RefCell, io::Write, rc::Rc};
 use crate::codec::lzma_turbo::writer::{Coder, LzmaTurboWriter, PullCoder, SideCoder};
 
 use crate::codec::filter::{
-    bcj::BcjWriter,
+    bcj::{BcjFilter, BcjWriter},
     bcj2::{Bcj2Finished, Bcj2Writer},
-    delta::DeltaWriter,
+    delta::{Delta, DeltaWriter},
+    pull::{FilterReader, InputFilter},
 };
 
 #[cfg(any(feature = "brotli", feature = "mbrotli"))]
@@ -517,9 +518,17 @@ pub(crate) struct PulledCoder {
     props: lzma_turbo::LzmaEncProps,
     coder: Coder,
     data_limit: Option<u64>,
+    /// The filter the input goes through as the coder reads it.
+    filter: Option<EncoderConfiguration>,
 }
 
 impl PulledCoder {
+    /// Whether the coder reads its input through a filter, which is then the
+    /// chain's last method and the coder the one before it.
+    pub(crate) fn filters(&self) -> bool {
+        self.filter.is_some()
+    }
+
     /// The folder's exact length, when it is known as a fact and not as a
     /// declaration: the encoder's window is then no longer than the folder,
     /// which is the same bytes out (see [`PullCoder::set_data_limit`]).
@@ -561,26 +570,95 @@ pub(crate) fn header_coder(size: u64) -> (EncoderConfiguration, PulledCoder) {
             props,
             coder: Coder::Lzma,
             data_limit: None,
+            filter: None,
         },
     )
 }
 
+/// The end of a chain the data meets, if it is LZMA or LZMA2, alone or behind
+/// one branch converter or delta filter.
+pub(crate) struct DataEnd<'a> {
+    /// The methods after the coder.
+    pub(crate) rest: &'a [EncoderConfiguration],
+    pub(crate) coder: &'a EncoderConfiguration,
+    filter: Option<&'a EncoderConfiguration>,
+}
+
+impl<'a> DataEnd<'a> {
+    pub(crate) fn of(methods: &'a [EncoderConfiguration]) -> Option<Self> {
+        let (last, before) = methods.split_last()?;
+        let (rest, coder, filter) = match before.split_last() {
+            Some((coder, rest)) if input_filter(last).is_some() => (rest, coder, Some(last)),
+            _ => (before, last, None),
+        };
+        matches!(
+            coder.method.id(),
+            EncoderMethod::ID_LZMA | EncoderMethod::ID_LZMA2
+        )
+        .then_some(Self {
+            rest,
+            coder,
+            filter,
+        })
+    }
+
+    /// A new filter, if the data meets one before the coder.
+    pub(crate) fn input_filter(&self) -> Option<InputFilter> {
+        self.filter.and_then(input_filter)
+    }
+}
+
+/// The filter `mc` is, as [`add_encoder`] sets it up, for a coder that reads
+/// its input through it; `None` if `mc` is no filter of one stream.
+fn input_filter(mc: &EncoderConfiguration) -> Option<InputFilter> {
+    Some(InputFilter::Bcj(match mc.method.id() {
+        EncoderMethod::ID_BCJ_X86 => BcjFilter::new_x86(0, true),
+        EncoderMethod::ID_BCJ_ARM => BcjFilter::new_arm(0, true),
+        EncoderMethod::ID_BCJ_ARM_THUMB => BcjFilter::new_arm_thumb(0, true),
+        EncoderMethod::ID_BCJ_ARM64 => BcjFilter::new_arm64(0, true),
+        EncoderMethod::ID_BCJ_IA64 => BcjFilter::new_ia64(0, true),
+        EncoderMethod::ID_BCJ_SPARC => BcjFilter::new_sparc(0, true),
+        EncoderMethod::ID_BCJ_PPC => BcjFilter::new_power_pc(0, true),
+        EncoderMethod::ID_BCJ_RISCV => BcjFilter::new_riscv(0, true),
+        EncoderMethod::ID_DELTA => {
+            let options = match mc.options {
+                Some(EncoderOptions::Delta(options)) => options,
+                _ => DeltaOptions::default(),
+            };
+            return Some(InputFilter::Delta(Box::new(Delta::new(options.0 as usize))));
+        }
+        _ => return None,
+    }))
+}
+
 impl FolderCoder {
-    /// The coder [`FolderCoder::encode`] would run for `mc`, if `mc` is LZMA
-    /// or LZMA2 on one thread: one block thread and no match-finder thread.
+    /// The coder [`FolderCoder::encode`] would run for the end of `methods`
+    /// the data meets (see [`DataEnd`]), if that is LZMA or LZMA2 on one
+    /// thread: one block thread and no match-finder thread.
     ///
     /// # Errors
     ///
     /// A dictionary size the encoder refuses, as [`add_encoder`] refuses it.
-    pub(crate) fn plan(mc: &EncoderConfiguration) -> Result<Option<PulledCoder>, Error> {
-        Self::plan_input(mc, false)
+    pub(crate) fn plan(methods: &[EncoderConfiguration]) -> Result<Option<PulledCoder>, Error> {
+        Self::plan_input(methods, false)
     }
 
-    pub(crate) fn plan_send(mc: &EncoderConfiguration) -> Result<Option<PulledCoder>, Error> {
-        Self::plan_input(mc, true)
+    pub(crate) fn plan_send(
+        methods: &[EncoderConfiguration],
+    ) -> Result<Option<PulledCoder>, Error> {
+        Self::plan_input(methods, true)
     }
 
-    fn plan_input(mc: &EncoderConfiguration, send: bool) -> Result<Option<PulledCoder>, Error> {
+    fn plan_input(
+        methods: &[EncoderConfiguration],
+        send: bool,
+    ) -> Result<Option<PulledCoder>, Error> {
+        let Some(DataEnd {
+            coder: mc, filter, ..
+        }) = DataEnd::of(methods)
+        else {
+            return Ok(None);
+        };
         let (props, coder) = match (mc.method.id(), &mc.options) {
             (EncoderMethod::ID_LZMA, options) => {
                 let options = match options {
@@ -621,11 +699,12 @@ impl FolderCoder {
             props,
             coder,
             data_limit: None,
+            filter: filter.cloned(),
         }))
     }
 
-    /// Codes everything `input` yields with `coder` into `out`, on this
-    /// thread.
+    /// Codes everything `input` yields, through the coder's filter if it has
+    /// one, with `coder` into `out`, on this thread.
     ///
     /// # Errors
     ///
@@ -639,6 +718,14 @@ impl FolderCoder {
         if let Some(limit) = coder.data_limit {
             self.pull.set_data_limit(limit);
         }
+        let mut filtered;
+        let input: &mut dyn std::io::Read = match coder.filter.as_ref().and_then(input_filter) {
+            Some(filter) => {
+                filtered = FilterReader::new(input, filter);
+                &mut filtered
+            }
+            None => input,
+        };
         self.pull.encode(&coder.props, coder.coder, input, out)
     }
 
@@ -651,6 +738,15 @@ impl FolderCoder {
         if let Some(limit) = coder.data_limit {
             self.pull.set_data_limit(limit);
         }
+        let mut filtered;
+        let input: &mut (dyn std::io::Read + Send) =
+            match coder.filter.as_ref().and_then(input_filter) {
+                Some(filter) => {
+                    filtered = FilterReader::new(input, filter);
+                    &mut filtered
+                }
+                None => input,
+            };
         if PullCoder::drives_send(&coder.props, coder.coder) {
             self.pull.encode_send(&coder.props, coder.coder, input, out)
         } else {

@@ -180,7 +180,8 @@ LZMA2 stores input that does not compress without trying every chunk of it,
 which 7-Zip does not do: such input is written several times faster, and its
 packed bytes differ from 7-Zip's. `Lzma2Options::set_skip_incompressible(false)`
 turns that off, and `set_min_chunk_saving` also stores chunks that compress
-only a little.
+only a little. `set_store_incompressible`, off by default, stores a whole file
+when its first 1 MiB looks incompressible, where the file is a folder of its own.
 
 A multi-threaded LZMA2 encode needs memory for every block thread.
 `Lzma2Options::set_memory_limit` runs fewer of them so that they fit a limit
