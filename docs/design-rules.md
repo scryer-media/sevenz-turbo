@@ -40,7 +40,8 @@ reader, the header parser or its limits, the public API, or the test corpus.
   - `src/container.rs`, which re-exports `lzma_turbo::crc::{crc32_combine,
     CrcFolder}` as public API;
   - `lzma_turbo::crc` wherever a CRC-32 is computed (`src/reader.rs`,
-    `src/writer.rs`, `src/writer/source_reader.rs`, and
+    `src/writer.rs`, `src/writer/source_reader.rs`,
+    `src/writer/block_at.rs`, whose block threads checksum what they read, and
     `src/reader/store_overlap.rs`, whose workers checksum a stored
     folder's files where they read or decrypt them; see the CRC rules
     below).
@@ -89,15 +90,18 @@ reader, the header parser or its limits, the public API, or the test corpus.
     says. `Bcj2Sides::Inline` is the equivalent of 7-Zip's `-mtf=off` and is
     what a thread-budgeted multi-folder encode uses. This is not a
     thread-count default; do not re-raise it as one.
-  - A second carve-out, for reading: a parallel LZMA2 decode of runs of 4 MiB
-    packed or more, from a positional source with a complete input, reads its
-    pack stream, and decrypts it when it is encrypted, on up to three threads
+  - A second carve-out, for reading: a parallel LZMA2 decode from a positional
+    source with a complete input has each worker read its own run
+    (`src/codec/lzma_turbo/from_source.rs`). Where the stream does not open
+    with runs the workers can take, and its runs are 4 MiB packed or more, it
+    reads its pack stream, and decrypts it when it is encrypted, on up to three threads
     beyond the count asked for (`MT_INPUT_THREADS` in
     `src/codec/lzma_turbo.rs`). They wait on reads rather than compute, what
     they hold is counted against the memory limit, and they are not started
     at one thread or where the limit has no room. This is not a thread-count
     default either.
-- **The parallel LZMA2 reader feeds whole runs, and never stops the ring.** The
+- **The parallel LZMA2 reader, where it is fed, feeds whole runs and never
+  stops the ring.** The
   decoder gives the run at its cursor to its chase path — single-threaded, on
   the calling thread, with dispatch switched off until that run is done —
   whenever the run's end has not arrived. So this crate walks the chunk headers
@@ -109,7 +113,15 @@ reader, the header parser or its limits, the public API, or the test corpus.
   threads, not only at the machine's full width, where the whole archive fits
   one batch and the bug is invisible. `SEVENZ_TURBO_MT_TRACE=1` prints the phase
   split — how much was chased, how long was spent feeding, how long draining —
-  and is how that is checked.
+  and is how that is checked. `SEVENZ_TURBO_MT_FED=1` has a complete positional
+  source fed as well, which is how the two ways are measured against each
+  other.
+- **Input is read ahead for workers only.** A run too large for the memory
+  limit is decoded on the calling thread, and then no more is read than that
+  decode is about to use: `must_decode_here` says when. It may take a run for
+  too large by the runs before it, never once one of those fitted.
+  `SEVENZ_TURBO_MT_READ_ON=1` reads on to the limit all the same, to measure
+  one against the other.
 
 ## Reading hostile archives
 

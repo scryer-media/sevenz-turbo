@@ -1,6 +1,6 @@
 use super::*;
-use crate::encoder_options::Lzma2Options;
-use crate::{ArchiveWriter, BlockErrorKind, SourceReader};
+use crate::encoder_options::{DeltaOptions, Lzma2Options};
+use crate::{ArchiveWriter, BlockErrorKind, EncoderConfiguration, SourceReader};
 use std::io::Cursor;
 
 const MIB: usize = 1 << 20;
@@ -171,7 +171,7 @@ fn a_limit_sets_the_workers_and_covers_what_they_hold() {
     packed.push(0);
     let bytes = multirun::archive_of(&[("member", &data)], property, &packed);
 
-    // Two whole runs fit 16 MiB in order, and four windows with theirs.
+    // Two decoded runs fit 16 MiB in order, and four windows with theirs.
     for (limit, workers) in [(64usize, Some(6)), (16, Some(4)), (4, None)] {
         let limit = (limit * MIB) as u64;
         let mut reader = open(&bytes, 8, limit);
@@ -258,6 +258,63 @@ fn a_whole_archive_is_walked_whatever_its_folders_are() {
             }
             assert_same(&mut reader, &format!("threads={threads} limit={limit}"));
         }
+    }
+}
+
+/// The two walks take turns, so each has the limit to itself: a decoder's
+/// buffers that the one in order keeps between its folders are gone before
+/// a ring is allocated.
+#[test]
+fn nothing_of_the_walk_in_order_is_held_beside_the_rings() {
+    let mut lzma2 = Lzma2Options::from_level_mt(1, 2, MIB as u64);
+    lzma2.set_dictionary_size(1 << 16);
+    let delta = EncoderConfiguration::from(DeltaOptions::from_distance(4));
+    let mut writer = ArchiveWriter::new(Cursor::new(Vec::new())).unwrap();
+    for (n, (filtered, len)) in [
+        (false, 9 * MIB),
+        (true, 3 * MIB + 7),
+        (false, 1000),
+        (false, 8 * MIB + 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut methods = vec![EncoderConfiguration::from(lzma2.clone())];
+        if filtered {
+            methods.push(delta.clone());
+        }
+        writer.set_content_methods(methods);
+        writer
+            .push_archive_entry(
+                ArchiveEntry::new_file(&n.to_string()),
+                Some(Cursor::new(sample(len, n))),
+            )
+            .unwrap();
+    }
+    let bytes = writer.finish().unwrap().into_inner();
+    // Fewer folders than threads, so that none is decoded beside another,
+    // and every limit holds the eight windows.
+    for limit in [u64::MAX, 64 << 20, 32 << 20] {
+        let mut reader = open(&bytes, 8, limit);
+        let rings: Vec<bool> = (0..4)
+            .map(|block| reader.ring_folder(block).is_some())
+            .collect();
+        assert_eq!(rings, [true, false, false, true], "{limit}");
+        let slot = Arc::clone(&reader.reader_slot);
+        let mut ringed = 0;
+        reader
+            .for_each_entries_by_offset(|event| {
+                if let UnorderedEntry::Data { file_index, .. } = event
+                    && rings[file_index]
+                {
+                    ringed += 1;
+                    assert_eq!(slot.parked_bytes(), 0);
+                }
+                Ok(true)
+            })
+            .unwrap();
+        assert!(ringed > 0);
+        assert_same(&mut reader, &format!("limit={limit}"));
     }
 }
 

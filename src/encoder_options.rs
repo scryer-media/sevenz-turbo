@@ -210,7 +210,9 @@ impl Lzma2Options {
     /// The encoder estimates what one block thread holds: the match finder's
     /// tables and window, the coder's state, a copy of the block being read
     /// and a buffer for its output. It then runs as many of the threads asked
-    /// for as fit the limit, **and never fewer than one**. A limit below one
+    /// for as fit the limit, **and never fewer than one**.
+    /// [`stream_block_at`](crate::stream_block_at) makes no copy of a block,
+    /// and is estimated with the finder's window on it instead. A limit below one
     /// thread's estimate is not an error: the encode runs on one block thread
     /// and takes more than the limit. Options with one thread, or one solid
     /// stream, have no block threads to take away and are not affected; a

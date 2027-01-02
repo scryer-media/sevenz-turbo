@@ -28,7 +28,7 @@ use ppmd_turbo::{
 use crate::codec::brotli::BrotliDecoder;
 #[cfg(feature = "lz4")]
 use crate::codec::lz4::Lz4Decoder;
-use crate::codec::lzma_turbo::WindowLoan;
+use crate::codec::lzma_turbo::{ReaderSlot, Reuse, Reused, WindowLoan};
 use crate::codec::{
     filter::{bcj::BcjReader, delta::DeltaReader},
     lzma_turbo::{
@@ -72,6 +72,11 @@ pub(crate) struct DecodeOptions<'a> {
     /// The same packed bytes with independent cursors. Only complete-input
     /// graph decoding may hand these cursors to pipeline workers.
     pub(crate) positional: Option<&'a Arc<dyn crate::positional::ReadAt>>,
+    /// The same complete bytes, for a folder decoded beside others: the
+    /// workers of its LZMA2 coder may read their runs from it, and nothing
+    /// else that `input_complete` allows is done. `None` unless the caller
+    /// permits reads anywhere in the input.
+    pub(crate) lzma2_source: Option<&'a Arc<dyn crate::positional::ReadAt>>,
     /// Complete seekable framing proved a lone unfiltered LZMA2 run.
     /// Keep its control/CRC plan, but enter the ring without read-ahead.
     pub(crate) single_run_lzma2: bool,
@@ -120,6 +125,10 @@ pub(crate) struct DecodeOptions<'a> {
     /// coder that cannot make sense of its input then reports a possible
     /// wrong password, and otherwise damage, whatever password was supplied.
     pub(crate) encrypted: bool,
+    /// Where an LZMA or single-threaded LZMA2 coder takes its buffers from
+    /// and leaves them for the walk's next folder. None for a decode with no
+    /// next folder, which frees them.
+    pub(crate) reader_slot: Option<&'a Arc<ReaderSlot>>,
 }
 
 impl<'a> DecodeOptions<'a> {
@@ -132,6 +141,7 @@ impl<'a> DecodeOptions<'a> {
             adaptive_lzma2: false,
             input_complete: false,
             positional: None,
+            lzma2_source: None,
             single_run_lzma2: false,
             lzma2_packed: None,
             verify_checksums: true,
@@ -143,6 +153,7 @@ impl<'a> DecodeOptions<'a> {
             zstd_coders: 0,
             // Set from the header's own block once it has been read.
             encrypted: false,
+            reader_slot: None,
         }
     }
 
@@ -159,6 +170,38 @@ impl<'a> DecodeOptions<'a> {
     /// The same options, for a chain that does or does not decrypt.
     pub(crate) fn decrypting(self, encrypted: bool) -> Self {
         Self { encrypted, ..self }
+    }
+
+    /// The buffers an LZMA coder charged `own_kb` may take over from the
+    /// folder before, when its walk keeps any.
+    ///
+    /// Under a finite limit they are held to what the limit, or the slot's
+    /// own share of it, leaves beside everything else the chain is charged.
+    /// Zstandard windows are fitted to all of that, so beside one the coder
+    /// keeps to its own charge. Only the chain's first coder to ask finds
+    /// buffers parked; the others allocate what they were charged.
+    fn reuse(&self, own_kb: usize) -> Option<Reuse<'a>> {
+        let slot = self.reader_slot?;
+        let own = (own_kb as u64).saturating_mul(1024);
+        let room = if self.zstd_coders > 0 {
+            own
+        } else {
+            lzma2_plan_budget(
+                self.limits.memory_limit_bytes.min(slot.share()),
+                self.reserved_kb,
+                self.unsized_kb,
+                own_kb,
+            )
+        };
+        Some(Reuse::new(slot, own, room))
+    }
+
+    /// Frees what the folder before left parked, for a decode that will not
+    /// use it.
+    fn drop_parked(&self) {
+        if let Some(slot) = self.reader_slot {
+            slot.clear();
+        }
     }
 
     /// Whether the checksums of this block are being computed by the LZMA2
@@ -470,7 +513,7 @@ thread_local! {
 
 pub enum Decoder<R: Read> {
     Copy(CopyReader<R>),
-    Lzma(Box<LzmaReader<R>>),
+    Lzma(Box<Reused<LzmaReader<R>>>),
     Lzma2(Box<Lzma2Coder<R>>),
     #[cfg(feature = "ppmd")]
     Ppmd(Box<SevenZReader<std::io::BufReader<R>>>),
@@ -962,12 +1005,16 @@ pub fn add_decoder<I: Read>(
                 });
             }
             let loan = window.loan(opts.limits)?;
+            if loan.is_some() {
+                opts.drop_parked();
+            }
             let lz = crate::codec::lzma_turbo::lzma_decoder(
                 input,
                 uncompressed_len,
                 coder.properties(),
                 dict_size,
                 loan.as_ref(),
+                opts.reuse(mem_size).as_ref(),
             )
             .map_err(|e| {
                 window.failure(loan.as_ref(), e, |e| Error::bad_password(e, opts.encrypted))
@@ -1027,15 +1074,25 @@ pub fn add_decoder<I: Read>(
             if !matches!(plan, Lzma2Plan::SingleThreaded) {
                 PARALLEL_LZMA2_PLANS.with(|plans| plans.set(plans.get() + 1));
             }
-            let mut lz = lzma2_decoder(input, dict_prop, plan, loan.as_ref()).map_err(|e| {
-                window.failure(loan.as_ref(), e, |e| Error::bad_password(e, opts.encrypted))
-            })?;
+            // A parallel decode, or one on the caller's memory, has no use for
+            // the buffers, and is not to hold them beside its own.
+            if loan.is_some() || !matches!(plan, Lzma2Plan::SingleThreaded) {
+                opts.drop_parked();
+            }
+            let reuse = opts.reuse(mem_size);
+            let mut lz = lzma2_decoder(input, dict_prop, plan, loan.as_ref(), reuse.as_ref())
+                .map_err(|e| {
+                    window.failure(loan.as_ref(), e, |e| Error::bad_password(e, opts.encrypted))
+                })?;
             if opts.single_run_lzma2 {
                 lz.use_single_run_ring();
             }
             if let Some(packed) = opts.lzma2_packed {
                 let unlimited = opts.limits.memory_limit_bytes == u64::MAX;
-                lz.read_input_from(packed.clone(), unlimited);
+                // A folder beside others has its share of the threads and of
+                // the memory, and gets no threads that only read.
+                let ahead = opts.lzma2_source.is_none();
+                lz.read_input_from(packed.clone(), unlimited, ahead);
             }
             Ok(Decoder::Lzma2(Box::new(lz)))
         }

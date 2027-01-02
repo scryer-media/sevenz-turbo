@@ -177,6 +177,7 @@ impl PositionalBlockDecoder {
             // Positional ownership alone does not certify download coverage.
             input_complete: false,
             positional: None,
+            lzma2_source: None,
             verify_checksums: self.verify_checksums,
             lzma2: self.lzma2,
             block_index: self.block_index,
@@ -184,6 +185,7 @@ impl PositionalBlockDecoder {
             password: &self.password,
             source: &mut cursor,
             limits: std::borrow::Cow::Owned(self.limits),
+            reader_slot: None,
             on_sub_stream_complete: self
                 .on_sub_stream_complete
                 .as_mut()

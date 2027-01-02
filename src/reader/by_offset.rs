@@ -2,6 +2,7 @@
 //! callback by offset, for [`ArchiveReader::for_each_entries_by_offset`].
 
 use super::*;
+use crate::codec::lzma_turbo::MT_INPUT_READ_BYTES;
 use crate::ordered::{Flow, JobSender};
 use crate::{
     Lzma2RunCompletion, Lzma2RunCrc, PackStreamRange, PositionalLzma2Folder, PositionalLzma2Run,
@@ -232,39 +233,41 @@ pub(super) fn scan_runs(
 
 /// How many workers decode through rings under a memory limit, or `None` to
 /// leave the folder to the ordinary walk. `wanted` is the count with no
-/// limit, `fit` how many rings there is room for, and `pairs` each run's
-/// packed and unpacked bytes together, in order.
+/// limit, `fit` how many rings there is room for, and `outputs` each run's
+/// unpacked bytes, in order.
 ///
 /// Every worker decodes, checks and passes on its own run, so what decides
 /// which route is faster is how many runs are decoded at once. With all the
 /// workers it wants, this is the decode there is without a limit. With fewer,
 /// it has to beat the most the ordinary walk could have out: that hands its
-/// output over in order and holds the packed and unpacked bytes of every run
-/// it has out, so those are consecutive runs that fit the limit together, and
-/// one more may decode on its calling thread as it arrives. On a tie the
-/// ordinary walk has its reading and writing beside the decode, and is kept.
+/// output over in order, and its workers read their own runs from the source
+/// the rings would, so it holds every run it has out decoded, with the piece
+/// being read of it. Those are consecutive runs that fit the limit together,
+/// or one on its calling thread where none fits. On a tie the ordinary walk
+/// has its writing beside the decode, and is kept.
 pub(super) fn ring_workers(
     wanted: usize,
     fit: u64,
-    pairs: impl Iterator<Item = u64> + Clone,
+    outputs: impl Iterator<Item = u64> + Clone,
     limit: u64,
 ) -> Option<usize> {
     let workers = usize::try_from(fit).map_or(wanted, |fit| fit.min(wanted));
     if workers == wanted {
         return Some(workers);
     }
-    let mut first = pairs.clone();
-    let (mut held, mut out, mut most) = (0u128, 0usize, 0usize);
-    for pair in pairs {
-        held += u128::from(pair);
+    let costs = outputs.map(|len| u128::from(len) + MT_INPUT_READ_BYTES as u128);
+    let mut first = costs.clone();
+    let (mut held, mut out, mut most) = (0u128, 0usize, 1usize);
+    for cost in costs {
+        held += cost;
         out += 1;
         while held > u128::from(limit) {
-            held -= u128::from(first.next().expect("no more are let go than were held"));
+            held -= first.next().expect("no more are let go than were held");
             out -= 1;
         }
         most = most.max(out);
     }
-    (workers > most + 1).then_some(workers)
+    (workers > most).then_some(workers)
 }
 
 /// Block `block` of `archive`, which its stream map describes, alone in an
@@ -537,10 +540,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
             let planned =
                 fixed + runs.capacity() as u64 * RUN_BYTES + runs.len() as u64 * RUN_RECORD_BYTES;
             let left = limit.saturating_sub(planned.saturating_add(piece as u64));
-            let pairs = runs
-                .iter()
-                .map(|run| run.packed_range().size.saturating_add(run.output_len()));
-            ring_workers(wanted, left / each, pairs, limit)?
+            let outputs = runs.iter().map(PositionalLzma2Run::output_len);
+            ring_workers(wanted, left / each, outputs, limit)?
         };
         Some(RingFolder {
             block,

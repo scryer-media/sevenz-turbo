@@ -568,10 +568,19 @@ arm, and this crate can add a variant without a breaking release.
   it, not when the folder ends.
 - An interrupted read of a multi-threaded LZMA2 folder is retried without
   losing input already read.
+- Folders decoded one after another on a thread reuse one LZMA or LZMA2
+  decoder's buffers, within the memory limit and for one extraction at most.
+- The workers of a parallel LZMA2 decode read their own input from a complete
+  positional source, decrypting it where AES is below the coder. A run is no
+  longer held packed while it is decoded. So do those of the large folders
+  `for_each_entries_unordered` decodes side by side, each within its share of
+  the memory limit, once `set_input_complete` has said the archive is all
+  there.
 - Under `memory_limit_bytes`, a parallel LZMA2 decode uses the dictionary's
   share of the limit for its runs, and sets it aside before it decodes a run
   on the calling thread. A run larger than the limit is no longer read in
-  whole before it is decoded.
+  whole before it is decoded, and where no run fits the limit, input is no
+  longer read ahead up to it.
 - `ArchiveReader::extract_to` decodes the runs of a single LZMA2 file straight
   into the file under `memory_limit_bytes` too, on as many workers as the limit
   holds dictionary windows for. Before, any limit turned this off. An error
@@ -579,6 +588,11 @@ arm, and this crate can add a variant without a breaking release.
 - `Lzma2Options::set_memory_limit` bounds what the block threads of a
   multi-threaded LZMA2 encode take together by running fewer of them, never
   fewer than one. No limit by default.
+- `stream_block_at` codes an LZMA2 block from sources read at an offset
+  (`ReadAt`). Its block threads read their own parts of the input through the
+  match finder's window, which `Lzma2Options::set_memory_limit` counts in
+  place of a copy of the LZMA2 block. The packed bytes can differ from those
+  of `stream_block` and decode to the same data.
 - `ArchiveReader::for_each_entries_by_offset` and
   `for_each_entries_by_offset_in` hand over the bytes of one entry in any
   order, each piece with its offset, so that a plain LZMA2 folder of one or

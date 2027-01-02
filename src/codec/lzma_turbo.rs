@@ -38,8 +38,13 @@ mod input_ahead;
 use input_ahead::InputAhead;
 pub(crate) use input_ahead::PackedInput;
 
+mod from_source;
+
 mod seek_probe;
 pub(crate) use seek_probe::{is_single_run, is_single_run_with_limit};
+
+mod reuse;
+pub(crate) use reuse::{ReaderSlot, Reuse, Reused};
 
 mod positional;
 pub use positional::{
@@ -274,14 +279,16 @@ impl WindowLoan {
 ///
 /// `uncompressed_len` is the coder's declared output size; a 7z LZMA1 stream
 /// carries no end marker, so the length is what stops the decode. With
-/// `window`, the dictionary is on the caller's memory.
+/// `window`, the dictionary is on the caller's memory; without one, `reuse`
+/// supplies the buffers and has them back when the decoder is dropped.
 pub(crate) fn lzma_decoder<R: Read>(
     input: R,
     uncompressed_len: u64,
     properties: &[u8],
     dict_size: u32,
     window: Option<&WindowLoan>,
-) -> Result<LzmaReader<R>, std::io::Error> {
+    reuse: Option<&Reuse<'_>>,
+) -> Result<Reused<LzmaReader<R>>, std::io::Error> {
     // The caller has already rejected a properties field shorter than five
     // bytes; `LzmaProps::parse` wants exactly five.
     let mut raw = [0u8; lzma_turbo::LZMA_PROPS_SIZE];
@@ -291,15 +298,16 @@ pub(crate) fn lzma_decoder<R: Read>(
     raw[1..5].copy_from_slice(&dict_size.to_le_bytes());
     let props = LzmaProps::parse(&raw)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    match window {
-        None => LzmaReader::with_props(input, props, Some(uncompressed_len)),
-        Some(window) => LzmaReader::with_props_and_window(
-            input,
-            props,
-            Some(uncompressed_len),
-            u64::MAX,
-            window.backing(),
-        ),
+    let len = Some(uncompressed_len);
+    match (window, reuse) {
+        (None, None) => LzmaReader::with_props(input, props, len).map(Reused::owned),
+        (None, Some(reuse)) => Reused::build(reuse, |limit, memory| {
+            LzmaReader::with_props_and_memory(input, props, len, limit, memory)
+        }),
+        (Some(window), _) => {
+            LzmaReader::with_props_and_window(input, props, len, u64::MAX, window.backing())
+                .map(Reused::owned)
+        }
     }
 }
 
@@ -1190,7 +1198,7 @@ impl Lzma2Plan {
 /// everything above them — the rest of the coder chain, the CRC verification,
 /// the block-completion hook — is the same code either way.
 pub(crate) enum Lzma2Coder<R: Read> {
-    SingleThreaded(Box<Lzma2Reader<R>>),
+    SingleThreaded(Box<Reused<Lzma2Reader<R>>>),
     Adaptive(Box<Lzma2MtReader<R>>),
 }
 
@@ -1204,11 +1212,20 @@ impl<R: Read> Lzma2Coder<R> {
         }
     }
 
-    /// Tells a parallel decode that its input is `packed`, which it may then
-    /// read on threads of its own instead of through its `Read`. `unlimited`
-    /// is whether the caller set no memory limit.
-    pub(crate) fn read_input_from(&mut self, packed: PackedInput, unlimited: bool) {
+    /// Tells a parallel decode that its input is `packed`, which its workers
+    /// then read themselves, or it may read on threads of its own, instead of
+    /// through its `Read`. `unlimited` is whether the caller set no memory
+    /// limit, and `ahead` whether it may have those threads: without them, a
+    /// stream its workers do not read themselves is read through its `Read`.
+    ///
+    /// With `SEVENZ_TURBO_MT_FED` set in the environment the workers never
+    /// read for themselves, so that the two ways can be measured against each
+    /// other. See `docs/design-rules.md`.
+    pub(crate) fn read_input_from(&mut self, packed: PackedInput, unlimited: bool, ahead: bool) {
         if let Self::Adaptive(reader) = self
+            && (std::env::var_os("SEVENZ_TURBO_MT_FED").is_some()
+                || !reader.take_source(&packed, unlimited))
+            && ahead
             && (unlimited || reader.limit_holds_input_threads())
         {
             reader.packed = Some(packed);
@@ -1236,7 +1253,7 @@ impl<R: Read> crate::decoder::DecodeRead for Lzma2Coder<R> {
         sink: &mut dyn FnMut(&[u8]) -> std::io::Result<()>,
     ) -> Option<std::io::Result<usize>> {
         match self {
-            Self::SingleThreaded(r) => r.read_borrowed(max, sink),
+            Self::SingleThreaded(r) => r.get().read_borrowed(max, sink),
             Self::Adaptive(_) => None,
         }
     }
@@ -1457,6 +1474,13 @@ pub(crate) struct Lzma2MtReader<R: Read> {
     runs_delivered: u64,
     /// Where the last of those runs ends in the output.
     delivered_end: u64,
+    /// Set when the stream's first runs are known, before any is read, to be
+    /// too large for the limit. See [`Self::must_decode_here`].
+    opens_too_large: bool,
+    /// Whether the read-ahead stops for a run no worker can be given. Off
+    /// with `SEVENZ_TURBO_MT_READ_ON` set, to measure the one against the
+    /// other.
+    stop_ahead: bool,
     /// Set if the chunk headers could not be walked, which hands the steering
     /// back to the decoder and its error reporting.
     scan_broken: bool,
@@ -1511,6 +1535,14 @@ pub(crate) struct Lzma2MtReader<R: Read> {
     /// What is left of `input` in a positional source, until the reading
     /// moves to `ahead`.
     packed: Option<PackedInput>,
+    /// Set when the decoder reads the stream itself, and nothing goes through
+    /// `input`, `segs` or `out`. See [`from_source`].
+    from_source: bool,
+    /// Where the last run [`Self::dense`] was judged by ends in the packed
+    /// stream, when the decoder reads it itself.
+    judged: u64,
+    /// The size of the stream's dictionary.
+    dictionary: u64,
     trace: Option<Box<MtTrace>>,
     /// `None` unless the caller asked for one. See [`Lzma2Handle::keep_ledger`].
     ledger: Option<Box<ledger::Probe>>,
@@ -1614,6 +1646,7 @@ impl<R: Read> Lzma2MtReader<R> {
         // The property was accepted by the decoder just now, so this cannot
         // fail; a cap of "never" would only cost the early give-up.
         let run_cap = lzma2_dictionary_size(&[dict_prop]).map_or(u64::MAX, lzma2_encoder_run_cap);
+        let dictionary = lzma2_dictionary_size(&[dict_prop]).map_or(0, u64::from);
         // This reader hands over whole runs and nothing else, so the run at
         // the decoder's cursor is incomplete only because the rest of it has
         // not been fed yet. Feeding it is cheaper than decoding it here with
@@ -1631,10 +1664,7 @@ impl<R: Read> Lzma2MtReader<R> {
         }
         control.engage();
         control.set_threads(threads);
-        let ledger = control.ledger.start(
-            lzma2_dictionary_size(&[dict_prop]).map_or(0, u64::from),
-            memory_limit,
-        );
+        let ledger = control.ledger.start(dictionary, memory_limit);
         Ok(Self {
             decoder,
             input,
@@ -1668,6 +1698,8 @@ impl<R: Read> Lzma2MtReader<R> {
             delivered_out: 0,
             runs_delivered: 0,
             delivered_end: 0,
+            opens_too_large: false,
+            stop_ahead: std::env::var_os("SEVENZ_TURBO_MT_READ_ON").is_none(),
             scan_broken: false,
             give_up_bytes: MT_NO_WORKER_GIVE_UP_BYTES,
             run_cap,
@@ -1685,6 +1717,9 @@ impl<R: Read> Lzma2MtReader<R> {
             input_left: u64::MAX,
             ahead: None,
             packed: None,
+            from_source: false,
+            judged: 0,
+            dictionary,
             trace: std::env::var_os("SEVENZ_TURBO_MT_TRACE").map(|_| Box::default()),
             ledger,
         })
@@ -1806,6 +1841,11 @@ impl<R: Read> Lzma2MtReader<R> {
             && let Some(failure) = decoder.take_window_error()
         {
             return allocator_failed(failure).into_io();
+        }
+        if matches!(error, LzmaError::Read)
+            && let Some(failure) = decoder.take_read_error()
+        {
+            return failure;
         }
         std::io::Error::from(error)
     }
@@ -2389,6 +2429,65 @@ impl<R: Read> Lzma2MtReader<R> {
             <= budget.min(pairs)
     }
 
+    /// Whether the limit has room for a run of these sizes with nothing else
+    /// held but the dictionary. The decoder gives a worker no run that has
+    /// not.
+    fn run_fits(&self, packed: u64, unpacked: u64) -> bool {
+        // Nothing for an output that is lent. Without the capacity a parked
+        // buffer may have beyond the run, which is given back for room.
+        let output = self.decoder.dispatch_cost(unpacked).min(unpacked);
+        packed.saturating_add(output) <= self.limit.saturating_sub(self.spare_dictionary)
+    }
+
+    /// Whether the run at the feed's cursor, whose end has not been read, is
+    /// to be decoded on this thread however much of it is read ahead.
+    ///
+    /// Reading ahead is for the workers: a run can go to one only once its end
+    /// has been read and only if the limit has room for it. Where it has not,
+    /// what is read beyond the chase's next step is held for nothing, and that
+    /// was the whole limit, queued here for the length of the decode.
+    ///
+    /// So it is asked of the run itself first: what has been read of it is
+    /// already more than the limit has room for. Before that much is read it
+    /// is judged by the runs before it, the last [`MT_RUN_WINDOW`] of them, or
+    /// the stream's first ones where they were looked at. Only when not one of
+    /// those fitted is this one taken not to. An encoder cuts its runs to one
+    /// size, so the guess is wrong where streams of two sizes are joined, and
+    /// then for one run, which is decoded here instead of by a worker: that
+    /// run is seen to fit once its end is read, and with it in the window the
+    /// whole read-ahead is back. A run that ends inside what is still read
+    /// ahead is never guessed at.
+    fn must_decode_here(&mut self) -> bool {
+        if !self.stop_ahead || self.input_done || self.scan_broken || self.scanner.finished() {
+            return false;
+        }
+        let read_to = self.scanner.in_position();
+        let start = self.scanner.open_run_offset().unwrap_or(read_to);
+        if self.fed_to < start {
+            return false;
+        }
+        let unpacked = self
+            .scanner
+            .out_position()
+            .saturating_sub(self.unpacked_seen);
+        let too_large = !self.run_fits(read_to - start, unpacked) || {
+            let mut closed = self
+                .recent_runs
+                .iter()
+                .filter(|run| run.unpacked > 0)
+                .peekable();
+            if closed.peek().is_none() {
+                self.opens_too_large
+            } else {
+                closed.all(|run| !self.run_fits(run.packed, run.unpacked))
+            }
+        };
+        // The run before it may be one for a worker that only the next header
+        // will declare, and a decoder told to chase would take that one too.
+        let before = self.recent_runs[(self.recent_at + MT_RUN_WINDOW - 1) % MT_RUN_WINDOW];
+        too_large && !(self.run_fits(before.packed, before.unpacked) && self.run_undeclared())
+    }
+
     /// Whether the decoder has scanned a run, which it does in a drain, and
     /// so knows the pair bound it works to.
     fn decoder_has_scanned(&self) -> bool {
@@ -2703,17 +2802,20 @@ impl<R: Read> Lzma2MtReader<R> {
             let shape = RunShape::of(&run);
             self.recent_runs[self.recent_at] = shape;
             self.recent_at = (self.recent_at + 1) % MT_RUN_WINDOW;
-            // What shape this run is, and whether enough of them in a row
-            // have been that shape to change the decode.
-            let dense = shape.is_stored();
-            if dense == self.dense {
+            self.note_shape(shape.is_stored());
+        }
+    }
+
+    /// What shape the next run is, and whether enough of them in a row have
+    /// been that shape to change the decode.
+    fn note_shape(&mut self, dense: bool) {
+        if dense == self.dense {
+            self.shape_streak = 0;
+        } else {
+            self.shape_streak += 1;
+            if self.shape_streak >= MT_SHAPE_RUNS {
+                self.dense = dense;
                 self.shape_streak = 0;
-            } else {
-                self.shape_streak += 1;
-                if self.shape_streak >= MT_SHAPE_RUNS {
-                    self.dense = dense;
-                    self.shape_streak = 0;
-                }
             }
         }
     }
@@ -3196,6 +3298,20 @@ impl<R: Read> Lzma2MtReader<R> {
             if one_run || self.scan_broken {
                 self.set_chase(true);
             }
+            // A run that is too large for a worker is read no further ahead
+            // than the decode on this thread needs, and that starts when
+            // nothing else is left to decode. Until then a worker is on its
+            // way back, and the caller waits for it. The last feed has no
+            // worker to wait for and goes on below.
+            let here = self.must_decode_here();
+            if here {
+                if self.chasing || self.nothing_left_to_decode() {
+                    self.chasing = true;
+                    self.set_chase(true);
+                } else if !whatever_is_held {
+                    break;
+                }
+            }
             // A stream being chased has no runs to count, so the only thing
             // that can say "far enough" is what the decoder is holding, and a
             // chase wants no read-ahead at all: it decodes what it is given,
@@ -3207,17 +3323,21 @@ impl<R: Read> Lzma2MtReader<R> {
             // same: fed as it is decoded, not read into the decoder until the
             // budget refuses it.
             let first_run_chased = self.chasing && self.runs_seen == 0;
-            let far_enough = if one_run || self.scan_broken || first_run_chased {
+            let here = here && self.chasing;
+            let far_enough = if one_run || self.scan_broken || first_run_chased || here {
                 self.decoder.in_flight_bytes() >= MT_INPUT_CHUNK as u64
             } else {
                 self.backlog_full()
             };
-            let hold = if one_run {
+            let hold = if one_run || here {
                 2 * MT_INPUT_CHUNK
             } else {
                 self.hold_bytes
             };
-            if !whatever_is_held && far_enough && self.fed_at_boundary() {
+            // The last feed is past the target for one step of a run decoded
+            // here, and not until the decoder refuses.
+            let past_target = whatever_is_held && !(here && fed);
+            if !past_target && far_enough && self.fed_at_boundary() {
                 self.ledger_stopped();
                 let short_of_room = self.trace.is_some() && !self.room_for_a_run();
                 if short_of_room && let Some(t) = self.trace.as_mut() {
@@ -3440,6 +3560,9 @@ impl<R: Read> Lzma2MtReader<R> {
         want: usize,
         to: &mut dyn FnMut(&[u8]),
     ) -> std::io::Result<usize> {
+        if self.from_source {
+            return self.deliver_from_source(want, to);
+        }
         // Turns in a row that produced no output, fed nothing and had no
         // worker to wait for. Any one of the three resets it.
         let mut idle_turns = 0u32;
@@ -3679,22 +3802,36 @@ impl<R: Read> Lzma2MtReader<R> {
 /// single-threaded decode, or, for an `Adaptive` plan, each worker's run
 /// buffer and the chase dictionary, each at most
 /// [`lzma2_worker_window_bytes`]. A buffer at or under the limit is
-/// allocated in RAM.
+/// allocated in RAM. A single-threaded decode with no `window` takes its
+/// buffers from `reuse`, which has them back when the decoder is dropped.
 pub(crate) fn lzma2_decoder<R: Read>(
     input: R,
     dict_prop: u8,
     plan: Lzma2Plan,
     window: Option<&WindowLoan>,
+    reuse: Option<&Reuse<'_>>,
 ) -> Result<Lzma2Coder<R>, std::io::Error> {
     match plan {
-        Lzma2Plan::SingleThreaded => Ok(Lzma2Coder::SingleThreaded(Box::new(match window {
-            // The crate's own limit has already been checked, as it is for
-            // LZMA, so `lzma-turbo`'s 512 MiB default is not applied on top:
-            // `ArchiveLimits` alone decides. Lent, what is left in RAM is the
-            // decoder's state, which this limit cannot refuse either.
-            None => Lzma2Reader::with_memory_limit(input, dict_prop, u64::MAX)?,
-            Some(window) => Lzma2Reader::with_window(input, dict_prop, u64::MAX, window.backing())?,
-        }))),
+        Lzma2Plan::SingleThreaded => Ok(Lzma2Coder::SingleThreaded(Box::new(
+            match (window, reuse) {
+                // The crate's own limit has already been checked, as it is for
+                // LZMA, so `lzma-turbo`'s 512 MiB default is not applied on top:
+                // `ArchiveLimits` alone decides. Lent, what is left in RAM is the
+                // decoder's state, which this limit cannot refuse either.
+                (None, None) => {
+                    Reused::owned(Lzma2Reader::with_memory_limit(input, dict_prop, u64::MAX)?)
+                }
+                (None, Some(reuse)) => Reused::build(reuse, |limit, memory| {
+                    Lzma2Reader::with_memory(input, dict_prop, limit, memory)
+                })?,
+                (Some(window), _) => Reused::owned(Lzma2Reader::with_window(
+                    input,
+                    dict_prop,
+                    u64::MAX,
+                    window.backing(),
+                )?),
+            },
+        ))),
         Lzma2Plan::Adaptive {
             threads,
             memory_limit,
@@ -3945,8 +4082,14 @@ mod tests {
             packed.extend_from_slice(&data);
             packed.push(0);
             let prop = lzma2_clamped_prop(24, len as u64);
-            let mut reader =
-                lzma2_decoder(packed.as_slice(), prop, Lzma2Plan::SingleThreaded, None).unwrap();
+            let mut reader = lzma2_decoder(
+                packed.as_slice(),
+                prop,
+                Lzma2Plan::SingleThreaded,
+                None,
+                None,
+            )
+            .unwrap();
             let mut delivered = Vec::new();
             let n = reader
                 .read_borrowed(len, &mut |bytes| {
@@ -4287,7 +4430,8 @@ mod stall_tests {
             inner: &packed,
             widest: std::rc::Rc::clone(&widest),
         };
-        let mut rd = super::lzma2_decoder(input, DICT_PROP, plan, None).expect("build the reader");
+        let mut rd =
+            super::lzma2_decoder(input, DICT_PROP, plan, None, None).expect("build the reader");
         let mut out = Vec::new();
         rd.read_to_end(&mut out).expect("decode");
         assert!(out == plain, "the decode differs");
@@ -4536,10 +4680,13 @@ mod stall_tests {
     fn a_tight_limit_keeps_the_reading_on_the_calling_thread() {
         // The dictionary's longest run is 2 MiB, so a pair is at most 4 MiB.
         let enough = 4 * (4 << 20) + super::MT_INPUT_THREADS_MARGIN_BYTES;
-        for (limit, unlimited, taken) in [
-            (enough, false, true),
-            (enough - 1, false, false),
-            (enough - 1, true, true),
+        for (limit, unlimited, ahead, taken) in [
+            (enough, false, true, true),
+            (enough - 1, false, true, false),
+            (enough - 1, true, true, true),
+            // A coder that may have no threads to read on, whatever the limit.
+            (enough, false, false, false),
+            (enough - 1, true, false, false),
         ] {
             let (rd, _control) = reader_limited(std::io::empty(), 4, limit);
             assert_eq!(rd.run_cap, 2 << 20);
@@ -4551,11 +4698,12 @@ mod stall_tests {
                     len: 0,
                 },
                 unlimited,
+                ahead,
             );
             let super::Lzma2Coder::Adaptive(rd) = coder else {
                 unreachable!()
             };
-            assert_eq!(rd.packed.is_some(), taken, "{limit} {unlimited}");
+            assert_eq!(rd.packed.is_some(), taken, "{limit} {unlimited} {ahead}");
         }
     }
 
@@ -4940,6 +5088,172 @@ mod stall_tests {
             peak <= ceiling,
             "held {peak} against a limit of {limit} (ceiling {ceiling})"
         );
+    }
+
+    /// The streams of `parts` runs and chunks, one after another.
+    fn joined(parts: &[(usize, usize)]) -> (Vec<u8>, Vec<u8>) {
+        let (mut packed, mut plain) = (Vec::new(), Vec::new());
+        for &(runs, chunks) in parts {
+            let (its_packed, its_plain) = stream(runs, chunks);
+            packed.extend_from_slice(&its_packed[..its_packed.len() - 1]);
+            plain.extend_from_slice(&its_plain);
+        }
+        packed.push(0x00);
+        (packed, plain)
+    }
+
+    /// Reads `rd` out, calling `look` after every read.
+    fn drain_looking<R: Read>(
+        rd: &mut Lzma2MtReader<R>,
+        mut look: impl FnMut(&mut Lzma2MtReader<R>),
+    ) -> (Vec<u8>, std::io::Result<()>) {
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 16 << 10];
+        loop {
+            let read = rd.read(&mut buf);
+            look(rd);
+            match read {
+                Ok(0) => return (out, Ok(())),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(error) => return (out, Err(error)),
+            }
+        }
+    }
+
+    /// The most queued for a run that is decoded on this thread.
+    const QUEUED_HERE: usize = 2 * super::MT_INPUT_CHUNK + super::MT_INPUT_READ_BYTES;
+
+    /// Where no run fits the limit nothing is read ahead for the workers that
+    /// will get none: the queue is a couple of chunks from the end of the
+    /// first run on, and not what is left of the limit.
+    #[test]
+    fn a_limit_no_run_fits_queues_no_more_than_the_decode_here_needs() {
+        const CHUNKS: usize = 128;
+        let (packed, plain) = stream(4, CHUNKS);
+        // A run's packed bytes and half as much again.
+        let limit = run_cost(CHUNKS) * 3 / 4;
+        for threads in [1, 2, 8] {
+            let most = |stop_ahead: bool| {
+                let (mut rd, _control) =
+                    reader_limited(Cursor::new(packed.clone()), threads, limit);
+                rd.dense_threads = u32::MAX;
+                rd.stop_ahead = stop_ahead;
+                let (mut queued, mut held) = (0, 0);
+                let (out, end) = drain_looking(&mut rd, |rd| {
+                    if rd.runs_seen > 0 {
+                        queued = queued.max(rd.held);
+                        held = held.max(rd.decoder.held_bytes() + rd.queue_bytes());
+                    }
+                });
+                end.expect("decode");
+                assert!(out == plain, "{threads} threads: the decode differs");
+                assert_eq!(rd.decoder.chase_decoded_bytes(), plain.len() as u64);
+                assert_eq!(rd.decoder.spawned_threads(), 0);
+                (queued, held)
+            };
+            let (queued, held) = most(true);
+            assert!(queued <= QUEUED_HERE, "{threads} threads: {queued} queued");
+            assert!(
+                held <= 2 * QUEUED_HERE as u64,
+                "{threads} threads: {held} held"
+            );
+            let (before, _) = most(false);
+            assert!(before > 2 * QUEUED_HERE, "{threads} threads: {before}");
+        }
+    }
+
+    /// Where the runs fit, none is taken for one to decode here, and as many
+    /// are out at once as there is room for.
+    #[test]
+    fn runs_that_fit_are_still_read_ahead_for_the_workers() {
+        const CHUNKS: usize = 40;
+        let (packed, plain) = stream(12, CHUNKS);
+        for threads in [2, 4] {
+            for runs in [2, 3] {
+                let limit = runs * run_cost(CHUNKS) + LIMIT_SLACK;
+                let (mut rd, _control) =
+                    reader_limited(Cursor::new(packed.clone()), threads, limit);
+                rd.dense_threads = u32::MAX;
+                let mut out_at_once = 0;
+                let (out, end) = drain_looking(&mut rd, |rd| {
+                    out_at_once = out_at_once.max(rd.busy_workers());
+                    assert!(!rd.must_decode_here(), "{threads}, {runs}");
+                });
+                end.expect("decode");
+                assert!(out == plain);
+                assert!(out_at_once >= 2, "{threads}, {runs}: {out_at_once}");
+            }
+        }
+    }
+
+    /// Runs too large for the limit beside runs that fit: the large ones are
+    /// decoded on this thread, the others by workers but for at most the first
+    /// behind a large one, and the whole stream is decoded.
+    #[test]
+    fn the_read_ahead_comes_back_with_a_run_that_fits() {
+        const LARGE: usize = 128;
+        let limit = run_cost(LARGE) * 3 / 4;
+        for parts in [
+            &[(3, LARGE), (8, 16)][..],
+            &[(2, LARGE), (8, 40)],
+            &[(4, 16), (1, LARGE), (4, 16)],
+            &[(3, 40), (2, LARGE), (3, 40), (1, LARGE)],
+            // More large ones than the window, so that it forgets the others.
+            &[(2, 16), (super::MT_RUN_WINDOW + 1, LARGE), (6, 40)],
+        ] {
+            let (packed, plain) = joined(parts);
+            let large: usize = parts.iter().filter(|p| p.1 == LARGE).map(|p| p.0).sum();
+            let turns = parts.windows(2).filter(|w| w[0].1 == LARGE).count();
+            let most = (large * LARGE + turns * 40) * CHUNK;
+            for threads in [2, 4] {
+                let (mut rd, _control) =
+                    reader_limited(Cursor::new(packed.clone()), threads, limit);
+                rd.dense_threads = u32::MAX;
+                let (out, end) = drain_looking(&mut rd, |rd| {
+                    let held = rd.decoder.held_bytes() + rd.queue_bytes();
+                    let most = limit + super::MT_INPUT_READ_BYTES as u64;
+                    assert!(held <= most, "{parts:?}, {threads} threads: {held}");
+                });
+                end.unwrap_or_else(|e| panic!("{parts:?}, {threads} threads: {e}"));
+                assert!(out == plain, "{parts:?}, {threads} threads");
+                let here = rd.decoder.chase_decoded_bytes();
+                assert!(
+                    here <= most as u64,
+                    "{parts:?}, {threads} threads: {here} decoded here, at most {most}"
+                );
+            }
+        }
+    }
+
+    /// A stream that ends or breaks inside a run that is decoded here fails as
+    /// it does with the read-ahead left on.
+    #[test]
+    fn damage_in_a_run_decoded_here_fails_the_same() {
+        const CHUNKS: usize = 128;
+        let (whole, plain) = stream(3, CHUNKS);
+        let limit = run_cost(CHUNKS) * 3 / 4;
+        let at = (run_packed(CHUNKS) + run_packed(50)) as usize;
+        let mut broken = whole.clone();
+        broken[at] = 0x7F;
+        for (name, packed) in [
+            ("cut in a chunk", whole[..at + 900].to_vec()),
+            ("cut in a header", whole[..at + 2].to_vec()),
+            ("no end marker", whole[..whole.len() - 1].to_vec()),
+            ("a header that is none", broken),
+        ] {
+            for threads in [1, 4] {
+                let [on, off] = [true, false].map(|stop_ahead| {
+                    let (mut rd, _control) =
+                        reader_limited(Cursor::new(packed.clone()), threads, limit);
+                    rd.stop_ahead = stop_ahead;
+                    let (out, end) = drain_looking(&mut rd, |_| {});
+                    assert!(plain.starts_with(&out), "{name}");
+                    end.expect_err(name)
+                });
+                assert_eq!(on.kind(), off.kind(), "{name}: {on} for {off}");
+                assert_eq!(on.to_string(), off.to_string(), "{name}");
+            }
+        }
     }
 
     /// The state the read loop used to have no way out of: the reader has
@@ -6089,7 +6403,7 @@ mod stall_tests {
             widen_to: 2,
         };
         let mut rd =
-            super::lzma2_decoder(Cursor::new(packed), DICT_PROP, plan, None).expect("build");
+            super::lzma2_decoder(Cursor::new(packed), DICT_PROP, plan, None, None).expect("build");
         let mut buf = [0u8; 1000];
         let mut out = Vec::new();
         loop {

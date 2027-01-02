@@ -1,6 +1,8 @@
 use std::{cell::RefCell, io::Write, rc::Rc};
 
-use crate::codec::lzma_turbo::writer::{Coder, LzmaTurboWriter, PullCoder, SideCoder};
+use crate::codec::lzma_turbo::writer::{
+    self, AtError, Coder, LzmaTurboWriter, PullCoder, SideCoder,
+};
 
 use crate::codec::filter::{
     bcj::{BcjFilter, BcjWriter},
@@ -668,22 +670,7 @@ impl FolderCoder {
                 validate_lzma_dictionary_size(options.0.dict_size())?;
                 (turbo_props(&options.0, 1), Coder::Lzma)
             }
-            (EncoderMethod::ID_LZMA2, options) => {
-                let options = match options {
-                    Some(EncoderOptions::Lzma2(options)) => options.clone(),
-                    _ => Lzma2Options::default(),
-                };
-                validate_lzma_dictionary_size(options.settings.dict_size())?;
-                let (block_size, threads) = lzma2_block_plan(&options);
-                (
-                    turbo_props(&options.settings, options.threads),
-                    Coder::Lzma2 {
-                        block_size,
-                        threads,
-                        memory_limit: options.memory_limit,
-                    },
-                )
-            }
+            (EncoderMethod::ID_LZMA2, options) => lzma2_coder(options.as_ref())?,
             _ => return Ok(None),
         };
         // `drives_send` already includes every plan `drives` accepts, except
@@ -753,6 +740,68 @@ impl FolderCoder {
             self.pull.encode(&coder.props, coder.coder, input, out)
         }
     }
+}
+
+/// The settings an LZMA2 coder configured with `options` runs with.
+///
+/// # Errors
+///
+/// A dictionary size the encoder refuses.
+fn lzma2_coder(
+    options: Option<&EncoderOptions>,
+) -> Result<(lzma_turbo::LzmaEncProps, Coder), Error> {
+    let options = match options {
+        Some(EncoderOptions::Lzma2(options)) => options.clone(),
+        _ => Lzma2Options::default(),
+    };
+    validate_lzma_dictionary_size(options.settings.dict_size())?;
+    let (block_size, threads) = lzma2_block_plan(&options);
+    Ok((
+        turbo_props(&options.settings, options.threads),
+        Coder::Lzma2 {
+            block_size,
+            threads,
+            memory_limit: options.memory_limit,
+        },
+    ))
+}
+
+/// Why [`encode_lzma2_at`] stopped.
+pub(crate) enum EncodeAtError {
+    /// A setting was refused before anything was read.
+    Setting(Error),
+    Read(std::io::Error),
+    Write(std::io::Error),
+    Codec(std::io::Error),
+}
+
+/// Whether the LZMA2 coder `mc` is estimated to take more memory coding a
+/// block by position than from a stream.
+pub(crate) fn lzma2_at_takes_more(mc: &EncoderConfiguration) -> Result<bool, Error> {
+    debug_assert_eq!(mc.method.id(), EncoderMethod::ID_LZMA2);
+    let (props, coder) = lzma2_coder(mc.options.as_ref())?;
+    writer::at_takes_more(&props, coder).map_err(|error| Error::from(std::io::Error::from(error)))
+}
+
+/// Codes the first `len` bytes of `source` into `out` with the LZMA2 coder
+/// `mc`, each block thread reading its own block.
+///
+/// # Errors
+///
+/// See [`EncodeAtError`].
+pub(crate) fn encode_lzma2_at(
+    mc: &EncoderConfiguration,
+    source: &dyn crate::ReadAt,
+    len: u64,
+    out: &mut (dyn Write + Send),
+) -> Result<(), EncodeAtError> {
+    debug_assert_eq!(mc.method.id(), EncoderMethod::ID_LZMA2);
+    let (props, coder) = lzma2_coder(mc.options.as_ref()).map_err(EncodeAtError::Setting)?;
+    writer::encode_at(&props, coder, source, len, out).map_err(|error| match error {
+        AtError::Read(e) => EncodeAtError::Read(e),
+        AtError::Write(e) => EncodeAtError::Write(e),
+        AtError::Codec(e) => EncodeAtError::Codec(e),
+    })
 }
 
 /// Whether the folder these options were sized for is known to fit one LZMA2

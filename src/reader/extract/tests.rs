@@ -582,7 +582,7 @@ fn ring_extract_under_a_limit_runs_the_workers_it_has_room_for() {
         .max()
         .unwrap();
     let beside = planned_bytes(metadata_bytes(&reader.archive), &plan.runs);
-    let least = (8..16)
+    let least = (2..16)
         .find(|&workers| {
             reader.limits.memory_limit_bytes = beside + workers * each;
             reader.ring_extraction_plan(0).unwrap().is_some()
@@ -662,23 +662,25 @@ fn ring_extract_under_a_limit_reports_a_corrupt_run_as_without_one() {
 #[test]
 fn ring_workers_must_outnumber_the_runs_the_ordinary_walk_could_have_out() {
     const MIB: u64 = 1 << 20;
-    let workers =
-        |wanted, fit, pairs: &[u64], limit| ring_workers(wanted, fit, pairs.iter().copied(), limit);
+    let workers = |wanted, fit, outputs: &[u64], limit| {
+        ring_workers(wanted, fit, outputs.iter().copied(), limit)
+    };
     let runs = [240 * MIB; 8];
     // Room for every worker wanted: as without a limit.
     assert_eq!(workers(8, 15, &runs, 512 * MIB), Some(8));
     assert_eq!(workers(1, 1, &runs[..1], 64 * MIB), Some(1));
-    // Two pairs fit and a third run can decode as it arrives.
-    assert_eq!(workers(8, 4, &runs, 512 * MIB), Some(4));
-    assert_eq!(workers(8, 3, &runs, 512 * MIB), None);
-    // No pair fits.
+    // Two fit decoded, each with the piece being read of it.
+    assert_eq!(workers(8, 3, &runs, 512 * MIB), Some(3));
+    assert_eq!(workers(8, 2, &runs, 512 * MIB), None);
+    assert_eq!(workers(8, 2, &runs, 480 * MIB), Some(2));
+    // None does, and one is decoded on the calling thread.
     assert_eq!(workers(8, 2, &runs, 128 * MIB), Some(2));
     assert_eq!(workers(8, 1, &runs, 64 * MIB), None);
     assert_eq!(workers(8, 0, &runs, 64 * MIB), None);
     // Small runs count only as many as lie together.
     let mixed = [240, 1, 240, 1, 1, 1, 240].map(|mib| mib * MIB);
-    assert_eq!(workers(7, 5, &mixed, 64 * MIB), Some(5));
-    assert_eq!(workers(7, 4, &mixed, 64 * MIB), None);
+    assert_eq!(workers(7, 4, &mixed, 64 * MIB), Some(4));
+    assert_eq!(workers(7, 3, &mixed, 64 * MIB), None);
 }
 
 #[test]

@@ -188,6 +188,10 @@ A multi-threaded LZMA2 encode needs memory for every block thread.
 together, but always at least one, which may then need more than the limit. The
 default is no limit.
 
+`stream_block_at` codes an LZMA2 block from sources that are read at an offset,
+such as files. Its block threads read their own parts of the input, so none
+first gathers a whole LZMA2 block in memory as `stream_block` must.
+
 ### Solid archives
 
 A solid archive compresses better, but reading one file means decompressing

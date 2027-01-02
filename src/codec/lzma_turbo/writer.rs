@@ -901,6 +901,108 @@ impl SeqOutStream for WriteSink<'_> {
     }
 }
 
+/// [`WriteSink`] for an encoder that may write from any of its threads.
+struct SendWriteSink<'a> {
+    inner: &'a mut (dyn Write + Send),
+    error: Option<io::Error>,
+}
+
+impl SeqOutStream for SendWriteSink<'_> {
+    fn supports_streamed_blocks(&self) -> bool {
+        true
+    }
+
+    fn write(&mut self, data: &[u8]) -> Result<(), LzmaError> {
+        self.inner.write_all(data).map_err(|err| {
+            self.error = Some(err);
+            LzmaError::Write
+        })
+    }
+}
+
+/// This crate's positional source as `lzma-turbo`'s.
+struct AtSource<'a>(&'a dyn crate::ReadAt);
+
+impl lzma_turbo::ReadAt for AtSource<'_> {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        self.0.read_at(buf, offset)
+    }
+}
+
+/// Why [`encode_at`] stopped: the source's own error, the output's, or the
+/// encoder's.
+pub(crate) enum AtError {
+    Read(io::Error),
+    Write(io::Error),
+    Codec(io::Error),
+}
+
+/// Whether a block thread of `coder` is estimated to take more memory reading
+/// its block by position, as [`encode_at`] has it, than copying the block out
+/// of a stream: the match finder's window on a block is then larger than the
+/// block. Never on one thread, which copies nothing either way.
+///
+/// # Errors
+///
+/// As the encoder refuses the settings.
+pub(crate) fn at_takes_more(props: &LzmaEncProps, coder: Coder) -> Result<bool, LzmaError> {
+    let threaded = matches!(coder, Coder::Lzma2 { threads, .. } if threads > 1);
+    if !threaded || cfg!(any(sevenz_turbo_unthreaded, target_family = "wasm")) {
+        return Ok(false);
+    }
+    let Encoder::Lzma2(mut encoder) = Encoder::new(props, PullCoder::as_written(coder))? else {
+        return Err(LzmaError::Param);
+    };
+    Ok(encoder.mem_usage_per_thread_at() > encoder.mem_usage_per_thread())
+}
+
+/// Codes the first `len` bytes of `source` as one LZMA2 stream into `out`.
+/// Each block thread reads its own block as it compresses it, each byte once
+/// and a block's in order, and the memory limit of `coder` is held against
+/// what a thread takes that way. Without threads it is one stream on this
+/// thread.
+///
+/// # Errors
+///
+/// See [`AtError`]. `coder` must be LZMA2.
+pub(crate) fn encode_at(
+    props: &LzmaEncProps,
+    coder: Coder,
+    source: &dyn crate::ReadAt,
+    len: u64,
+    out: &mut (dyn Write + Send),
+) -> Result<(), AtError> {
+    let codec = |err: LzmaError| AtError::Codec(io::Error::from(err));
+    let unthreaded = cfg!(any(sevenz_turbo_unthreaded, target_family = "wasm"));
+    let props = if unthreaded {
+        props.with_num_threads(1)
+    } else {
+        *props
+    };
+    let Encoder::Lzma2(mut encoder) =
+        Encoder::new(&props, PullCoder::as_written(coder)).map_err(codec)?
+    else {
+        return Err(codec(LzmaError::Param));
+    };
+    if unthreaded {
+        encoder.set_threads(1);
+    }
+    let mut sink = SendWriteSink {
+        inner: out,
+        error: None,
+    };
+    let result = encoder.encode_at(&AtSource(source), 0, len, &mut sink);
+    result.map_err(|err| {
+        if let Some(read) = encoder.take_read_error() {
+            AtError::Read(read)
+        } else if let Some(write) = sink.error.take() {
+            AtError::Write(write)
+        } else {
+            codec(err)
+        }
+    })
+}
+
 /// C: `Lzma2Enc_Encode2` / `MtCoder_Code` pull directly into each worker's
 /// input window. Only output crosses the archive bridge: its actual writer
 /// and subsequent coders need not be Send. `start` permits the same fallback
@@ -2230,6 +2332,75 @@ mod send_tests {
                 )
                 .unwrap();
                 assert!(decoded == data, "fast {fast}, {threads} threads");
+            }
+        }
+    }
+
+    /// Notes which threads read it.
+    struct AtRead<'a> {
+        data: &'a [u8],
+        threads: Mutex<std::collections::HashSet<std::thread::ThreadId>>,
+    }
+
+    impl crate::ReadAt for AtRead<'_> {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            let id = std::thread::current().id();
+            self.threads.lock().unwrap().insert(id);
+            self.data.read_at(buf, offset)
+        }
+
+        fn size(&self) -> io::Result<u64> {
+            self.data.size()
+        }
+    }
+
+    /// A memory limit is held against what a block thread takes that reads by
+    /// position, and the packed bytes are the same whatever is left.
+    #[test]
+    fn a_memory_limit_counts_block_threads_that_read_by_position() {
+        for fast in [false, true] {
+            let (props, coder) = block_settings(fast);
+            let Coder::Lzma2 { block_size, .. } = coder else {
+                unreachable!("block settings are LZMA2's");
+            };
+            let mut encoder = lzma_turbo::Lzma2Encoder::new(&props).unwrap();
+            encoder.set_block_size(block_size);
+            encoder.set_threads(4);
+            let each = encoder.mem_usage_per_thread_at();
+            let data: Vec<u8> = (0..(1usize << 20) + 53)
+                .map(|i| ((i % 251) as u8).wrapping_add((i / 4096) as u8))
+                .collect();
+            let mut want = None;
+            for (limit, most) in [(u64::MAX, 4), (3 * each, 3), (2 * each, 2), (1, 1)] {
+                let coder = Coder::Lzma2 {
+                    block_size,
+                    threads: 4,
+                    memory_limit: limit,
+                };
+                let source = AtRead {
+                    data: &data,
+                    threads: Mutex::default(),
+                };
+                let mut out = Vec::new();
+                assert!(encode_at(&props, coder, &source, data.len() as u64, &mut out).is_ok());
+                let readers = source.threads.into_inner().unwrap().len();
+                // The other finder reads on a thread it starts for each block.
+                assert!(
+                    readers >= 1 && (!fast || readers <= most),
+                    "{readers} of {most}"
+                );
+                let mut decoded = Vec::new();
+                // Property byte 8 is the 64 KiB dictionary of `props`.
+                io::copy(
+                    &mut lzma_turbo::Lzma2Reader::new(out.as_slice(), 8).unwrap(),
+                    &mut decoded,
+                )
+                .unwrap();
+                assert!(decoded == data, "fast {fast}, limit {limit}");
+                assert!(
+                    *want.get_or_insert_with(|| out.clone()) == out,
+                    "limit {limit}"
+                );
             }
         }
     }

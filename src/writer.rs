@@ -1,3 +1,4 @@
+mod block_at;
 mod block_record;
 mod counting_writer;
 mod input_buffer;
@@ -26,6 +27,7 @@ use std::{fs::File, path::Path};
 pub(crate) use counting_writer::CountingWriter;
 use lzma_turbo::crc::{Crc32, crc32 as crc32_of, crc32_combine};
 
+pub use self::block_at::stream_block_at;
 pub use self::block_record::{BlockIv, BlockRecord, StreamedBlock};
 #[cfg(all(feature = "util", not(target_arch = "wasm32")))]
 pub(crate) use self::lazy_file_reader::LazyFileReader;
@@ -2627,17 +2629,7 @@ pub fn stream_block<R: Read, O: Write>(
             "stream_block: no entry has data, so there is no block to record",
         ));
     }
-    let block = encode_block("stream_block", methods, entries, reader, iv, out, true)?;
-    let record = BlockRecord::new(
-        unpack_info::folder_descriptor(&block.methods),
-        block.sizes,
-        block.crc,
-        block.compressed_len,
-        block.compressed_crc,
-        block.sub_stream_sizes,
-        block.sub_stream_crcs,
-    )?;
-    StreamedBlock::new(record, block.entries)
+    encode_block("stream_block", methods, entries, reader, iv, out, true)?.streamed()
 }
 
 /// A solid block [`encode_block`] coded: everything but its main pack
@@ -2652,6 +2644,22 @@ struct EncodedBlock {
     sub_stream_sizes: Vec<u64>,
     sub_stream_crcs: Vec<u32>,
     bcj2: Option<Bcj2Packed>,
+}
+
+impl EncodedBlock {
+    /// What a streamed block hands back; its chain has no BCJ2.
+    fn streamed(self) -> Result<StreamedBlock> {
+        let record = BlockRecord::new(
+            unpack_info::folder_descriptor(&self.methods),
+            self.sizes,
+            self.crc,
+            self.compressed_len,
+            self.compressed_crc,
+            self.sub_stream_sizes,
+            self.sub_stream_crcs,
+        )?;
+        StreamedBlock::new(record, self.entries)
+    }
 }
 
 /// Codes one solid block into `out`, for [`prepare_block_with_iv`] and

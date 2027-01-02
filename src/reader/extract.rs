@@ -218,10 +218,8 @@ impl<R: Read + Seek> ArchiveReader<R> {
             }
             each = each.saturating_add(coders.cipher_bytes());
             let left = limit.saturating_sub(planned_bytes(metadata, &runs));
-            let pairs = runs
-                .iter()
-                .map(|run| run.packed_range().size.saturating_add(run.output_len()));
-            match ring_workers(wanted, left / each.max(1), pairs, limit) {
+            let outputs = runs.iter().map(crate::PositionalLzma2Run::output_len);
+            match ring_workers(wanted, left / each.max(1), outputs, limit) {
                 Some(workers) => workers,
                 None => return Ok(None),
             }
