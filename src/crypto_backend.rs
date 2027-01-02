@@ -34,21 +34,26 @@
 //!   padded one and is deliberately not used here). The key schedule is built
 //!   once, in `new`, and every call reuses it.
 //! - **`native-crypto`** — RustCrypto's `aes`/`cbc`, which compiles to AES-NI
-//!   on x86-64 and to the ARMv8 cryptography extensions on aarch64.
+//!   on x86-64 and to the ARMv8 cryptography extensions on aarch64. On `wasm32`
+//!   with `simd128` the same feature selects `aes-wasm-turbo` instead, which is
+//!   AES in 128-bit vectors: RustCrypto's is bitsliced there, and CBC encryption
+//!   leaves most of the blocks it works on at once unused. SHA-256 stays
+//!   RustCrypto's, and so does AES on `wasm32` without `simd128`.
 //!
-//! Driving CBC incrementally needs no streaming API on either lane: a chunk is
+//! Driving CBC incrementally needs no streaming API on any lane: a chunk is
 //! decrypted with the current IV, and that chunk's last ciphertext block —
-//! copied out *before* the in-place decrypt — is the next chunk's IV. Both
+//! copied out *before* the in-place decrypt — is the next chunk's IV. All
 //! lanes require whole blocks, which costs nothing here because 7z hands over
 //! AES streams in 16-byte multiples and the caller in `encryption::aes`
 //! buffers a partial tail block either way.
 //!
 //! The encoder (`compress` + `aes256`) follows the same switch, over the
-//! same unpadded CBC: [`Aes256CbcEnc`] is RustCrypto's `cbc::Encryptor` when
-//! `native-crypto` is on and AWS-LC's `EncryptingKey::cbc` otherwise. The
-//! RustCrypto encryptor, like the decryptor, exists only in a build that
-//! enables `native-crypto`: `compress` pulls in neither `aes` nor `cbc`, so a
-//! default (AWS-LC) build carries no RustCrypto AES at all. Both are handed
+//! same unpadded CBC: [`Aes256CbcEnc`] is AWS-LC's `EncryptingKey::cbc` when
+//! `aws-lc-crypto` is on, and otherwise `cbc::Encryptor`, of `aes-wasm-turbo` on
+//! `wasm32` with `simd128` and RustCrypto's elsewhere. The RustCrypto
+//! encryptor, like the decryptor, exists only in a build that enables
+//! `native-crypto`: `compress` pulls in neither `aes` nor `cbc`, so a default
+//! (AWS-LC) build carries no RustCrypto AES at all. Both are handed
 //! whole buffers of blocks, and the next chunk's IV is this chunk's last
 //! *ciphertext* block, so it is copied out after the encrypt.
 //!
@@ -125,13 +130,16 @@ compile_error!(
 );
 
 /// Which cryptography backend this build selected, for SHA-256 and for
-/// AES-256-CBC alike. Only used by tests and
+/// AES-256-CBC alike, except that `aes-wasm-turbo` is the cipher only and
+/// RustCrypto's SHA-256 goes with it. Only used by tests and
 /// diagnostics, but a consumer wondering what is in their binary should be
 /// able to ask.
 pub(crate) const BACKEND: &str = if cfg!(all(target_arch = "wasm32", feature = "crypto-host")) {
     "host"
 } else if cfg!(feature = "aws-lc-crypto") {
     "aws-lc"
+} else if cfg!(all(target_arch = "wasm32", target_feature = "simd128")) {
+    "aes-wasm-turbo"
 } else {
     "rustcrypto"
 };
@@ -153,8 +161,8 @@ pub(crate) enum AesError {
     /// The ciphertext was not a whole number of blocks.
     BlockAlignment,
     /// The backend refused the key or the buffer. AWS-LC reports failures
-    /// without a reason, so there is nothing more specific to say. The
-    /// RustCrypto lane cannot produce it.
+    /// without a reason, so there is nothing more specific to say. The other
+    /// lanes cannot produce it.
     #[cfg_attr(not(feature = "aws-lc-crypto"), allow(dead_code))]
     Backend,
 }
@@ -237,12 +245,15 @@ impl Aes256CbcLike for AwsLcAes256Cbc {
 #[cfg(feature = "native-crypto")]
 // Built even when AWS-LC wins the selection, so a build with both features can
 // compare the two lanes against each other. On wasm with `crypto-host` the
-// host decrypts; this lane is then only the encryptor's sibling and the
-// tests' reference.
+// host decrypts, and with `simd128` `aes-wasm-turbo` does; this lane is then
+// only the tests' reference.
 #[cfg_attr(
     any(
         feature = "aws-lc-crypto",
-        all(target_arch = "wasm32", feature = "crypto-host")
+        all(
+            target_arch = "wasm32",
+            any(feature = "crypto-host", target_feature = "simd128")
+        )
     ),
     allow(dead_code)
 )]
@@ -276,6 +287,53 @@ impl Aes256CbcLike for RustCryptoAes256Cbc {
         let (blocks, _) = cbc::cipher::Block::<Aes256>::slice_as_chunks_mut(data);
         self.0.decrypt_blocks(blocks);
         Ok(())
+    }
+}
+
+/// AES-256-CBC over `aes-wasm-turbo`, for `wasm32` with `simd128`.
+/// `cbc::Decryptor` carries the chaining state itself, and overwrites it and
+/// the round keys when it is dropped.
+#[cfg(all(
+    feature = "native-crypto",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+#[cfg_attr(
+    any(feature = "aws-lc-crypto", feature = "crypto-host"),
+    allow(dead_code)
+)]
+pub(crate) struct WasmAes256Cbc(aes_wasm_turbo::cbc::Decryptor);
+
+#[cfg(all(
+    feature = "native-crypto",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+impl std::fmt::Debug for WasmAes256Cbc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print key or chaining state.
+        f.write_str("WasmAes256Cbc(..)")
+    }
+}
+
+#[cfg(all(
+    feature = "native-crypto",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+impl Aes256CbcLike for WasmAes256Cbc {
+    fn new(key: &[u8], iv: &[u8]) -> Result<Self, AesError> {
+        // Checked here because that crate takes the shorter AES keys too.
+        let key: &[u8; AES256_KEY_LEN] = key.try_into().map_err(|_| AesError::KeyLength)?;
+        let iv: &[u8; AES_BLOCK_LEN] = iv.try_into().map_err(|_| AesError::IvLength)?;
+        aes_wasm_turbo::cbc::Decryptor::new(key, iv)
+            .map(Self)
+            .map_err(|_| AesError::KeyLength)
+    }
+
+    fn decrypt(&mut self, data: &mut [u8]) -> Result<(), AesError> {
+        // A partial block is all it refuses, before it touches anything.
+        self.0.decrypt(data).map_err(|_| AesError::BlockAlignment)
     }
 }
 
@@ -368,9 +426,20 @@ pub(crate) type Aes256Cbc = AwsLcAes256Cbc;
 #[cfg(all(
     feature = "native-crypto",
     not(feature = "aws-lc-crypto"),
-    not(all(target_arch = "wasm32", feature = "crypto-host"))
+    not(all(
+        target_arch = "wasm32",
+        any(feature = "crypto-host", target_feature = "simd128")
+    ))
 ))]
 pub(crate) type Aes256Cbc = RustCryptoAes256Cbc;
+#[cfg(all(
+    feature = "native-crypto",
+    not(feature = "aws-lc-crypto"),
+    not(feature = "crypto-host"),
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+pub(crate) type Aes256Cbc = WasmAes256Cbc;
 
 /// The encrypting half of [`Aes256CbcLike`]: unpadded AES-256-CBC whose
 /// chaining state carries across calls, so a stream can be encrypted in
@@ -427,8 +496,14 @@ impl Aes256CbcEncLike for AwsLcAes256CbcEnc {
 /// AES-256-CBC encryption over RustCrypto, compiled only with
 /// `native-crypto`. `cbc::Encryptor` holds the chaining state itself.
 #[cfg(all(feature = "compress", feature = "native-crypto"))]
-// Built even when AWS-LC wins, for the cross-backend tests.
-#[cfg_attr(feature = "aws-lc-crypto", allow(dead_code))]
+// Built even when another lane wins, for the cross-backend tests.
+#[cfg_attr(
+    any(
+        feature = "aws-lc-crypto",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ),
+    allow(dead_code)
+)]
 pub(crate) struct RustCryptoAes256CbcEnc(cbc::Encryptor<Aes256>);
 
 #[cfg(all(feature = "compress", feature = "native-crypto"))]
@@ -461,6 +536,49 @@ impl Aes256CbcEncLike for RustCryptoAes256CbcEnc {
     }
 }
 
+/// AES-256-CBC encryption over `aes-wasm-turbo`, for `wasm32` with `simd128`.
+#[cfg(all(
+    feature = "compress",
+    feature = "native-crypto",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+#[cfg_attr(feature = "aws-lc-crypto", allow(dead_code))]
+pub(crate) struct WasmAes256CbcEnc(aes_wasm_turbo::cbc::Encryptor);
+
+#[cfg(all(
+    feature = "compress",
+    feature = "native-crypto",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+impl std::fmt::Debug for WasmAes256CbcEnc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Never print key or chaining state.
+        f.write_str("WasmAes256CbcEnc(..)")
+    }
+}
+
+#[cfg(all(
+    feature = "compress",
+    feature = "native-crypto",
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+impl Aes256CbcEncLike for WasmAes256CbcEnc {
+    fn new(key: &[u8], iv: &[u8]) -> Result<Self, AesError> {
+        let key: &[u8; AES256_KEY_LEN] = key.try_into().map_err(|_| AesError::KeyLength)?;
+        let iv: &[u8; AES_BLOCK_LEN] = iv.try_into().map_err(|_| AesError::IvLength)?;
+        aes_wasm_turbo::cbc::Encryptor::new(key, iv)
+            .map(Self)
+            .map_err(|_| AesError::KeyLength)
+    }
+
+    fn encrypt(&mut self, data: &mut [u8]) -> Result<(), AesError> {
+        self.0.encrypt(data).map_err(|_| AesError::BlockAlignment)
+    }
+}
+
 /// The encryptor this build selected. The host hook delegates decryption
 /// only, so the encryptor's precedence is AWS-LC > `native-crypto` on every
 /// target, `crypto-host` or not.
@@ -469,9 +587,18 @@ pub(crate) type Aes256CbcEnc = AwsLcAes256CbcEnc;
 #[cfg(all(
     feature = "compress",
     feature = "native-crypto",
-    not(feature = "aws-lc-crypto")
+    not(feature = "aws-lc-crypto"),
+    not(all(target_arch = "wasm32", target_feature = "simd128"))
 ))]
 pub(crate) type Aes256CbcEnc = RustCryptoAes256CbcEnc;
+#[cfg(all(
+    feature = "compress",
+    feature = "native-crypto",
+    not(feature = "aws-lc-crypto"),
+    target_arch = "wasm32",
+    target_feature = "simd128"
+))]
+pub(crate) type Aes256CbcEnc = WasmAes256CbcEnc;
 
 // Only reachable as `wasm32` + `crypto-host` + `compress` with no in-process
 // backend (every other build without one already fails above): the host
@@ -853,6 +980,156 @@ mod tests {
                 let b = derive_key_with::<rustcrypto::Sha256>(cycles, salt, password);
                 assert_eq!(a, b, "backends disagree at cycles {cycles}");
             }
+        }
+    }
+
+    /// `aes-wasm-turbo` against RustCrypto, both compiled to WebAssembly: whole
+    /// and in pieces, from aligned and unaligned starts, at lengths around the
+    /// number of blocks it takes at once.
+    #[cfg(all(
+        feature = "native-crypto",
+        target_arch = "wasm32",
+        target_feature = "simd128"
+    ))]
+    mod wasm_simd {
+        use super::{
+            AES_BLOCK_LEN, AES256_KEY_LEN, Aes256CbcLike, AesError, RustCryptoAes256Cbc,
+            WasmAes256Cbc,
+        };
+
+        const COUNTS: [usize; 16] = [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 33, 255, 256, 257];
+
+        fn sample(len: usize, seed: u64) -> Vec<u8> {
+            let mut state = seed | 1;
+            (0..len)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 24) as u8
+                })
+                .collect()
+        }
+
+        /// `data` through `run` a piece at a time, `start` bytes into a buffer
+        /// whose first bytes must stay as they were.
+        fn in_pieces(
+            data: &[u8],
+            blocks: usize,
+            start: usize,
+            mut run: impl FnMut(&mut [u8]) -> Result<(), AesError>,
+        ) -> Vec<u8> {
+            let mut buffer = vec![0xa5; start];
+            buffer.extend_from_slice(data);
+            for piece in buffer[start..].chunks_mut(blocks * AES_BLOCK_LEN) {
+                run(piece).expect("aligned");
+                run(&mut []).expect("empty is fine");
+            }
+            assert!(buffer[..start].iter().all(|&byte| byte == 0xa5));
+            buffer.split_off(start)
+        }
+
+        #[test]
+        fn decryption_matches_rustcrypto() {
+            let key = sample(AES256_KEY_LEN, 101);
+            let iv = sample(AES_BLOCK_LEN, 103);
+            for count in COUNTS {
+                let data = sample(count * AES_BLOCK_LEN, 105);
+                let mut expected = data.clone();
+                RustCryptoAes256Cbc::new(&key, &iv)
+                    .expect("sized")
+                    .decrypt(&mut expected)
+                    .expect("aligned");
+                for piece in [1, 3, 8, 9, count.max(1)] {
+                    for start in [0, 1, 15] {
+                        let mut cipher = WasmAes256Cbc::new(&key, &iv).expect("sized");
+                        let got = in_pieces(&data, piece, start, |blocks| cipher.decrypt(blocks));
+                        assert!(
+                            got == expected,
+                            "{count} blocks, {piece} at a time, from {start}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// What a reader that starts part of the way into a stream does: the
+        /// ciphertext block before is the initialisation vector.
+        #[test]
+        fn decryption_starts_at_any_block() {
+            let key = sample(AES256_KEY_LEN, 111);
+            let iv = sample(AES_BLOCK_LEN, 113);
+            let data = sample(20 * AES_BLOCK_LEN, 115);
+            let mut expected = data.clone();
+            WasmAes256Cbc::new(&key, &iv)
+                .expect("sized")
+                .decrypt(&mut expected)
+                .expect("aligned");
+            for at in (AES_BLOCK_LEN..data.len()).step_by(AES_BLOCK_LEN) {
+                let mut rest = data[at..].to_vec();
+                WasmAes256Cbc::new(&key, &data[at - AES_BLOCK_LEN..at])
+                    .expect("sized")
+                    .decrypt(&mut rest)
+                    .expect("aligned");
+                assert_eq!(rest, expected[at..], "from byte {at}");
+            }
+        }
+
+        #[cfg(feature = "compress")]
+        #[test]
+        fn encryption_matches_rustcrypto() {
+            use super::{Aes256CbcEncLike, RustCryptoAes256CbcEnc, WasmAes256CbcEnc};
+            let key = sample(AES256_KEY_LEN, 121);
+            let iv = sample(AES_BLOCK_LEN, 123);
+            for count in COUNTS {
+                let data = sample(count * AES_BLOCK_LEN, 125);
+                let mut expected = data.clone();
+                RustCryptoAes256CbcEnc::new(&key, &iv)
+                    .expect("sized")
+                    .encrypt(&mut expected)
+                    .expect("aligned");
+                for piece in [1, 3, count.max(1)] {
+                    for start in [0, 1, 15] {
+                        let mut cipher = WasmAes256CbcEnc::new(&key, &iv).expect("sized");
+                        let got = in_pieces(&data, piece, start, |blocks| cipher.encrypt(blocks));
+                        assert!(
+                            got == expected,
+                            "{count} blocks, {piece} at a time, from {start}"
+                        );
+                    }
+                }
+            }
+        }
+
+        /// The errors of the other lanes, AES-128 and AES-192 keys included,
+        /// and a refused call changes neither the data nor the chain.
+        #[test]
+        fn refusals_match_the_other_lanes() {
+            let key = sample(AES256_KEY_LEN + 1, 131);
+            let iv = sample(AES_BLOCK_LEN + 1, 133);
+            for len in [0, 16, 24, 31, 33] {
+                let refused = WasmAes256Cbc::new(&key[..len], &iv[..AES_BLOCK_LEN]);
+                assert_eq!(refused.err(), Some(AesError::KeyLength));
+            }
+            for len in [0, 15, 17] {
+                let refused = WasmAes256Cbc::new(&key[..AES256_KEY_LEN], &iv[..len]);
+                assert_eq!(refused.err(), Some(AesError::IvLength));
+            }
+
+            let data = sample(4 * AES_BLOCK_LEN, 135);
+            let new = || WasmAes256Cbc::new(&key[..AES256_KEY_LEN], &iv[..AES_BLOCK_LEN]);
+            let mut expected = data.clone();
+            new()
+                .expect("sized")
+                .decrypt(&mut expected)
+                .expect("aligned");
+            let mut cipher = new().expect("sized");
+            let mut partial = data[..AES_BLOCK_LEN + 1].to_vec();
+            assert_eq!(cipher.decrypt(&mut partial), Err(AesError::BlockAlignment));
+            assert_eq!(partial, data[..AES_BLOCK_LEN + 1]);
+            let mut got = data;
+            cipher.decrypt(&mut got).expect("aligned");
+            assert_eq!(got, expected);
         }
     }
 

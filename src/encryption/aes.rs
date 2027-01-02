@@ -1389,6 +1389,7 @@ mod key_derivation_tests {
 
     /// Copies asking for one key at the same time derive it once.
     #[test]
+    #[cfg_attr(target_arch = "wasm32", ignore = "the target has no threads")]
     fn concurrent_clones_derive_once() {
         let password = Password::new("pass");
         let keys: Vec<_> = std::thread::scope(|scope| {

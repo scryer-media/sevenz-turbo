@@ -75,12 +75,13 @@ outstanding.
 What this crate does instead, in `src/crypto_backend.rs`: AES-256-CBC is
 written here and follows the same backend feature SHA-256 does —
 `aws_lc_rs::cipher::DecryptingKey::cbc` (AWS-LC's unpadded CBC mode) by
-default, RustCrypto's `aes`/`cbc` under `native-crypto` — while SHA-256 comes
-from `lzma_turbo::crypto::awslc` or `lzma_turbo::crypto::rustcrypto`. Neither
-lane needs a streaming CBC API: each chunk is decrypted with the current IV and
-its last ciphertext block becomes the next chunk's. The 7z derivation runs over
-a local `Sha256Like` trait, and the cipher over an `Aes256CbcLike` one, which
-is what makes the cross-backend differential tests possible.
+default, RustCrypto's `aes`/`cbc` under `native-crypto` (`aes-wasm-turbo` on
+`wasm32` with `simd128`) — while SHA-256 comes from `lzma_turbo::crypto::awslc`
+or `lzma_turbo::crypto::rustcrypto`. Neither lane needs a streaming CBC API:
+each chunk is decrypted with the current IV and its last ciphertext block
+becomes the next chunk's. The 7z derivation runs over a local `Sha256Like`
+trait, and the cipher over an `Aes256CbcLike` one, which is what makes the
+cross-backend differential tests possible.
 
 ### Worker-side checksums — landed, and this fork folds them
 

@@ -290,7 +290,8 @@ On by default: `aes256`, `aws-lc-crypto`, `bzip2`, `compress`, `ppmd` and
 
 - `aes256`: encrypted archives. Needs `aws-lc-crypto` or `native-crypto`.
 - `aws-lc-crypto`: AES-256 and SHA-256 from AWS-LC. Needs a C compiler.
-- `native-crypto`: AES-256 and SHA-256 from RustCrypto, in pure Rust.
+- `native-crypto`: AES-256 and SHA-256 from RustCrypto, in pure Rust. On
+  WebAssembly with `simd128`, the AES is `aes-wasm-turbo`.
 - `bzip2`: BZip2 through `bzip2-turbo`, on one thread or several.
   LGPL-2.1-or-later.
 - `bzip2-permissive`: BZip2 through the `bzip2` crate and `libbz2-rs-sys`,
@@ -335,7 +336,8 @@ features only add, so `bzip2-permissive` can't turn `bzip2` off; that takes
 `default-features = false`. And if another crate in your dependency graph
 uses sevenz-turbo with its default features, Cargo merges them and you get
 the default backend back. To catch that, check
-`sevenz_turbo::crypto_backend()` (`"aws-lc"` or `"rustcrypto"`) or
+`sevenz_turbo::crypto_backend()` (`"aws-lc"` or `"rustcrypto"`, and
+`"aes-wasm-turbo"` or `"host"` on WebAssembly) or
 `sevenz_turbo::bzip2_backend()` (`"bzip2-turbo"` or `"libbz2-rs-sys"`) in a
 test.
 
@@ -354,8 +356,9 @@ RustCrypto, since AWS-LC needs C:
 RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --target wasm32-unknown-unknown --no-default-features --features=default_wasm
 ```
 
-Adding `-C target-feature=+simd128` to `RUSTFLAGS` makes file names faster,
-in a runtime that has WebAssembly SIMD.
+Adding `-C target-feature=+simd128` to `RUSTFLAGS` makes AES-256 and file
+names faster, in a runtime that has WebAssembly SIMD. AES-256 then comes from
+[`aes-wasm-turbo`](https://github.com/scryer-media/aes-wasm-turbo).
 
 With `util`, the module exports `decompress`, and `compress` as well when
 the `compress` feature is on. These `wasm-bindgen` exports, and

@@ -64,7 +64,9 @@ pub mod encoder_options;
 mod encryption;
 
 /// Names the cryptography backend this build of the crate selected for the 7z
-/// `aes256` coder: `"aws-lc"` or `"rustcrypto"`.
+/// `aes256` coder: `"aws-lc"` or `"rustcrypto"`, and on `wasm32`
+/// `"aes-wasm-turbo"` in a build with `simd128`, whose SHA-256 is still
+/// RustCrypto's, or `"host"` with `crypto-host`.
 ///
 /// Which cryptography ends up in a binary is decided by Cargo features that a
 /// dependency can turn on without the top-level crate noticing, so this is

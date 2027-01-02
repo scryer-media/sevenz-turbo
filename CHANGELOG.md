@@ -596,6 +596,11 @@ arm, and this crate can add a variant without a breaking release.
   remain too.
 - `ArchiveReader::folders_decoded_by_offset` counts the folders those two
   decoded by offset and not in order.
+- WebAssembly builds with `simd128` and `native-crypto` encrypt and decrypt
+  AES-256 through `aes-wasm-turbo`, a new dependency on `wasm32` only. The
+  archives are the same, and `crypto_backend()` returns `"aes-wasm-turbo"`.
+  Builds without `simd128` still use RustCrypto. See
+  [the measurements](docs/benchmarking.md#webassembly-aes-256).
 - The WebAssembly `compress` export works again: it failed with a write error
   for every archive.
 - The WebAssembly `decompress` exports collect each member in a `Uint8Array`

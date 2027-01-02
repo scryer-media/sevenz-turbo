@@ -30,6 +30,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes-wasm-turbo"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c452b1460eb17b9df91bfb908bc4787d737b515296847b700039854c16b0fe5a"
+dependencies = [
+ "aes",
+]
+
+[[package]]
 name = "alloc-no-stdlib"
 version = "2.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1828,6 +1837,7 @@ name = "sevenz-turbo"
 version = "0.32.0"
 dependencies = [
  "aes",
+ "aes-wasm-turbo",
  "aws-lc-rs",
  "brotli 9.1.3",
  "bzip2",

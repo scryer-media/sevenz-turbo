@@ -515,6 +515,37 @@ beat 0.31.9 in 71 of 72 comparisons and the initial change in 69 of 72.
 Compressed-header creation stayed close across all three builds. These
 figures isolate metadata work and say nothing about file payload throughput.
 
+## WebAssembly AES-256
+
+On 2027-01-01, an Apple M5 Max ran the 0.32.0 changes before and after AES-256
+moved to `aes-wasm-turbo` 0.1.0, in Wasmtime 47.0.3 and Node 26.13.1 (V8). Both
+builds used Rust 1.97.1 in release mode for `wasm32-wasip1` with `+simd128`,
+default features off and `aes256,native-crypto,compress` on. Each archive holds
+one file in memory, at 2^6 key derivation rounds: 64 MiB of noise stored, or 16
+MiB of generated text in LZMA2 at the default level. Both builds wrote
+identical archives, which `7zz t` accepts, and read back identical bytes,
+before anything was measured.
+
+The machine was busy, so the table is in instructions retired per operation,
+without start-up: the median of three interleaved rounds, and of five for
+reading LZMA2 in Node.
+
+| Operation | Runtime | RustCrypto | `aes-wasm-turbo` | Ratio |
+| --- | --- | ---: | ---: | ---: |
+| Write, stored | Wasmtime | 20.82 G | 2.27 G | 0.109 |
+| Write, stored | Node | 17.89 G | 2.24 G | 0.125 |
+| Read, stored | Wasmtime | 4.89 G | 2.22 G | 0.454 |
+| Read, stored | Node | 4.49 G | 2.18 G | 0.485 |
+| Write, LZMA2 | Wasmtime | 41.16 G | 39.17 G | 0.952 |
+| Write, LZMA2 | Node | 37.93 G | 36.65 G | 0.966 |
+| Read, LZMA2 | Wasmtime | 2.27 G | 2.06 G | 0.906 |
+| Read, LZMA2 | Node | 2.03 G | 1.81 G | 0.890 |
+
+In the same rounds the stored archive took 0.19 and 0.25 of the time to write in
+Wasmtime and Node, and 0.59 and 0.56 to read. Times for LZMA2 varied more than
+the two builds differ. Builds without `simd128` keep RustCrypto's AES. x86-64
+hosts were not measured.
+
 ## WebAssembly small folders
 
 On 2027-01-01, an Apple M5 Max ran `866ce71` and the 0.32.0 changes in Wasmtime

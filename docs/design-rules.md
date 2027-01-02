@@ -58,9 +58,12 @@ reader, the header parser or its limits, the public API, or the test corpus.
   and add to the list of changes.
 - Crypto goes through `src/crypto_backend.rs` — SHA-256 *and* AES-256-CBC,
   decrypt and encrypt: `aws-lc-rs` by default, RustCrypto when the
-  `native-crypto` feature is on. Never call a backend crate directly from
-  anywhere else; the one exception is the test-only reference host hook in
-  `src/hooks/aes.rs`, which stands in for an embedder's AES.
+  `native-crypto` feature is on. On `wasm32` with `simd128`, `native-crypto`
+  takes AES from `aes-wasm-turbo` instead, and without `simd128` from
+  RustCrypto as elsewhere: no vector AES is written in this crate. Never call a
+  backend crate directly from anywhere else; the one exception is the
+  test-only reference host hook in `src/hooks/aes.rs`, which stands in for an
+  embedder's AES.
 - CRC-32 is `crc-turbo` (via `lzma-turbo`'s `crc` module), never `crc32fast`.
 - **No CRC-32 is computed in a serialised section of the multi-threaded path.**
   Checksumming is O(bytes) and the in-order section is the one place where the

@@ -133,6 +133,11 @@ What no lane above runs, so that a pass is not read as more than it is:
 - AWS-LC's AES and SHA-256 are under the guard lane only; the sanitizer lanes
   use RustCrypto. `lzma-turbo`'s assembly kernels run under the guards and
   Memcheck but cannot be instrumented by the sanitizers.
+- `aes-wasm-turbo`, the AES of a `wasm32` build with `simd128`, has its own
+  tests in its own repository. Here the `wasm-portable` lane runs the
+  cryptography unit tests in WebAssembly, where it must agree with RustCrypto,
+  and compares whole encrypted archives with the native build's. No
+  memory-safety lane runs WebAssembly.
 - The `crypto-host`/`crc-host` wasm delegation is covered by the wasm
   conformance harness, not by any memory-safety lane.
 - The sanitizer and Valgrind lanes are Linux only; macOS and Windows have the
