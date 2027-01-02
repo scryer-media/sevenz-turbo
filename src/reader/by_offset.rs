@@ -567,6 +567,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
     where
         F: FnMut(UnorderedEntry<'_>) -> Result<bool, Error>,
     {
+        // The plan has the whole memory limit: nothing stays parked beside
+        // its rings.
+        self.reader_slot.clear();
         self.lzma2.set_block_index(ring.block);
         let archive = &self.archive;
         let mut taken = match TakenFolder::new(archive, &ring) {

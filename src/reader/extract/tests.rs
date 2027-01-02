@@ -56,6 +56,36 @@ fn ring_extract_uses_bounded_runs_and_matches_ordered_extraction() {
     );
 }
 
+/// Buffers an earlier folder's decoder left parked are freed before the
+/// rings, which are planned against the whole memory limit, are allocated.
+#[test]
+fn ring_extraction_frees_what_an_earlier_folder_parked() {
+    let (mut reader, expected) = fixture();
+    reader.set_threads(1);
+    reader
+        .block_decoder(0)
+        .unwrap()
+        .for_each_entries(&mut |_, rd| {
+            std::io::copy(rd, &mut std::io::sink())?;
+            Ok(true)
+        })
+        .unwrap();
+    assert!(reader.reader_slot.parked_bytes() > 0);
+    reader.set_threads(4);
+    let dest = tempfile::tempdir().unwrap();
+    let root = open_extract_root(dest.path()).unwrap();
+    let mut into = Extraction {
+        root: &root,
+        last: LastParent::default(),
+    };
+    assert!(reader.extract_ring(0, true, &mut into).unwrap());
+    assert_eq!(reader.reader_slot.parked_bytes(), 0);
+    assert_eq!(
+        std::fs::read(dest.path().join("nested/member")).unwrap(),
+        expected
+    );
+}
+
 /// Files written from the decoder's own output match files read through
 /// the public callback, around every piece size the delivery uses, and a
 /// member whose CRC is wrong still fails the extraction.

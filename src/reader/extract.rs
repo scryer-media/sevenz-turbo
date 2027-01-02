@@ -92,6 +92,9 @@ impl<R: Read + Seek> ArchiveReader<R> {
             let Some(plan) = self.ring_extraction_plan(block)? else {
                 return Ok(false);
             };
+            // The plan has the whole memory limit: nothing stays parked
+            // beside its rings.
+            self.reader_slot.clear();
             self.lzma2.set_block_index(block);
             self.decoded_by_offset += 1;
             plan.extract(into.root, &self.archive.files[file])?;

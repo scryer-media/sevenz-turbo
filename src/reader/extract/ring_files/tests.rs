@@ -492,6 +492,33 @@ fn a_file_is_there_from_its_first_bytes_and_open_until_its_last() {
     assert!(!gave_up);
 }
 
+/// Buffers an earlier folder's decoder left parked are freed before a
+/// folder's rings, which are planned against the whole memory limit.
+#[test]
+fn a_ring_folder_frees_what_an_earlier_folder_parked() {
+    if !RUNS {
+        return;
+    }
+    let bytes = write(&[(solid(), vec![runs()])], Vec::new());
+    let mut reader = open(&bytes, 1, u64::MAX);
+    reader
+        .block_decoder(0)
+        .unwrap()
+        .for_each_entries(&mut |_, rd| {
+            std::io::copy(rd, &mut std::io::sink())?;
+            Ok(true)
+        })
+        .unwrap();
+    assert!(reader.reader_slot.parked_bytes() > 0);
+    reader.set_threads(4);
+    let ring = reader.ring_folder_beside(0, ENTRY_BYTES).unwrap();
+    let (started, outcome) = reader.decode_ring_folder(ring, &mut |_| {
+        assert_eq!(reader.reader_slot.parked_bytes(), 0);
+        Ok(true)
+    });
+    assert!(started && outcome.unwrap() == Some(true));
+}
+
 /// What makes a file cost no more here than in order: none is opened
 /// twice, however many the runs in flight are ahead of each other.
 #[cfg(unix)]
